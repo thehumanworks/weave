@@ -137,8 +137,8 @@ fn publish_with_sync(
     // Recheck after the potentially lengthy copy. Never follow a link or
     // truncate an inode held by another reader. Use exclusive creation for
     // absent destinations even when replacement is allowed.
-    let replace = overwrite && destination_exists(path)?;
     before_commit(&dir)?;
+    let replace = overwrite && destination_exists(path)?;
     let result = if replace {
         staged.persist(path)
     } else {
