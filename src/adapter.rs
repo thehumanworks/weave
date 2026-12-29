@@ -10,14 +10,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use tempfile::NamedTempFile;
 
 use crate::model::{DataType, Primitive};
 use crate::plan::Step;
 use crate::process::{self, Outcome, Stream};
 use crate::storage::Store;
 use crate::value::{self, Transfer, Value};
+use crate::{document, structured};
 
 pub(crate) type Inputs<'a> = BTreeMap<&'a str, Value>;
 
@@ -27,16 +29,19 @@ fn shell(source: &str) -> Command {
     cmd
 }
 
-fn command(step: &Step) -> Command {
+fn command(step: &Step) -> Result<(Command, Option<NamedTempFile>)> {
     let task = &step.task;
     let (agent, args): (_, &[&str]) = match task {
         Primitive::Shell(s) => {
-            return shell(
-                step.template
-                    .as_ref()
-                    .and_then(|t| t.command.as_deref())
-                    .unwrap_or(&s.command),
-            );
+            return Ok((
+                shell(
+                    step.template
+                        .as_ref()
+                        .and_then(|t| t.command.as_deref())
+                        .unwrap_or(&s.command),
+                ),
+                None,
+            ));
         }
         Primitive::Claude(a) => (
             a,
@@ -50,8 +55,6 @@ fn command(step: &Step) -> Command {
                 "--tools",
                 "",
                 "--no-session-persistence",
-                "--output-format",
-                "text",
             ],
         ),
         Primitive::Codex(a) => (
@@ -89,13 +92,81 @@ fn command(step: &Step) -> Command {
     };
     let mut cmd = Command::new(task.kind());
     cmd.args(args);
+    let mut schema_file = None;
+    match task {
+        Primitive::Claude(_) => {
+            cmd.arg("--output-format");
+            if let Some(example) = &agent.output_example {
+                cmd.args(["json", "--json-schema"])
+                    .arg(structured::schema(example)?);
+            } else {
+                cmd.arg("text");
+            }
+        }
+        Primitive::Codex(_) => {
+            if let Some(example) = &agent.output_example {
+                let mut file = NamedTempFile::new().context("creating Codex schema file")?;
+                file.write_all(structured::schema(example)?.as_bytes())
+                    .context("writing Codex schema")?;
+                cmd.arg("--output-schema").arg(file.path());
+                schema_file = Some(file);
+            }
+        }
+        _ => {}
+    }
     if let Some(name) = &agent.model {
         cmd.args(["--model", name]);
     }
     if matches!(task, Primitive::Codex(_)) {
         cmd.arg("-");
     }
-    cmd
+    Ok((cmd, schema_file))
+}
+
+// Capture privately to keep the envelope and provider diagnostics out of
+// progress events, journal stderr and nonzero-exit stdout excerpts.
+#[derive(Default)]
+struct Response(Vec<u8>);
+
+impl Write for Response {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > process::STDOUT_LIMIT {
+            return Err(std::io::Error::other("stdout exceeds 1 MiB"));
+        }
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Response {
+    fn output(self, task: &Primitive) -> Result<Value> {
+        let text = String::from_utf8(self.0).context("invalid UTF-8 on stdout")?;
+        if !matches!(task, Primitive::Claude(_)) {
+            return Ok(text.into());
+        }
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            r#type: String,
+            subtype: String,
+            is_error: bool,
+            #[serde(borrow)]
+            structured_output: &'a RawValue,
+        }
+        let failure = "expected a successful Claude result with structured_output";
+        ensure!(
+            text.trim_start().starts_with('{') && document::check_json(&text).is_ok(),
+            "{failure}"
+        );
+        let envelope: Envelope =
+            serde_json::from_str(&text).map_err(|_| anyhow::anyhow!(failure))?;
+        ensure!(
+            envelope.r#type == "result" && envelope.subtype == "success" && !envelope.is_error,
+            "{failure}"
+        );
+        Ok(envelope.structured_output.get().into())
+    }
 }
 
 /// Stable effect identity is independent of attempt number. Nested ephemeral
@@ -109,7 +180,8 @@ pub(crate) struct Invocation<'a> {
 
 impl Invocation<'_> {
     fn identify(&self, cmd: &mut Command, phase: &str) {
-        cmd.env("WEAVE_STEP_ID", self.step)
+        cmd.env_remove("OPENAI_API_KEY")
+            .env("WEAVE_STEP_ID", self.step)
             .env("WEAVE_PHASE", phase)
             .env("WEAVE_ATTEMPT", self.attempt.to_string());
         if let Some(id) = self.run_id {
@@ -126,7 +198,7 @@ impl Invocation<'_> {
         inputs: &Inputs<'_>,
         store: &Store,
         cancel: &AtomicBool,
-        progress: impl FnMut(Stream, &[u8]),
+        mut progress: impl FnMut(Stream, &[u8]),
     ) -> Outcome<Value> {
         let task = &step.task;
         outcome(|stderr| {
@@ -134,6 +206,17 @@ impl Invocation<'_> {
             let value = match task {
                 Primitive::TextInput { .. } | Primitive::JsonInput { .. } => {
                     Value::from(task.instruction())
+                }
+                Primitive::Decision(_) => unreachable!("engine evaluates decisions"),
+                Primitive::Loop { .. } => {
+                    ensure!(inputs.len() == 1, "loop needs one active input");
+                    inputs.first_key_value().unwrap().1.clone()
+                }
+                Primitive::Join { .. } => {
+                    ensure!(!inputs.is_empty(), "join needs an active input");
+                    let mut bytes = Vec::new();
+                    encode_fields(&mut bytes, task, text_fields(inputs)?)?;
+                    String::from_utf8(bytes)?.into()
                 }
                 Primitive::FileInput(f) => transfer
                     .read(Path::new(&f.path), f.format)
@@ -152,23 +235,39 @@ impl Invocation<'_> {
                         .is_media()
                         .then(|| store.create())
                         .transpose()?;
-                    let mut cmd = command(step);
+                    let (mut cmd, _schema_file) = command(step)?;
+                    let structured = task.agent().is_some_and(|a| a.output_example.is_some());
+                    let mut response = Response::default();
+                    let sink = if structured {
+                        Some(&mut response as &mut dyn Write)
+                    } else {
+                        snapshot.as_mut().map(|s| s as &mut dyn Write)
+                    };
                     self.identify(&mut cmd, "forward");
                     let result = process::stream(
                         &mut cmd,
                         &mut input,
-                        snapshot.as_mut().map(|s| s as &mut dyn Write),
+                        sink,
                         transfer
                             .deadline
                             .saturating_duration_since(std::time::Instant::now()),
                         cancel,
-                        progress,
+                        |stream, bytes| {
+                            if !structured {
+                                progress(stream, bytes);
+                            }
+                        },
                     );
-                    *stderr = result.stderr;
-                    let text = result.stdout.map_err(anyhow::Error::msg)?;
-                    match snapshot {
-                        Some(file) => Value::Media(store.finish(file, task.output())?),
-                        None => text.into(),
+                    if structured {
+                        result.stdout.map_err(anyhow::Error::msg)?;
+                        response.output(task)?
+                    } else {
+                        *stderr = result.stderr;
+                        let text = result.stdout.map_err(anyhow::Error::msg)?;
+                        match snapshot {
+                            Some(file) => Value::Media(store.finish(file, task.output())?),
+                            None => text.into(),
+                        }
                     }
                 }
             };
@@ -217,7 +316,9 @@ pub(crate) fn check_output(task: &Primitive, value: &Value) -> Result<()> {
     };
     ensure!(!task.output().is_media(), "expected a media artifact");
     ensure!(text.len() <= process::STDOUT_LIMIT, "stdout exceeds 1 MiB");
-    if task.output() == DataType::Json {
+    if let Some(example) = task.agent().and_then(|a| a.output_example.as_ref()) {
+        structured::check_output(example, text)?;
+    } else if task.output() == DataType::Json {
         serde_json::from_str::<&RawValue>(text)
             .map_err(|e| anyhow::anyhow!("expected JSON on stdout: {e}"))?;
     } else if task.is_process() && !matches!(task, Primitive::Shell(_)) {
@@ -261,11 +362,14 @@ fn bind<'a>(
             return inputs.first_key_value().unwrap().1.reader(store);
         }
     }
-    let fields = inputs
+    Ok(Box::new(Cursor::new(stdin(step, text_fields(inputs)?)?)))
+}
+
+fn text_fields<'a>(inputs: &'a Inputs<'_>) -> Result<BTreeMap<&'a str, &'a str>> {
+    inputs
         .iter()
         .map(|(&k, v)| Ok((k, v.text().context("media requires a raw stream")?)))
-        .collect::<Result<_>>()?;
-    Ok(Box::new(Cursor::new(stdin(step, fields)?)))
+        .collect()
 }
 
 // Keep JSON values verbatim (including large integers) when they are nested.
@@ -303,13 +407,29 @@ fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
     } else if !shell {
         append(&mut bytes, task.instruction())?;
     }
-    if inputs.is_empty() {
-        return Ok(bytes);
+    if !inputs.is_empty() {
+        if !shell {
+            append(&mut bytes, "\n\nInputs (JSON):\n")?;
+        }
+        encode_fields(&mut bytes, task, inputs)?;
     }
-    if !shell {
-        append(&mut bytes, "\n\nInputs (JSON):\n")?;
+    if let Primitive::Pi(agent) = task
+        && let Some(example) = &agent.output_example
+    {
+        append(
+            &mut bytes,
+            "\n\nReturn only one JSON object matching this JSON Schema. No Markdown or commentary.\n",
+        )?;
+        append(&mut bytes, &structured::schema(example)?)?;
     }
+    Ok(bytes)
+}
 
+fn encode_fields(
+    mut bytes: &mut Vec<u8>,
+    task: &Primitive,
+    inputs: BTreeMap<&str, &str>,
+) -> Result<()> {
     // Use one object in stable port order, regardless of completion order.
     // Stream fields into a capped buffer to avoid multiplying fan-in by output size.
     bytes.push(b'{');
@@ -330,7 +450,7 @@ fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
         ensure!(bytes.len() < MAX_STDIN, "combined stdin exceeds 8 MiB");
     }
     bytes.push(b'}');
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -342,6 +462,7 @@ mod tests {
     #[test]
     fn prompt_templates_bind_once_preserve_json_and_limit_the_complete_message() {
         let task = Primitive::Pi(Agent {
+            output_example: None,
             prompt: "{{a.out}}\n{{a.out}}.".to_string(),
             inputs: Ports::from([("a".into(), DataType::Text), ("b".into(), DataType::Json)]),
             model: None,
@@ -355,6 +476,10 @@ mod tests {
             task,
             inputs: BTreeMap::new(),
             dependencies: Default::default(),
+            gates: Vec::new(),
+            max_steps: None,
+            last_feedback: None,
+            may_skip: false,
         };
         let repeated = "{{b.out}}\n";
         let bind = |data| {
