@@ -70,6 +70,7 @@ impl Field {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Action {
     Control(Control),
+    Credential(credential::Credential),
     Add,
     Inputs,
     Outputs,
@@ -135,6 +136,7 @@ impl Action {
     pub fn shortcut(key: Key) -> Option<Self> {
         use Action::*;
         Some(match key {
+            Key::Char('K') => Credential(credential::Credential::Menu),
             Key::Char('b') => File(browser::File::Home),
             Key::Char('a' | '+') => Add,
             Key::Char('n') => Nodes,
@@ -304,6 +306,7 @@ impl Editor {
         use Action::*;
         match action {
             Control(control) => self.control(control)?,
+            Credential(op) => self.credential(op)?,
             Menu => self.actions(),
             Add => {
                 let mut m = edit::Menu::new("Add a node");
@@ -671,6 +674,11 @@ impl Editor {
                 OnFailure::Rollback => "On failure · rollback → keep",
             },
             FailurePolicy,
+        );
+        m.add(
+            'K',
+            "OpenAI API key",
+            Credential(credential::Credential::Menu),
         );
         m.add('z', "Undo", Undo);
         m.add('y', "Redo", Redo);

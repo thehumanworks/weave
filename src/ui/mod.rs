@@ -2,6 +2,7 @@
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
 mod browser;
 mod control;
+mod credential;
 mod edit;
 mod grid;
 mod help;
@@ -62,6 +63,7 @@ enum Mode {
         tip: Option<Point>,
     },
     Menu(Menu),
+    Secret(crate::key::Entry),
     Edit(Field, Input),
     Inspect,
     Help(Guide),
@@ -277,6 +279,7 @@ impl Editor {
                     input,
                 ) => input.insert(&text),
                 Mode::Edit(_, input) => input.paste(&text),
+                Mode::Secret(entry) => entry.paste(text)?,
                 _ => (),
             }
             return Ok(());
@@ -300,6 +303,10 @@ impl Editor {
         }
         self.notice("");
         match &mut self.mode {
+            Mode::Secret(entry) => match key {
+                Key::Enter | Key::Ctrl('s') => self.credential(credential::Credential::Save)?,
+                _ => entry.edit(key)?,
+            },
             Mode::Edit(Field::Instruction, _) if key == Key::Tab => {
                 self.action(Action::Variables, view)?;
             }

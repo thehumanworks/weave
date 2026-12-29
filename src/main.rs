@@ -1,4 +1,5 @@
 mod cli;
+mod key;
 mod ui;
 
 use std::collections::BTreeMap;
@@ -25,7 +26,14 @@ fn main() -> ExitCode {
     let args = match Cli::try_parse() {
         Ok(args) => args,
         Err(err) if err.use_stderr() => {
-            eprint!("{}", printable(&err.to_string()));
+            if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("key")) {
+                // Clap normally echoes unrecognized arguments, which may contain a secret.
+                eprintln!(
+                    "Use weave key set, status or remove. Supply a key via the prompt or stdin."
+                );
+            } else {
+                eprint!("{}", printable(&err.to_string()));
+            }
             return ExitCode::from(2);
         }
         Err(help) => help.exit(),
@@ -82,6 +90,7 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>> {
 
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
+        Command::Key { operation } => key::run(operation)?,
         Command::Edit {
             file,
             text,

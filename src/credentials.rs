@@ -6,6 +6,7 @@ use std::{env, ffi::OsString};
 use anyhow::{Context, Result, anyhow, ensure};
 use zeroize::Zeroizing;
 
+pub const MAX_KEY_BYTES: usize = 4096;
 const VARIABLE: &str = "OPENAI_API_KEY";
 const SERVICE: &str = "weave.openai";
 
@@ -20,12 +21,13 @@ impl ApiKey {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let bytes = Zeroizing::new(bytes);
         ensure!(
-            (1..=4096).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic),
+            (1..=MAX_KEY_BYTES).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic),
             "expected an OpenAI key of 1–4096 printable ASCII characters without spaces"
         );
         Ok(Self(bytes))
     }
 
+    #[cfg(any(test, not(feature = "test-transport")))]
     pub(crate) fn expose(&self) -> &str {
         str::from_utf8(&self.0).expect("validated ASCII key")
     }
@@ -60,6 +62,7 @@ pub fn status() -> Result<&'static str> {
     Ok(resolve(env::var_os(VARIABLE), || store(Operation::Read))?.0)
 }
 
+#[cfg(not(feature = "test-transport"))]
 pub(crate) fn openai_key() -> Result<ApiKey> {
     resolve(env::var_os(VARIABLE), || store(Operation::Read))?
         .1

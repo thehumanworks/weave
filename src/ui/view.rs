@@ -132,6 +132,11 @@ impl View {
                     items
                 }
             }
+            Mode::Secret(_) => vec![
+                ("Back", Back),
+                ("Clear", Credential(credential::Credential::Clear)),
+                ("Save", Credential(credential::Credential::Save)),
+            ],
             Mode::Pan => vec![
                 ("Back", Back),
                 ("←", PanBy(-4, 0)),
@@ -364,6 +369,7 @@ impl Editor {
                     };
                     format!("{action} {}", self.port_label(*from))
                 }
+                Mode::Secret(_) => "Enter save · Esc back".into(),
                 Mode::Pan => "Pan · arrows or drag".into(),
                 Mode::Place { .. } => "Tap canvas or press Enter".into(),
                 Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::Capture))) => {
@@ -589,6 +595,7 @@ impl Editor {
     fn panel(&mut self, g: &mut Grid, v: View) {
         let title = match &self.mode {
             Mode::Menu(m) => m.title.as_str(),
+            Mode::Secret(_) => "OpenAI key · hidden",
             Mode::Edit(f, _) => f.title(),
             Mode::Inspect => "Node details",
             Mode::Review(review) => review.title,
@@ -656,6 +663,11 @@ impl Editor {
                         g.text(x + 4, y + 1, width, &format!("…{}", &rest[cut..]), label);
                     }
                 }
+            }
+            Mode::Secret(entry) => {
+                g.fill(1, 1, v.cols - 2, 3, style(INK, CARD));
+                g.text(2, 2, v.field_width(), entry.mask(), bold(MINT, CARD));
+                g.text(2, 4, v.field_width(), "OS store only", style(INK, BG));
             }
             Mode::Edit(_, input) => {
                 let h = v.rows - 6;

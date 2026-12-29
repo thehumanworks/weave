@@ -52,6 +52,11 @@ pub struct Recovery {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Manage the OpenAI credential for model decisions. No key is needed for If.
+    Key {
+        #[command(subcommand)]
+        operation: crate::key::Operation,
+    },
     /// Open or create a workflow on the interactive canvas.
     Edit {
         #[arg(default_value = "workflow.json")]
@@ -131,7 +136,8 @@ pub enum Command {
         /// Mark a step or hook failed. A later retry can repeat its effects.
         #[arg(long)]
         failed: bool,
-        /// Supply the exact output file. Text or JSON must be UTF-8 and at most 1 MiB.
+        /// Supply the exact output file. For a Decision, supply the full Decisions
+        /// response or the If boolean. Text and JSON must be UTF-8, at most 1 MiB.
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Confirm an interrupted or failed hook actually completed its work.
@@ -160,7 +166,11 @@ impl Command {
                 recovery.target.json
             }
             Self::Forget(target) => target.json,
-            Self::Edit { .. } | Self::Validate { .. } | Self::Layout { .. } | Self::Schema => false,
+            Self::Key { .. }
+            | Self::Edit { .. }
+            | Self::Validate { .. }
+            | Self::Layout { .. }
+            | Self::Schema => false,
         }
     }
 }
