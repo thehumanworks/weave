@@ -89,6 +89,8 @@ def phone(binary, root, env):
         ui.tap("Apply")
         assert json.loads((project / "workflow.json").read_bytes())["nodes"] == []
         files(ui, "Recent")
+        x, _ = ui.find(source.name)
+        assert x == 4, "Recent must show each filename before its directory"
         choose(ui, source.name)
         ui.find(source.name)
         assert source.read_bytes() == original

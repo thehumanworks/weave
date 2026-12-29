@@ -124,9 +124,16 @@ impl Editor {
     fn recents(&mut self) -> Result<()> {
         let mut menu = Menu::new("Recent");
         for path in recent::list()? {
+            // Keep short names together, even beneath a long common prefix.
+            let title = match (path.file_name(), path.parent()) {
+                (Some(name), Some(folder)) => {
+                    format!("{} · {}", label(Path::new(name)), label(folder))
+                }
+                _ => label(&path),
+            };
             menu.add(
                 ' ',
-                label(&path),
+                title,
                 Action::File(File::Switch(Destination::Recent(path))),
             );
         }
