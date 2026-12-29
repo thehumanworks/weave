@@ -43,6 +43,7 @@ pub(super) enum Control {
     Inputs,
     Input(String),
     RemoveInput(String),
+    ToggleInput(String),
 }
 
 fn edit(setting: Setting) -> Action {
@@ -68,7 +69,7 @@ pub(super) fn settings(m: &mut Menu, p: &Primitive) {
             m.add('e', format!("If boolean · {test}"), edit(Setting::Pointer));
             m.add(
                 'm',
-                "Use model · sends input to OpenAI",
+                "Use OpenAI model · sends input",
                 Action::Control(Control::UseModel),
             );
         }
@@ -150,13 +151,14 @@ impl Editor {
                 m
             }
             (Arms, Primitive::Decision(Decision::Model { arms, .. })) => {
-                let mut m = Menu::new("Model · tie order");
+                let mut m = Menu::new("Arms · ties in order");
                 for (i, arm) in arms.iter().enumerate() {
-                    m.add(
-                        digit(i),
-                        format!("{} ≥ {} · {}", arm.id, arm.threshold, arm.name),
-                        Action::Control(Arm(i)),
-                    );
+                    let mut label = format!("{} ≥ {}", arm.id, arm.threshold);
+                    if arm.name != arm.id {
+                        label.push_str(" · ");
+                        label.push_str(&arm.name);
+                    }
+                    m.add(digit(i), label, Action::Control(Arm(i)));
                 }
                 m.add('a', "Add arm", edit(Setting::AddArm));
                 m
@@ -233,6 +235,12 @@ impl Editor {
                         previous: Some(name.clone()),
                     }),
                 );
+                let change = if inputs[&name] == DataType::Text {
+                    "Switch to JSON"
+                } else {
+                    "Switch to text"
+                };
+                m.add('f', change, Action::Control(ToggleInput(name.clone())));
                 m.add('d', "Remove input", Action::Control(RemoveInput(name)));
                 m.add('a', "All inputs", Action::Control(Inputs));
                 m
@@ -243,7 +251,7 @@ impl Editor {
                 self.commit(next, self.selected)?;
                 match op {
                     RemoveArm(_) => self.control(Arms)?,
-                    RemoveInput(_) => self.control(Inputs)?,
+                    RemoveInput(_) | ToggleInput(_) => self.control(Inputs)?,
                     _ => (),
                 }
                 self.notice(message);
@@ -336,9 +344,9 @@ impl Control {
                 ensure!(fallback.as_ref() != Some(id), "Change fallback first");
                 ensure!(top_k.is_none_or(|k| k < arms.len()), "Lower Top K first");
                 arms.remove(*i);
-                "Arm removed · z undo"
+                "Arm removed"
             }
-            (Self::RemoveInput(name), Primitive::Join { inputs }) => {
+            (Self::RemoveInput(name) | Self::ToggleInput(name), Primitive::Join { inputs }) => {
                 ensure!(
                     !next
                         .edges
@@ -346,8 +354,18 @@ impl Control {
                         .any(|e| e.to == format!("{}.{name}", node.id)),
                     "Disconnect first (x)"
                 );
-                inputs.remove(name);
-                "Input removed"
+                if matches!(self, Self::ToggleInput(_)) {
+                    let format = inputs.get_mut(name).unwrap();
+                    *format = if *format == DataType::Text {
+                        DataType::Json
+                    } else {
+                        DataType::Text
+                    };
+                    "Input format updated"
+                } else {
+                    inputs.remove(name);
+                    "Input removed"
+                }
             }
             _ => bail!("Choose a matching node"),
         })
@@ -376,7 +394,7 @@ impl Setting {
             Self::Pointer => "approved · blank=root",
             Self::Rounds => "Includes first round",
             Self::Steps => "Blank = no step limit",
-            Self::Example => "approved or {…} · blank = text",
+            Self::Example => "approved · blank=text",
             Self::TopK => "1 for exclusive route",
             Self::Arm(_, Attribute::Id) => "Wires follow this ID",
             Self::Arm(_, Attribute::Threshold) => "Select at or above",
@@ -653,6 +671,8 @@ mod tests {
             "eK\x153",
             "el0",
             "ee1i\x15bad id",
+            "ee1i\x15false",
+            "ee1e\x15",
         ] {
             keys(&mut e, input);
             assert!(e.event(Event::Key(Key::Enter), tiny()).is_err(), "{input}");
@@ -688,6 +708,37 @@ mod tests {
         keys(&mut e, "\nel2\n");
         assert_eq!(e.selected().unwrap().max_steps, Some(2));
         assert!(matches!(e.selected().unwrap().task, Task::Use { .. }));
+    }
+
+    #[test]
+    fn connected_edits_follow_port_ids_and_preserve_opposite_endpoints() {
+        let data = json!({"version":1, "nodes":[
+            {"id":"choose","task":{"kind":"decision","mode":"if"}},
+            {"id":"collect","task":{"kind":"join","inputs":{"true":"json","false":"json"}}}
+        ],"edges":[
+            {"from":"choose.true","to":"collect.true"},
+            {"from":"choose.false","to":"collect.false"}
+        ]});
+        let mut e = editor(parse(&serde_json::to_vec(&data).unwrap()).unwrap());
+        keys(&mut e, "emea1ee1n\x15Accept\n");
+        assert_eq!(e.graph().edges[0].from, "choose.true");
+        assert_eq!(task(&e)["arms"][0]["name"], "Accept");
+        keys(&mut e, "i\x15approved\n");
+        assert_eq!(task(&e)["fallback"], "approved");
+        assert_eq!(e.graph().edges[0].from, "choose.approved");
+        assert!(e.event(Event::Key(Key::Char('d')), tiny()).is_err());
+        keys(&mut e, "\x1b\tee2n\x15chosen\n");
+        assert_eq!(e.graph().edges[0].to, "collect.chosen");
+        assert_eq!(e.graph().edges[1].from, "choose.false");
+        assert_eq!(e.graph().edges[1].to, "collect.false");
+        keys(&mut e, "1");
+        for key in ['f', 'd'] {
+            assert!(e.event(Event::Key(Key::Char(key)), tiny()).is_err());
+        }
+        keys(&mut e, "\x1bzz");
+        assert_eq!(e.graph().edges[0].from, "choose.true");
+        assert_eq!(e.graph().edges[0].to, "collect.true");
+        assert_eq!(task(&e)["fallback"], "true");
     }
 
     // Reach a real button through its on-screen cells, paging by touch only.
@@ -745,7 +796,9 @@ mod tests {
         e.event(Event::Paste("review".into()), tiny()).unwrap();
         tap(&mut e, Action::Apply);
         assert_eq!(task(&e)["inputs"], json!({"review":"json"}));
-        keys(&mut e, "tsecond\n2d");
+        keys(&mut e, "1f");
+        assert_eq!(task(&e)["inputs"], json!({"review":"text"}));
+        keys(&mut e, "1ftsecond\n2d");
         assert_eq!(task(&e)["inputs"], json!({"review":"json"}));
     }
 }

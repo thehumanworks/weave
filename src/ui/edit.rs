@@ -496,13 +496,15 @@ impl Editor {
                     anyhow::bail!("Detach before editing")
                 };
                 if ty != p.output() {
-                    let passthrough = matches!(p, Primitive::Decision(_) | Primitive::Loop { .. });
+                    let both = p.is_writer()
+                        || matches!(p, Primitive::Decision(_) | Primitive::Loop { .. });
+                    let output = format!("{}.out", node.id);
                     ensure!(
-                        !next.edges.iter().any(|e| e
-                            .from
-                            .split_once('.')
-                            .is_some_and(|(id, _)| id == node.id)
-                            || ((passthrough || p.is_writer()) && e.touches(&node.id))),
+                        !next.edges.iter().any(|e| if both {
+                            e.touches(&node.id)
+                        } else {
+                            e.from == output
+                        }),
                         "Disconnect first (x) to change format"
                     );
                 }
@@ -1178,7 +1180,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn fields(&mut self) -> Result<()> {
+    fn fields(&mut self) -> Result<()> {
         use Field::*;
         let node = self.selected()?;
         let mut m = Menu::new(format!("Edit {}", node.id));
