@@ -41,6 +41,27 @@ assert json.loads(report["nodes"]["combine"]["output"]) == {
 }
 print("PASS local shell example")
 
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    os.environ["WEAVE_STATE_DIR"] = str(root / "state")
+    binary = Path(sys.argv[1]).resolve()
+    def example(name):
+        return subprocess.check_output(
+            [binary, "run", Path("examples", f"{name}.json").resolve(), "--json"],
+            cwd=root, timeout=15,
+        )
+
+    data = json.loads(weave("run", "examples/data.json"))
+    assert data == {"prompt": "Review the staged changes.", "options": {"lines": 3, "include_tests": True}}
+    (root / "docs/images").mkdir(parents=True)
+    source = Path("docs/images/review.png").read_bytes()
+    (root / "docs/images/review.png").write_bytes(source)
+    assert json.loads(example("files"))["success"]
+    assert (root / "weave-review-copy.png").read_bytes() == source
+    listing = json.loads(example("listing"))
+    assert (root / "test.txt").read_bytes() == listing["nodes"]["shell"]["output"].encode()
+print("PASS data, media and listing examples")
+
 with tempfile.TemporaryDirectory() as state:
     os.environ["WEAVE_STATE_DIR"] = state
     failure = subprocess.run([sys.argv[1], "run", "examples/recovery.json", "--json"],

@@ -1,0 +1,31 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "original",
+      "task": { "kind": "file_input", "format": "image", "path": "docs/images/review.png" },
+      "position": { "x": 0, "y": 2 }
+    },
+    {
+      "id": "pass",
+      "task": {
+        "kind": "shell",
+        "command": "{{original.out}} | cat",
+        "template": true,
+        "inputs": { "original": "image" },
+        "output": "image"
+      },
+      "position": { "x": 30, "y": 2 }
+    },
+    {
+      "id": "copy",
+      "task": { "kind": "file_output", "format": "image", "path": "weave-review-copy.png" },
+      "position": { "x": 60, "y": 2 }
+    }
+  ],
+  "edges": [
+    { "from": "original.out", "to": "pass.original" },
+    { "from": "pass.out", "to": "copy.in" }
+  ]
+}

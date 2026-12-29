@@ -148,6 +148,34 @@ proptest! {
     }
 
     #[test]
+    fn literal_sources_and_writer_bindings_survive_edits(
+        value in ".{0,80}", n in any::<u64>(), flags in prop::collection::vec(any::<bool>(),0..16),
+        position in position(), renamed in "[a-z][a-z0-9_]{0,20}", as_file in any::<bool>(),
+    ) {
+        // The producer can be renamed independently of the receiving port.
+        let mut graph=load(&json!({"version":1,"nodes":[
+            {"id":"literal","task":{"kind":"json_input","value":{"kind":value,"value":n,"flags":flags}}},
+            {"id":"relay","task":{"kind":"shell","template":true,"command":"{{payload.out}}",
+                "inputs":{"payload":"json"},"output":"json"}},
+            {"id":"save","task":if as_file {json!({"kind":"file_output","format":"json","path":"result.json"})}
+                else {json!({"kind":"json_output"})}}
+        ],"edges":[{"from":"literal.out","to":"relay.payload"},{"from":"relay.out","to":"save.in"}]}));
+        graph.nodes[0].id=format!("src_{renamed}");
+        graph.edges[0].from=format!("src_{renamed}.out");
+        let plan=graph.validate().unwrap();
+        graph.nodes[2].position=Some(position);
+        place_missing(&mut graph);
+        let mut reopened=reload(&graph);
+        prop_assert_eq!(reopened.nodes[2].position,Some(position));
+        prop_assert_eq!(reopened.validate().unwrap(),plan.clone());
+        let edge=reopened.edges.remove(0);
+        prop_assert!(reload(&reopened).validate().is_err());
+        prop_assert_eq!(reopened.draft().unwrap().missing,vec!["relay.payload"]);
+        reopened.edges.insert(0,edge);
+        prop_assert_eq!(reload(&reopened).validate().unwrap(),plan);
+    }
+
+    #[test]
     fn arbitrary_links_match_transitive_closure(
         mut links in any::<Links>(), force_dag in any::<bool>(),
         positions in prop::array::uniform4(position()),

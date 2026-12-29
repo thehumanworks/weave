@@ -1,0 +1,36 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "note",
+      "task": { "kind": "text_input", "value": "Review the staged changes." },
+      "position": { "x": 0, "y": 0 }
+    },
+    {
+      "id": "options",
+      "task": { "kind": "json_input", "value": { "lines": 3, "include_tests": true } },
+      "position": { "x": 0, "y": 8 }
+    },
+    {
+      "id": "combine",
+      "task": {
+        "kind": "shell",
+        "command": "cat",
+        "inputs": { "prompt": "text", "options": "json" },
+        "output": "json"
+      },
+      "position": { "x": 30, "y": 4 }
+    },
+    {
+      "id": "result",
+      "task": { "kind": "json_output" },
+      "position": { "x": 60, "y": 4 }
+    }
+  ],
+  "edges": [
+    { "from": "note.out", "to": "combine.prompt" },
+    { "from": "options.out", "to": "combine.options" },
+    { "from": "combine.out", "to": "result.in" }
+  ]
+}

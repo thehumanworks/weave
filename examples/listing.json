@@ -1,0 +1,9 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    { "id": "shell", "task": { "kind": "shell", "command": "ls -la" }, "position": { "x": 3, "y": 1 } },
+    { "id": "save", "task": { "kind": "file_output", "path": "test.txt" }, "position": { "x": 7, "y": 9 } }
+  ],
+  "edges": [{ "from": "shell.out", "to": "save.in" }]
+}
