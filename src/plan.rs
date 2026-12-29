@@ -12,7 +12,7 @@ const MAX_PORTS: usize = 32;
 /// Immutable, topologically ordered and independent of the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    pub on_failure: OnFailure,
+    pub(crate) on_failure: OnFailure,
     pub(crate) steps: Vec<Step>,
     pub(crate) outputs: BTreeMap<String, usize>,
 }

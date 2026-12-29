@@ -148,26 +148,28 @@ fn rerun_blocks_the_whole_chain_before_slow_sibling_finishes() {
         ]
     }));
     let cancel = AtomicBool::new(false);
-    assert!(graph.run(2, &cancel, |_| {}).success);
+    assert!(graph.run(2, &cancel, |_| {}).unwrap().success);
     fs::remove_file(path.join("ran")).unwrap();
     fs::remove_file(path.join("ready")).unwrap();
     fs::write(path.join("fail"), []).unwrap();
 
     let active = AtomicUsize::new(0);
-    let report = graph.run(2, &cancel, |event| {
-        if let Update::Status(id, record) = event {
-            match record.state {
-                State::Running => assert!(active.fetch_add(1, Relaxed) < 2),
-                State::Failed { .. } | State::Succeeded { .. } => {
-                    active.fetch_sub(1, Relaxed);
+    let report = graph
+        .run(2, &cancel, |event| {
+            if let Update::Status(id, record) = event {
+                match record.state {
+                    State::Running => assert!(active.fetch_add(1, Relaxed) < 2),
+                    State::Failed { .. } | State::Succeeded { .. } => {
+                        active.fetch_sub(1, Relaxed);
+                    }
+                    State::Blocked { .. } if id == "tail" => {
+                        fs::write(path.join("release"), []).unwrap()
+                    }
+                    _ => {}
                 }
-                State::Blocked { .. } if id == "tail" => {
-                    fs::write(path.join("release"), []).unwrap()
-                }
-                _ => {}
             }
-        }
-    });
+        })
+        .unwrap();
     assert!(!report.success);
     assert_eq!(report.nodes["a"].state.label(), "failed");
     assert_eq!(report.nodes["b"].state.output(), Some("slow"));
@@ -190,13 +192,15 @@ fn cancellation_blocks_descendants_of_both_in_flight_workers() {
     }));
     let ready = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
-    let report = graph.run(2, &cancel, |event| {
-        if let Update::Chunk("a" | "b", _, b"x") = event
-            && ready.fetch_add(1, Relaxed) == 1
-        {
-            cancel.store(true, Relaxed);
-        }
-    });
+    let report = graph
+        .run(2, &cancel, |event| {
+            if let Update::Chunk("a" | "b", _, b"x") = event
+                && ready.fetch_add(1, Relaxed) == 1
+            {
+                cancel.store(true, Relaxed);
+            }
+        })
+        .unwrap();
     assert!(!report.success);
     assert_eq!(ready.load(Relaxed), 2);
     for id in ["a", "b", "c"] {
@@ -209,7 +213,7 @@ fn cancellation_blocks_descendants_of_both_in_flight_workers() {
         assert!(
             matches!(event, Update::Status(_, record) if !matches!(record.state, State::Running))
         );
-    });
+    }).unwrap();
     assert_eq!(skipped.nodes["left"].state.error(), Some("a cancelled"));
     assert_eq!(skipped.nodes["right"].state.error(), Some("b cancelled"));
 }
@@ -266,4 +270,15 @@ fn sibling_pipes_do_not_survive_exec() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn ephemeral_api_never_silently_ignores_automatic_rollback() {
+    let graph = plan(json!({"version":1,"on_failure":"rollback","nodes":[
+        shell("start", "exit 42", json!({}))
+    ],"edges":[]}));
+    let error = graph
+        .run(1, &AtomicBool::new(false), |_| panic!("dispatched a task"))
+        .unwrap_err();
+    assert!(error.to_string().contains("automatic rollback"));
 }

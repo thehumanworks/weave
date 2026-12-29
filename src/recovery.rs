@@ -166,7 +166,7 @@ struct Snapshot {
 impl Snapshot {
     fn fresh(workflow: Workflow) -> Result<Self> {
         let plan = workflow.validate()?;
-        let records = Run::new(&plan, 1).records;
+        let records = vec![Record::default(); plan.len()];
         Ok(Self {
             workflow,
             plan,
@@ -216,7 +216,7 @@ impl Snapshot {
         } else {
             Vec::new()
         };
-        let mut report = Run::restore(&self.plan, 1, self.records).report();
+        let mut report = Report::from_records(&self.plan, self.records);
         report.success = info.status == Status::Succeeded;
         report.rollback = self.rollback;
         report.uncompensated = uncovered;
@@ -233,9 +233,9 @@ impl Snapshot {
     // outputs into the scheduler. A failed transition discards this view.
     fn change<T>(&mut self, jobs: usize, f: impl FnOnce(&mut Run<'_>) -> Result<T>) -> Result<T> {
         let mut run = Run::restore(&self.plan, jobs, std::mem::take(&mut self.records));
-        let result = f(&mut run)?;
+        let result = f(&mut run);
         self.records = run.records;
-        Ok(result)
+        result
     }
 
     fn undo_order(&self) -> Vec<usize> {

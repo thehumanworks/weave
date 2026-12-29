@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     adapter,
+    model::OnFailure,
     plan::Plan,
     process::{Outcome, Stream},
 };
@@ -333,21 +334,18 @@ impl<'a> Run<'a> {
             }
         })
     }
+}
 
-    pub fn report(self) -> Report {
-        Report {
-            success: self.records.iter().all(|r| r.state.output().is_some()),
-            outputs: self
-                .plan
-                .outputs()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-            nodes: self
-                .plan
+impl Report {
+    pub(crate) fn from_records(plan: &Plan, records: Vec<Record>) -> Self {
+        Self {
+            success: records.iter().all(|r| r.state.output().is_some()),
+            outputs: plan.outputs().map(|(k, v)| (k.into(), v.into())).collect(),
+            nodes: plan
                 .steps
                 .iter()
                 .map(|s| s.id.clone())
-                .zip(self.records)
+                .zip(records)
                 .collect(),
             rollback: BTreeMap::new(),
             uncompensated: Vec::new(),
@@ -378,17 +376,20 @@ impl Record {
 }
 
 impl Plan {
-    /// In-memory forward execution. Durable invocations use recovery::start.
+    /// Execute in memory. Use [`crate::recovery::start`] for recovery or automatic rollback.
     pub fn run(
         &self,
         jobs: usize,
         cancel: &AtomicBool,
         observe: impl Fn(Update<'_>) + Sync,
-    ) -> Report {
+    ) -> Result<Report> {
+        ensure!(
+            self.on_failure == OnFailure::Keep,
+            "ephemeral execution cannot perform automatic rollback. Use a saved run or set on_failure to keep"
+        );
         let mut run = Run::new(self, jobs);
-        run.drive(None, cancel, &observe, |_, _, _| Ok(()))
-            .expect("validated DAG makes progress");
-        run.report()
+        run.drive(None, cancel, &observe, |_, _, _| Ok(()))?;
+        Ok(Report::from_records(self, run.records))
     }
 }
 

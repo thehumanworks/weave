@@ -100,11 +100,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let cancel = interrupt_flag()?;
             let jobs = workers.jobs.into();
             if ephemeral {
-                ensure!(
-                    workflow.on_failure == OnFailure::Keep,
-                    "--ephemeral cannot perform automatic rollback. Use a saved run or set on_failure to keep"
-                );
-                let report = workflow.validate()?.run(jobs, &cancel, observe(json));
+                let report = workflow.validate()?.run(jobs, &cancel, observe(json))?;
                 if json {
                     write_json(&report)?;
                 } else {
