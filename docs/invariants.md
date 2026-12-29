@@ -1,6 +1,6 @@
 # What must survive an edit and a run
 
-[Wire binding](templates.md), [native values and files](data-nodes.md) and [recovery](recovery-design.md) extend these rules with specific failure cases and checks.
+[Control flow and limits](control-flow.md), [workflow files](browser.md), [wire binding](templates.md), [native values and files](data-nodes.md) and [recovery](recovery-design.md) extend these rules with specific failure cases and checks.
 
 Start on a small tap-only terminal. Place **diff** and **review**, wire the staged diff to the reviewer and save. A second writer adds **check** on the same diff and **synthesis** on both reviews, omitting coordinates. Open on a wide terminal, move a card, save again and run. Both orders must give synthesis the same two named inputs, exactly once. Run again. This time one reviewer prints a plausible answer and exits unsuccessfully. Synthesis must never launch, even if the successful review from the last run is still visible.
 
@@ -22,6 +22,6 @@ starts empty. An explicit retry is another attempt in the same saved run.
 
 ## Progress and assumptions
 
-For a finite acyclic graph, a pending node with a failed, cancelled or blocked prerequisite must become **blocked** with a cause, even while another prerequisite is unfinished. Propagate this through descendants. Independent ready nodes eventually run while capacity is available. Each invocation eventually terminates, including failure and cancellation. No success is required for progress.
+For an unconditional finite acyclic graph, a pending node with a failed, cancelled or blocked prerequisite must become **blocked** with a cause, even while another prerequisite is unfinished. Propagate this through descendants. Independent ready nodes eventually run while capacity is available. Each invocation eventually terminates, including failure and cancellation. No success is required for progress.
 
 Assume fair scheduling and delivery of process outcomes, a functioning OS that can start, time out or reap processes, and finite work or enforced deadlines. A child can fill both pipes, ignore input or leave descriptors open in descendants. Drain concurrently and bound the wait. Check a join with a failed and a slow branch, chained skips, timeouts and cancellation. Check temporal properties separately from safety. A bounded state search cannot establish OS behaviour or arbitrary graph sizes.
