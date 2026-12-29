@@ -1,6 +1,6 @@
 # Weave
 
-Weave is a native terminal editor and runner for graphs of shell commands, Claude Code, Codex and Pi. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. Results stay out of the file.
+Weave is a native terminal editor and runner for graphs of shell commands, Claude Code, Codex and Pi. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. The editor and CLI save each run separately, so you can [retry a failed branch, resume interrupted work or roll back](docs/recovery.md).
 
 ![The agent-extended staged review open in the running editor, with two paths from the diff and two distinct inputs to Pi](docs/images/review.png)
 
@@ -32,6 +32,8 @@ weave run examples/local.json --json
 
 ![The successful shell workflow and the typed result shown in the inspector](docs/images/local.png)
 
+**Saved runs contain code, prompts, output and diagnostics in plaintext.** They stay in your private local state directory. Use `weave run FILE --ephemeral` for a run without history. [Storage, deletion and limits](docs/recovery.md#where-data-lives).
+
 ## From a phone to an agent and back
 
 1. Open a terminal on the development machine, for example over SSH from a phone. Run `weave edit review.json` in the target Git checkout. A new path starts an empty workflow.
@@ -46,6 +48,25 @@ weave run examples/local.json --json
 ![A 38-column text terminal after connecting the staged diff to Claude](docs/images/phone.png)
 
 **Run only trusted workflows.** Commands inherit the working directory, environment and permissions of the Weave process. Agent nodes launch the installed `claude`, `codex` and `pi` executables from PATH. Configure them first. A real run can send staged code to your providers and use your account quota. Opening, laying out, saving and validating never invoke the workflow.
+
+## Retry just the failed work
+
+If Codex fails, select **codex** and open **Menu → Runs & recovery** (**u**). Choose the failed run, then **Retry selected**. Review the commands and tap **Apply**. Weave uses the original diff and the successful Claude review, even if you have staged new changes. Pi runs once both reviews have succeeded. Press **r** on the canvas for a fresh run with today’s index.
+
+Try the same recovery locally. [This shell workflow](examples/recovery.json) deliberately fails the first review and prints messages to simulate each action. No accounts are needed. Replace `ID` with the run ID Weave prints.
+
+```sh
+weave run examples/recovery.json
+weave retry ID --from review --dry-run
+weave retry ID --from review
+weave show ID --history
+```
+
+The final output is `Approved ticket-42`. To try the three simulated undo commands, use `weave rollback ID --dry-run` and then `weave rollback ID`. **Rollback runs only the hooks you provide.** A shell or provider can leave effects behind even when it reports failure.
+
+<img src="docs/images/retry-failed.png" width="220" alt="A failed review blocks publication in a phone terminal">
+<img src="docs/images/retry-plan.png" width="220" alt="The phone shows two commands to retry and one result to keep">
+<img src="docs/images/retry-done.png" width="220" alt="After Apply, all three nodes have succeeded">
 
 ## Controls
 
@@ -62,6 +83,8 @@ weave run examples/local.json --json
 | Undo or redo | **z** or **y** |
 | Validate, run or stop | **v**, **r**. The editor runs its current draft, including unsaved edits. |
 | Inspect output, errors and logs | **Enter** or **i**, **Tab** to switch nodes, arrows or Page Up/Down to scroll |
+| Recover a saved run | **u**, choose a run, **s** retry selected, **t** retry failures, **m** resume, **f** fresh, **b** rollback, **x** resolve, **y** apply |
+| Configure rollback | **e b** edits a primitive’s command. **Space b** toggles automatic rollback on failure. |
 | Save or reload | **s** or **o** |
 | Switch between graphics and text on a compatible terminal | **t** or tap **KITTY** / **TEXT** in the header |
 | All actions, help, back, quit | **Space**, **?**, **Esc**, **q** |
@@ -73,7 +96,9 @@ Weave probes for the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/g
 ## Reference and checks
 
 - [File format, CLI reports and reusable nodes](docs/workflows.md) · [JSON Schema](schema/workflow-v1.json)
-- [Original design invariants](docs/invariants.md) · [TLA+ scheduler and counterexamples](formal/README.md)
+- [Recovery guide](docs/recovery.md) · [Storage decisions](docs/recovery-design.md) · [Storage comparison](benchmarks/storage/README.md)
+- [Original design invariants](docs/invariants.md) · [TLA+ models and counterexamples](formal/README.md)
+- [Replay the recorded Claude, Codex and Pi interactions offline](tests/recordings/README.md)
 - [Verification, measurements and limits](docs/verification.md)
 
 Run `nix develop -c ./scripts/check` for formatting, Clippy, Rust tests, schema checks, real subprocesses, PTY acceptance, graphics decoding and TLC. The provider test is separate and uses locally served replies.

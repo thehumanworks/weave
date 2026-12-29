@@ -1,0 +1,82 @@
+{
+  "system": "macOS-27.4-arm64-arm-64bit-Mach-O",
+  "binary": "weave",
+  "sha256": "0fccc9e0b3befdb31c9322ff6e2972d544014d92cdb6a9aa2229079b0a6212ae",
+  "samples": 180,
+  "target_hz": 60,
+  "grid": "100x30",
+  "pixels": "1000x600",
+  "fixture": "single",
+  "results": [
+    {
+      "mode": "text",
+      "case": "idle",
+      "wall_s": 3.0035,
+      "cpu_s": 0.000755,
+      "cpu_pct": 0.025,
+      "sampled_peak_rss_bytes": 6045696,
+      "pty_bytes_per_s": 0
+    },
+    {
+      "mode": "text",
+      "case": "drag",
+      "wall_s": 3.0008,
+      "cpu_s": 0.023794,
+      "cpu_pct": 0.793,
+      "sampled_peak_rss_bytes": 6635520,
+      "pty_bytes_per_s": 65652,
+      "moves_per_s": 59.98,
+      "p50_ms": 0.197,
+      "p95_ms": 0.353
+    },
+    {
+      "mode": "text",
+      "case": "stream",
+      "wall_s": 3.0013,
+      "cpu_s": 0.045902,
+      "cpu_pct": 1.529,
+      "sampled_peak_rss_bytes": 8699904,
+      "pty_bytes_per_s": 66514,
+      "writes_per_pipe": 249,
+      "bytes_per_pipe_per_s": 21239,
+      "moves_per_s": 59.97,
+      "p50_ms": 0.17,
+      "p95_ms": 0.352
+    },
+    {
+      "mode": "kitty",
+      "case": "idle",
+      "wall_s": 3.0015,
+      "cpu_s": 0.000775,
+      "cpu_pct": 0.026,
+      "sampled_peak_rss_bytes": 6602752,
+      "pty_bytes_per_s": 0
+    },
+    {
+      "mode": "kitty",
+      "case": "drag",
+      "wall_s": 3.0032,
+      "cpu_s": 0.101551,
+      "cpu_pct": 3.381,
+      "sampled_peak_rss_bytes": 7995392,
+      "pty_bytes_per_s": 155686,
+      "moves_per_s": 59.94,
+      "p50_ms": 0.56,
+      "p95_ms": 1.029
+    },
+    {
+      "mode": "kitty",
+      "case": "stream",
+      "wall_s": 3.0032,
+      "cpu_s": 0.149191,
+      "cpu_pct": 4.968,
+      "sampled_peak_rss_bytes": 10420224,
+      "pty_bytes_per_s": 155704,
+      "writes_per_pipe": 248,
+      "bytes_per_pipe_per_s": 21140,
+      "moves_per_s": 59.94,
+      "p50_ms": 0.916,
+      "p95_ms": 1.125
+    }
+  ]
+}

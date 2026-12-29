@@ -1,7 +1,7 @@
 # Selective retry and fresh runs
 
 Run `nix develop -c ./formal/retry/check` at the repository root. Add
-`--traces` to see all four counterexamples. After a deliberate change,
+`--traces` to see all five counterexamples. After a deliberate change,
 use `--update` and review the [fixture](transitions.tsv) diff.
 
 [Retry.tla](Retry.tla) uses [Diamond](../Diamond.tla) for the immutable
