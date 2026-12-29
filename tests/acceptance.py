@@ -615,7 +615,9 @@ def native_nodes(binary, root):
         ui.tap("Back")
         src.write_bytes(b"new\xff")
         ui.tap("Run", last=True)
-        ui.wait_for("failed")
+        # The node can fail a frame before the worker has closed its journal
+        # and the editor has enabled configuration changes.
+        ui.wait_for("file_output failed · 0 blocked")
         assert dest.read_bytes() == payload
         ui.tap("Menu")
         ui.tap("Edit node")
