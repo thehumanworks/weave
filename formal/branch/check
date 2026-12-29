@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--update|--traces) ;;
+    *) echo "usage: ./formal/branch/check [--update|--traces]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null; then
+    exec nix shell --extra-experimental-features 'nix-command flakes' \
+        github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6#tlaplus \
+        --command sh ./check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp ./*.tla ./*.cfg "$work/"
+(
+    cd "$work"
+    traces=$*
+    run_model() {
+        model=$1 name=$2 expected=$3 message=$4
+        shift 4
+        code=0
+        tlc -workers 1 -fp 0 -metadir "$name.states" -config "$name" "$@" "$model" > "$name.log" 2>&1 || code=$?
+        if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+            cat "$name.log" >&2
+            exit 1
+        fi
+        printf '%s %s  ' "$model" "$name"
+        if [ "$expected" = 0 ]; then
+            grep '^[0-9]* states generated' "$name.log"
+        elif [ "$traces" = --traces ]; then
+            cat "$name.log"
+        else
+            printf 'Expected counterexample found. %s\n' "$message"
+        fi
+    }
+    run_model Selection Selection 0 'No error has been found.' -userFile rows
+    run_model Selection Tie 12 'Invariant Correct is violated by the initial state'
+    run_model Selection Filter 12 'Invariant Correct is violated by the initial state'
+
+    run_model Branch Safety 0 'No error has been found.' -userFile outcomes
+    run_model Branch Liveness 0 'No error has been found.'
+    run_model Branch Early 12 'Invariant ExactInputs is violated.'
+    run_model Branch Eager 12 'Invariant RightOnly is violated.'
+    run_model Branch Stale 12 'Invariant ExactInputs is violated.'
+    run_model Branch Flip 13 'Action property PreservesDecisions is violated.'
+    run_model Branch Wait 13 'Temporal properties were violated.'
+
+    # Keep the commas inside the final, quoted list of names.
+    awk -F ', ' 'BEGIN { OFS="\t" }
+        NF != 8 {exit 1}
+        {sub(/^<<"/,"",$1); sub(/"$/,"",$1); sub(/^"/,"",$8); sub(/">>$/,"",$8); print}' rows > cases
+    sort -u cases > selection.tsv
+    test "$(wc -l < selection.tsv)" -eq 162
+    awk -F '"' 'BEGIN { OFS="\t" } NF != 13 {exit 1} {print $2,$4,$6,$8,$10,$12}' outcomes > cases
+    sort -u cases > endings.tsv
+    test "$(wc -l < endings.tsv)" -eq 15
+)
+for fixture in selection.tsv endings.tsv; do
+    if [ "$*" = --update ]; then
+        cp "$work/$fixture" "$fixture"
+    else
+        diff -u "$fixture" "$work/$fixture"
+    fi
+done

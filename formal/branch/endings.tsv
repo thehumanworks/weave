@@ -1,0 +1,15 @@
+-	F	X	X	X	X
+-	S	X	X	X	X
+l	F	B	X	B	B
+l	S	F	X	B	B
+l	S	S	X	S	S
+lr	F	B	F	B	B
+lr	F	B	S	B	B
+lr	S	F	F	B	B
+lr	S	F	S	B	B
+lr	S	S	F	B	B
+lr	S	S	S	S	S
+r	F	X	F	B	B
+r	F	X	S	S	S
+r	S	X	F	B	B
+r	S	X	S	S	S
