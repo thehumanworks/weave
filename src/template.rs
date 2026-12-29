@@ -9,6 +9,33 @@ use crate::model::Primitive;
 const OPEN: &str = "{{";
 const END: &str = ".out}}";
 
+// Preserve tokens stored as literal text when only surrounding prose or
+// command arguments changed. Choosing Vars always expresses intent.
+pub(crate) fn enabled_on_edit(task: &Primitive, value: &str, inserted: bool) -> bool {
+    fn markers(text: &str) -> impl Iterator<Item = &str> {
+        text.split(OPEN).skip(1).filter_map(|token| {
+            let key = token
+                .split_once("}}")
+                .map_or(token.trim_end_matches('}'), |(key, _)| key);
+            key.strip_suffix(".out")
+        })
+    }
+    if markers(value).next().is_none() {
+        return false;
+    }
+    if inserted || task.is_template() || markers(value).ne(markers(task.instruction())) {
+        return true;
+    }
+    // Adding a pipe or redirect to a bare starter makes it a stream selector.
+    matches!(task, Primitive::Shell(_))
+        && task.instruction().trim().starts_with(OPEN)
+        && task.instruction().trim().ends_with(END)
+        && value
+            .trim_start()
+            .strip_prefix(task.instruction().trim())
+            .is_some_and(|tail| tail.trim_start().starts_with(['>', '|']))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Template {
     /// Ranges of port names in the original instruction. No copy per reference.

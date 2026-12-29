@@ -436,3 +436,29 @@ fn phone_palette_drag_and_port_taps_wire_a_single_fixed_input() {
     assert!(e.graph().validate().is_ok());
     assert!(e.targets(0).is_err());
 }
+
+#[test]
+fn other_template_syntax_and_unchanged_literal_names_remain_data() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"shell","command":"echo note"}},
+        {"id":"sink","task":{"kind":"shell","command":"cat"}},
+        {"id":"ask","task":{"kind":"claude","prompt":"Explain the literal {{source.out}}"}}
+    ],"edges":[]}));
+    let v = screen();
+    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    assert_eq!(instruction(&e), ("{{source.out}}", true));
+    let command = "docker inspect -f '{{.State.Running}}' some | cat";
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.action(Action::Clear, v).unwrap();
+    e.event(Event::Paste(command.into()), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(instruction(&e), (command, false));
+    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.event(Event::Paste(".".into()), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(
+        instruction(&e),
+        ("Explain the literal {{source.out}}.", false)
+    );
+}

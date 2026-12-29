@@ -2,6 +2,7 @@
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
 mod edit;
 mod grid;
+mod help;
 mod input;
 mod live;
 mod routes;
@@ -21,6 +22,7 @@ use std::{
 use self::{
     edit::{Action, Field, Menu},
     grid::Grid,
+    help::Guide,
     input::Input,
     live::Live,
     scene::{Hit, View},
@@ -59,9 +61,7 @@ enum Mode {
     Menu(Menu),
     Edit(Field, Input),
     Inspect,
-    Help {
-        keys: bool,
-    },
+    Help(Guide),
     Review(runs::Review),
 }
 
@@ -308,12 +308,13 @@ impl Editor {
                     self.action(action, view)?;
                 }
             }
-            Mode::Inspect | Mode::Help { .. } | Mode::Review(_) => match key {
+            Mode::Help(guide) if matches!(key, Key::Tab | Key::BackTab) => {
+                let next = guide.others()[usize::from(key == Key::BackTab)];
+                self.action(Action::Help(next), view)?;
+            }
+            Mode::Inspect | Mode::Help(_) | Mode::Review(_) => match key {
                 Key::Char('y') if matches!(self.mode, Mode::Review(_)) => self.confirm()?,
                 Key::Enter | Key::Char('q' | 'i' | '?') => self.escape(),
-                Key::Tab | Key::BackTab if matches!(self.mode, Mode::Help { .. }) => {
-                    self.action(Action::Help, view)?
-                }
                 Key::Tab if matches!(self.mode, Mode::Inspect) => self.next(1, view),
                 Key::BackTab if matches!(self.mode, Mode::Inspect) => self.next(-1, view),
                 Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(1),
@@ -391,7 +392,7 @@ impl Editor {
             let down = button == Mouse::ScrollDown;
             match &mut self.mode {
                 Mode::Menu(m) => m.shift(if down { 1 } else { -1 }),
-                Mode::Help { .. } | Mode::Inspect | Mode::Review(_) => {
+                Mode::Help(_) | Mode::Inspect | Mode::Review(_) => {
                     self.scroll = self.scroll.saturating_add_signed(if down { 3 } else { -3 })
                 }
                 _ => self.camera = pos(self.camera.x, self.camera.y + if down { 3 } else { -3 }),

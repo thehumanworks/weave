@@ -92,7 +92,7 @@ pub(super) enum Action {
     Undo,
     Redo,
     Inspect,
-    Help,
+    Help(Guide),
     Scroll(isize),
     Page(isize),
     Center,
@@ -139,7 +139,7 @@ impl Action {
             Key::Char('f') => Center,
             Key::Char('t') => ToggleRenderer,
             Key::Char(' ') => Menu,
-            Key::Char('?') => Help,
+            Key::Char('?') => Help(Guide::Wires),
             Key::Char('q') => Quit,
             _ => return None,
         })
@@ -509,10 +509,8 @@ impl Editor {
                 self.mode = Mode::Inspect;
                 self.scroll = 0;
             }
-            Help => {
-                self.mode = Mode::Help {
-                    keys: matches!(self.mode, Mode::Help { keys: false }),
-                };
+            Help(page) => {
+                self.mode = Mode::Help(page);
                 self.scroll = 0;
             }
             Scroll(n) => self.scroll = self.scroll.saturating_add_signed(n),
@@ -625,7 +623,7 @@ impl Editor {
         use Action::*;
         let mut m = edit::Menu::new("Workflow");
         m.add('u', "Runs & recovery", Runs);
-        m.add('?', "Help · inputs & keys", Help);
+        m.add('?', "Help · I/O, data & keys", Help(Guide::Wires));
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
@@ -1212,9 +1210,7 @@ impl Editor {
                 p.set_timeout_ms(timeout);
             }
             (Instruction, Task::Primitive(p)) => {
-                if value != p.instruction() || input.inserted_variable {
-                    p.edit_instruction(value);
-                }
+                p.edit_instruction(value, input.inserted_variable);
             }
             (
                 Model,

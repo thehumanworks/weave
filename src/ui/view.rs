@@ -16,11 +16,11 @@ const PANEL: u32 = 0x161e2a;
 const CARD: u32 = 0x1a2331;
 const ACTIVE: u32 = 0x1c3036;
 const BORDER: u32 = 0x405369;
-const INK: u32 = 0xeef4fa;
+pub(super) const INK: u32 = 0xeef4fa;
 pub(super) const MINT: u32 = 0x63e6c4;
 pub(super) const MUTED: u32 = 0x8da3bb;
 const VIOLET: u32 = 0xc2a5fc;
-const SKY: u32 = 0x83c7fb;
+pub(super) const SKY: u32 = 0x83c7fb;
 const GOLD: u32 = 0xf5c77e;
 const CORAL: u32 = 0xff907e;
 
@@ -151,12 +151,16 @@ impl View {
                 ("Down", Scroll(self.page() as isize)),
                 ("Apply", Confirm),
             ],
-            Mode::Help { keys } => vec![
-                ("Back", Back),
-                ("Up", Scroll(-(self.page() as isize))),
-                ("Down", Scroll(self.page() as isize)),
-                (if *keys { "I/O" } else { "Keys" }, Help),
-            ],
+            Mode::Help(guide) => {
+                let [first, second] = guide.others();
+                vec![
+                    ("Back", Back),
+                    ("Up", Scroll(-(self.page() as isize))),
+                    ("Down", Scroll(self.page() as isize)),
+                    (first.label(), Help(first)),
+                    (second.label(), Help(second)),
+                ]
+            }
             Mode::Inspect | Mode::Review(_) => vec![
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
@@ -343,7 +347,7 @@ impl Editor {
                 }
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
                 Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
-                Mode::Help { .. } => "↑↓ scroll · Tab swap".into(),
+                Mode::Help(_) => "↑↓ scroll · Tab page".into(),
                 Mode::Inspect | Mode::Review(_) => "↑↓ scroll · Esc back".into(),
             }
         };
@@ -510,101 +514,6 @@ impl Editor {
     }
 }
 
-const IO_HELP: &[(u32, &str)] = &[
-    (MINT, "One wire into a shell"),
-    (
-        INK,
-        "The shell reads the previous node’s exact output on stdin. No JSON wrapper.",
-    ),
-    (SKY, "ls -la  →  cat > test.txt"),
-    (INK, "Or use the starter and add a redirect."),
-    (SKY, "{{shell.out}} > test.txt"),
-    (
-        INK,
-        "Use >> to append. Use | tee test.txt to save and forward the listing.",
-    ),
-    (MINT, "\nUsing variables"),
-    (
-        INK,
-        "Choose Edit → Command or Prompt. Tap Vars or press Tab. The name is the receiving port, initially named after the sender.",
-    ),
-    (SKY, "{{a.out}} {{b.out}} | sort"),
-    (
-        INK,
-        "Shell references go first. They send only the selected streams in order, with no added separators. All wired inputs must succeed.",
-    ),
-    (MINT, "\nShell without references"),
-    (
-        INK,
-        "Zero inputs give immediate EOF. One gives raw stdout, including newlines. Two or more give one JSON object keyed by input name.",
-    ),
-    (SKY, "{\"a\":\"hi\",\"b\":2}\njq -j .a > test.txt"),
-    (
-        INK,
-        "Here jq reads key a. A plain listing has no .a or .shell key.",
-    ),
-    (MINT, "\nClaude, Codex and Pi"),
-    (
-        INK,
-        "Agents read the prompt. Insert variables anywhere. Remaining inputs follow as one named JSON object, even for one wire.",
-    ),
-    (SKY, "Review this diff: {{diff.out}}"),
-    (MINT, "\nWhat leaves a node"),
-    (
-        INK,
-        "out carries successful stdout. A shell can return text or valid JSON. Agent replies are text. A package exposes its chosen result. Port types must match.",
-    ),
-    (
-        INK,
-        "Redirecting with > leaves stdout empty. stderr is a diagnostic log. Press Enter on a node to inspect it. A failed input blocks its consumers.",
-    ),
-    (
-        INK,
-        "Rollback commands read their own step’s successful output on stdin.",
-    ),
-];
-
-const KEYS: &str = "Canvas
-a   Add a node
-Tab / Shift+Tab   Cycle nodes
-n   Find a node
-Arrows   Move one cell
-m   Move by tap or arrows
-h j k l   Pan left, down, up, right
-f   Frame graph or center selection
-t   Toggle text / Kitty, or tap KITTY
-
-Wiring
-w   Choose a target for selected output
-x   Disconnect a wire
-Drag output to input or tap each port.
-Tap a card body to use its free input
-or create a new one on a primitive.
-
-Editing
-e   Edit configuration or make preset
-g   Package a subgraph ending here
-d   Delete this node and attached wires
-z / y   Undo / redo
-s   Save    o   Reload from disk
-Space   All actions, including Save copy
-Ctrl+U   Clear field    Ctrl+N   New line
-Tab   Insert a wired variable in a command or prompt
-
-Execution
-v   Validate    r   Run or stop
-u   Runs & recovery · select a saved run
-t   Retry failures    s   Retry selected
-m   Resume pending    b   Rollback
-f   Fresh run    x   Resolve unknown
-Review commands. Apply with y, Esc cancels.
-e b   Edit rollback command · blank removes
-Space b   Toggle automatic rollback on failure
-Enter   Inspect result and logs
-Tab   Change node while inspecting
-Esc   Back    q   Quit
-Only run trusted files. Shell commands use the current working directory.";
-
 impl Editor {
     fn panel(&mut self, g: &mut Grid, v: View) {
         let title = match &self.mode {
@@ -612,8 +521,7 @@ impl Editor {
             Mode::Edit(f, _) => f.title(),
             Mode::Inspect => "Node details",
             Mode::Review(review) => review.title,
-            Mode::Help { keys: false } => "Inputs & outputs",
-            Mode::Help { keys: true } => "Keyboard shortcuts",
+            Mode::Help(guide) => guide.title(),
             _ => return,
         };
         g.fill(0, 0, v.cols, 1, style(INK, PANEL));
@@ -706,15 +614,12 @@ impl Editor {
                     &[(INK, review.body.as_str().into())],
                 );
             }
-            Mode::Help { keys } => {
-                let blocks = if *keys {
-                    vec![(INK, KEYS.into())]
-                } else {
-                    IO_HELP
-                        .iter()
-                        .map(|&(color, text)| (color, text.into()))
-                        .collect()
-                };
+            Mode::Help(guide) => {
+                let blocks: Vec<_> = guide
+                    .blocks()
+                    .iter()
+                    .map(|&(color, text)| (color, text.into()))
+                    .collect();
                 self.scroll =
                     paragraphs(g, (2, 2, v.cols - 4, v.rows - 5), BG, self.scroll, &blocks);
             }
