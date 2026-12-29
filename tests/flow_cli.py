@@ -81,26 +81,31 @@ def crash(owner, step):
 # Hold a real child until another result is durable. The socket also lets the
 # parent wait for an orphan to finish before resolving its effect.
 BARRIER = """
-import socket, sys
+import os, socket, sys
 with socket.socket(socket.AF_UNIX) as sock:
     sock.settimeout(30)
-    sock.connect("gate")
+    sock.connect(os.getenv("GATE", "gate"))
     sys.exit(0 if sock.recv(1) == b"+" else 1)
 """
 WAIT = f"{shlex.quote(sys.executable)} -IBc {shlex.quote(BARRIER)} || exit 1; "
 
 
 @contextmanager
-def held():
+def gate_socket(name):
     with socket.socket(socket.AF_UNIX) as gate:
-        gate.bind("gate")
+        gate.bind(name)
         gate.listen()
         gate.settimeout(10)
-        with launch(*RUN) as owner:
-            child, _ = gate.accept()
-            with child:
-                child.settimeout(10)
-                yield owner, child
+        yield gate
+
+
+@contextmanager
+def held():
+    with gate_socket("gate") as gate, launch(*RUN) as owner:
+        child, _ = gate.accept()
+        with child:
+            child.settimeout(10)
+            yield owner, child
 
 
 def wait_for(first, status):
@@ -490,6 +495,18 @@ def cases(exe, tests):
                 os.chdir(root)
 
 
+def checked_transport(path):
+    # A production executable ignores the fixture port. Reject a mistaken
+    # binary before invoking any model task, including the missing-port test.
+    with (
+        path.open("rb") as binary,
+        mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data,
+    ):
+        if data.find(b"test build needs WEAVE_TEST_DECISIONS_PORT") < 0:
+            sys.exit("--transport must be compiled with --features test-transport")
+    return path.resolve(strict=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--weave", required=True, type=Path)
@@ -503,15 +520,7 @@ if __name__ == "__main__":
         (interrupted_round, 3), (interrupted_round, 4),
     ])
     if args.transport:
-        # A production executable ignores the fixture port. Reject a mistaken
-        # binary before invoking any model task, including the missing-port test.
-        with (
-            args.transport.open("rb") as binary,
-            mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data,
-        ):
-            if data.find(b"test build needs WEAVE_TEST_DECISIONS_PORT") < 0:
-                sys.exit("--transport must be compiled with --features test-transport")
-        cases(args.transport.resolve(strict=True), [
+        cases(checked_transport(args.transport), [
             (transport_guard,),
             (selection, [0.1] * 4, {}, []),
             (selection, [0.1] * 4, {"fallback": "manual"}, ["manual"]),
