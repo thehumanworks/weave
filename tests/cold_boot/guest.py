@@ -5,8 +5,10 @@ import hashlib
 import json
 import mmap
 import os
+import select
 import sqlite3
 import subprocess
+import termios
 import time
 from pathlib import Path
 
@@ -152,6 +154,115 @@ def media_crash():
     print("media both exports and attempts 1/1/2 verified, private snapshot forgotten")
 
 
+def loop_crash():
+    global run
+    flow = Path("/tmp/loop.json")
+    observed = Path("/tmp/round")
+    again, done = '{"ok":false}', '{"ok":true}'
+    if stage == 8:
+        flow.write_text(json.dumps({
+            "version": 1,
+            "nodes": [
+                {"id": "seed", "task": {"kind": "json_input", "value": {"ok": None}}},
+                {"id": "cycle", "task": {"kind": "loop", "format": "json", "max_iterations": 3}},
+                {"id": "work", "task": {
+                    "kind": "shell", "inputs": {"in": "json"}, "output": "json",
+                    "command": 'cat > /tmp/round && if test "$WEAVE_STEP_ID" = work/@1; '
+                               f"then printf '{again}'; else exec sleep 300; fi",
+                }},
+                {"id": "pick", "task": {"kind": "decision", "mode": "if", "pointer": "/ok"}},
+                {"id": "publish", "task": {
+                    "kind": "shell", "inputs": {"in": "json"}, "command": "cat",
+                }},
+            ],
+            "edges": [
+                {"from": "seed.out", "to": "cycle.seed"},
+                {"from": "cycle.out", "to": "work.in"},
+                {"from": "work.out", "to": "pick.in"},
+                {"from": "pick.false", "to": "cycle.again"},
+                {"from": "pick.true", "to": "publish.in"},
+            ],
+        }))
+        run = ""
+        interrupt(["run", str(flow)], observed, again.encode())
+
+    assert not flow.exists() and not observed.exists()
+    (summary,) = cli("runs", str(flow))
+    run = summary["run_id"]
+    assert not previous_run or run == previous_run
+    saved = cli("show", run)
+    nodes = saved["nodes"]
+    first = nodes["pick/@1"]
+    assert first["decision"]["selected"] == ["false"]
+    assert first["decision"]["reasons"]["false"] == "condition matched"
+    assert first["output"] == nodes["cycle/@2"]["output"] == again
+    if stage == 9:
+        integrity()
+        assert nodes["work/@2"]["attempt"] == 1
+        assert saved["status"] == "interrupted" and nodes["work/@2"]["status"] == "unknown"
+        assert nodes["pick/@2"]["status"] == nodes["publish"]["status"] == "pending"
+        for op in ("resume", "retry"):
+            assert not cli(op, run, code=2)["success"]
+        assert cli("show", run) == saved
+        assert not observed.exists()
+        proof = Path("/tmp/proof")
+        proof.write_text(done)
+        cli("resolve", run, "work/@2", "--revision", str(saved["revision"]), "--output", str(proof))
+        saved = cli("resume", run)
+        nodes = saved["nodes"]
+        assert not observed.exists() and nodes["pick/@1"] == first
+    assert saved["success"] and nodes["work/@1"]["attempt"] == nodes["work/@2"]["attempt"] == 1
+    assert nodes["pick/@2"]["decision"]["selected"] == ["true"]
+    assert nodes["pick/@2"]["output"] == nodes["publish"]["output"] == done
+    for step in ("cycle/@3", "work/@3", "pick/@3"):
+        assert nodes[step]["status"] == "skipped" and nodes[step]["attempt"] == 0
+    print("If false, reconciled work/@2, If true, published", done, "and skipped round 3")
+    if stage == 9:
+        cut()
+
+
+def browser_crash():
+    copy, moved = Path("copy.json"), Path("renamed.json")
+
+    def check_files(expected):
+        assert digest() == previous
+        for path in (copy, moved):
+            if path == expected:
+                assert path.read_bytes() == graph.read_bytes()
+            else:
+                assert not path.exists()
+
+    if stage == 13:
+        check_files(None)
+        print("delete survived, original intact")
+        return
+    source, keys, destination = {
+        10: (graph, b"bc\r", copy),
+        11: (copy, b"bm\r", moved),
+        12: (moved, b"bdy", None),
+    }[stage]
+    check_files(source)
+    # Keep the Recent cache in RAM so its own flushes cannot persist an edit.
+    master, slave = os.openpty()
+    termios.tcsetwinsize(slave, (35, 124))
+    editor = subprocess.Popen(
+        ["weave", "edit", "--text", source], stdin=slave, stdout=slave, stderr=slave,
+        env=dict(os.environ, WEAVE_STATE_DIR="/tmp/editor"),
+    )
+    # Wait for initial paint and a complete redraw after each key.
+    for key in [None, *keys]:
+        if key is not None:
+            os.write(master, bytes([key]))
+        frame = b""
+        while b"\x1b[?2026l" not in frame:
+            assert select.select([master], [], [], 5)[0], frame[-500:]
+            frame += os.read(master, 65536)
+    check_files(destination)
+    assert editor.poll() is None
+    print("editor still active after", source, "->", destination)
+    cut()
+
+
 if stage == 1:
     canary.write_bytes(b"BASELINE" * 512)
     graph.write_text(
@@ -211,13 +322,18 @@ if stage == 2:
     interrupt(["run", str(graph)], use_observed, b"42")
 
 assert db.is_file()
-if stage >= 7:
-    media_crash()
-    raise SystemExit(0)
-if stage in (3, 5):
+if stage in (3, 5, 9):
     wal_size = Path(str(db) + "-wal").stat().st_size
     assert wal_size > 32
     print("WAL before recovery", wal_size)
+if stage in (7, 8):
+    media_crash()
+if stage in (8, 9, 10):
+    loop_crash()
+if stage >= 10:
+    integrity()
+    browser_crash()
+    raise SystemExit(0)
 (summary,) = cli("runs")
 run = summary["run_id"]
 assert not previous_run or previous_run == run

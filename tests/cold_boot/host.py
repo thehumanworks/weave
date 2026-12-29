@@ -87,7 +87,8 @@ export PATH=/bin:{python}/bin
 mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mkdir -p /dev/shm
+mkdir -p /dev/shm /dev/pts
+mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 mount -t ext4 -o commit=600 /dev/vda /disk
 mkdir -p /disk/test
@@ -268,7 +269,7 @@ def boot(folder, stage, token):
         return token
 
 
-BOOTS = 8
+BOOTS = 13
 print("weave SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
 build()
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="weave-crash-vm-disk-") as tmp:
