@@ -1,4 +1,6 @@
 pub mod document;
 pub mod layout;
 pub mod model;
+pub mod pixels;
 pub mod plan;
+pub mod terminal;

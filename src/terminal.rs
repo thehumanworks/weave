@@ -1,0 +1,202 @@
+//! Unix terminal session. One decoder owns input during discovery and editing.
+use std::{
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant},
+};
+
+mod input;
+use input::Input;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Key(Key),
+    Mouse(Mouse, u16, u16),
+    Paste(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Ctrl(char),
+    Left,
+    Right,
+    Up,
+    Down,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+    Enter,
+    Esc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mouse {
+    Down,
+    Drag,
+    Up,
+    ScrollUp,
+    ScrollDown,
+}
+
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[?2004h";
+const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[0m\x1b[?25h\x1b[?1049l";
+const QUERY_ID: u32 = 73191;
+
+pub struct Terminal {
+    original: libc::termios,
+    input: Input,
+}
+
+impl Terminal {
+    pub fn open(probe: bool) -> io::Result<Self> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(io::Error::other("interactive mode requires a terminal"));
+        }
+        // SAFETY: tcgetattr initializes the POD termios before we use it.
+        let original = unsafe {
+            let mut settings = std::mem::zeroed();
+            check(libc::tcgetattr(libc::STDIN_FILENO, &mut settings))?;
+            settings
+        };
+        let mut raw = original;
+        // SAFETY: raw is initialized, writable and local.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        let mut term = Self {
+            original,
+            input: Input::default(),
+        };
+        // TCSANOW preserves keystrokes already waiting at startup.
+        configure(&raw)?;
+        send(ENTER)?;
+        if probe {
+            // A primary device attributes reply bounds the wait on text terminals.
+            send(format!("\x1b_Ga=q,t=d,f=24,s=1,v=1,i={QUERY_ID};AAAA\x1b\\\x1b[c").as_bytes())?;
+            term.wait(Duration::from_millis(250), true)?;
+        }
+        term.input.graphics.get_or_insert(false);
+        Ok(term)
+    }
+
+    pub fn size(&self) -> io::Result<Size> {
+        // SAFETY: TIOCGWINSZ writes a winsize into the supplied pointer.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            check(libc::ioctl(
+                libc::STDOUT_FILENO,
+                libc::TIOCGWINSZ,
+                &mut size,
+            ))?;
+            size
+        };
+        Ok(Size {
+            cols: size.ws_col,
+            rows: size.ws_row,
+            pixel_width: size.ws_xpixel,
+            pixel_height: size.ws_ypixel,
+        })
+    }
+
+    pub fn kitty(&self) -> bool {
+        self.input.graphics == Some(true)
+    }
+
+    pub fn read(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        self.wait(timeout, false)?;
+        Ok(self.input.events.pop_front())
+    }
+
+    fn wait(&mut self, timeout: Duration, probing: bool) -> io::Result<()> {
+        let start = Instant::now();
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let delay = self.input.escape_delay().min(remaining);
+            if (probing && self.input.graphics.is_some())
+                || (!probing && !self.input.events.is_empty())
+            {
+                return Ok(());
+            }
+            let millis = delay.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+            // SAFETY: the array has one element and stdin has a single reader.
+            let ready = unsafe { libc::poll(&mut fd, 1, millis as i32) };
+            let ready = match check(ready) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
+                result => result?,
+            };
+            if ready == 0 {
+                // Rendering can take longer than ESC_DELAY. Check for a queued
+                // continuation before interpreting a prefix as an Escape key.
+                self.input.idle();
+            } else {
+                let mut bytes = [0u8; 4096];
+                // SAFETY: read is limited to the length of the writable buffer.
+                let n = unsafe { libc::read(fd.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    return match err.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(()),
+                        _ => Err(err),
+                    };
+                }
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                self.input.feed(&bytes[..n as usize]);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = send(LEAVE);
+        let _ = configure(&self.original);
+    }
+}
+
+fn send(bytes: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+fn configure(settings: &libc::termios) -> io::Result<()> {
+    loop {
+        // SAFETY: settings contains a valid termios for this stdin.
+        let result = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings) };
+        match check(result) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.map(drop),
+        }
+    }
+}
+
+fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
