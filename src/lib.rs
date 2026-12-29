@@ -13,6 +13,7 @@ pub mod process;
 pub mod recent;
 pub mod recovery;
 mod storage;
+mod structured;
 mod template;
 pub mod terminal;
 pub mod value;
