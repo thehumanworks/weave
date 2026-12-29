@@ -339,3 +339,86 @@ impl Editor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phone() -> View {
+        View::new(Size {
+            cols: 22,
+            rows: 9,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+    }
+
+    #[test]
+    fn delete_is_a_fresh_decision_after_a_peer_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("line\n\x1b.json");
+        fs::write(
+            &path,
+            weave::document::encode(&Workflow::default()).unwrap(),
+        )
+        .unwrap();
+        let mut editor = Editor::open(&path, 1).unwrap();
+        editor.action(Action::FailurePolicy, phone()).unwrap();
+        editor.file_action(File::Delete, phone()).unwrap();
+        let Mode::Review(review) = &editor.mode else {
+            panic!()
+        };
+        assert!(review.title.contains("lose edits"));
+        assert!(review.body.contains(&label(&path)));
+        assert!(!review.body.contains('\x1b'));
+        fs::write(&path, "changed").unwrap();
+        assert!(editor.confirm().is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "changed");
+        assert!(editor.dirty());
+        assert!(!matches!(editor.mode, Mode::Review(_)));
+        editor.action(Action::Undo, phone()).unwrap();
+        assert!(!editor.dirty());
+    }
+
+    #[test]
+    fn suggestions_skip_links_and_a_racing_creator_cannot_replace_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join("copy.json")).unwrap();
+        let path = dir.path().join("draft");
+        let mut editor = Editor::open(&path, 1).unwrap();
+        editor.action(Action::FailurePolicy, phone()).unwrap();
+        editor.action(field(PathField::Duplicate), phone()).unwrap();
+        let target = dir.path().join("copy-2.json");
+        let Mode::Edit(_, input) = &editor.mode else {
+            panic!()
+        };
+        assert_eq!(Path::new(input.value()), target);
+        fs::write(&target, "peer").unwrap();
+        assert!(editor.action(Action::Apply, phone()).is_err());
+        assert!(matches!(editor.mode, Mode::Edit(_, _)));
+        assert!(editor.dirty());
+        assert_eq!(editor.doc.path(), path);
+        assert_eq!(fs::read_to_string(target).unwrap(), "peer");
+    }
+
+    #[test]
+    fn failed_dirty_reload_preserves_undo_and_the_previous_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow");
+        fs::write(
+            &path,
+            weave::document::encode(&Workflow::default()).unwrap(),
+        )
+        .unwrap();
+        let mut editor = Editor::open(&path, 1).unwrap();
+        editor.action(Action::FailurePolicy, phone()).unwrap();
+        let draft = editor.current.clone();
+        fs::write(path, "{}").unwrap();
+        editor.action(Action::Reload, phone()).unwrap();
+        assert!(editor.event(Event::Key(Key::Char('d')), phone()).is_err());
+        assert_eq!(editor.current, draft);
+        assert!(editor.dirty());
+        editor.action(Action::Undo, phone()).unwrap();
+        assert!(!editor.dirty());
+    }
+}
