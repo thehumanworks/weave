@@ -1,4 +1,6 @@
-# Verification and measurements
+# Verification and measurements through 0.3
+
+See the [0.4 release checks](verification-0.4.md) for workflow files, conditional execution, bounded loops, interrupted decisions, upgrade tests and the current performance comparison. The results below preserve the earlier baselines.
 
 The release test starts with [two cards saved by touch](../examples/phone.json) and a separate agent's [four-card edit](../examples/review.json). The first two cards stay at **(3, 0)** and **(7, 8)**. The second file leaves positions off Codex and Pi. The editor and `weave layout` place those cards without changing the original connection. The runtime reads one staged diff and passes it to both reviewers. Pi gets exactly one object keyed by reviewer name.
 

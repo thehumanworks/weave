@@ -1,0 +1,445 @@
+{
+  "system": "macOS-27.4-arm64-arm-64bit-Mach-O",
+  "binaries": {
+    "baseline": {
+      "version": "weave 0.3.0",
+      "sha256": "55fa90e3e106af495a807b7e996809e697cb1aff906bc30f079e675658d5d3ec"
+    },
+    "current": {
+      "version": "weave 0.4.0",
+      "sha256": "475927198f1689a2d49c288f41612c9ecaa46d9afbedf83390ef7665dc469eae"
+    }
+  },
+  "samples": 5,
+  "jobs": 4,
+  "results": [
+    {
+      "case": "data",
+      "binary": "baseline",
+      "durable": false,
+      "expanded": 4,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 16.404,
+        "user_ms": 4.657,
+        "system_ms": 5.771,
+        "cpu_ms": 10.428,
+        "peak_rss_bytes": 6504448,
+        "report_bytes": 743
+      },
+      "wall_ms": [
+        15.168,
+        17.382,
+        14.712,
+        18.582,
+        16.404
+      ]
+    },
+    {
+      "case": "data",
+      "binary": "current",
+      "durable": false,
+      "expanded": 4,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 15.826,
+        "user_ms": 4.624,
+        "system_ms": 5.484,
+        "cpu_ms": 10.108,
+        "peak_rss_bytes": 6963200,
+        "report_bytes": 743
+      },
+      "wall_ms": [
+        15.826,
+        20.096,
+        12.59,
+        19.411,
+        12.863
+      ]
+    },
+    {
+      "case": "data",
+      "binary": "baseline",
+      "durable": true,
+      "expanded": 4,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 94.115,
+        "user_ms": 5.136,
+        "system_ms": 9.966,
+        "cpu_ms": 15.022,
+        "peak_rss_bytes": 8208384,
+        "report_bytes": 1015,
+        "db_bytes": 28672,
+        "wal_bytes": 0,
+        "state_bytes": 28672,
+        "snapshot_bytes": 1129,
+        "event_rows": 12,
+        "record_bytes": 1010,
+        "commits": 9,
+        "record_bytes_per_commit": 112.222
+      },
+      "wall_ms": [
+        83.079,
+        94.115,
+        82.664,
+        103.35,
+        97.593
+      ],
+      "warmup_sampled_peak_wal_bytes": 185432
+    },
+    {
+      "case": "data",
+      "binary": "current",
+      "durable": true,
+      "expanded": 4,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 95.624,
+        "user_ms": 6.808,
+        "system_ms": 11.533,
+        "cpu_ms": 18.365,
+        "peak_rss_bytes": 8699904,
+        "report_bytes": 1015,
+        "db_bytes": 28672,
+        "wal_bytes": 0,
+        "state_bytes": 28672,
+        "snapshot_bytes": 1129,
+        "event_rows": 12,
+        "record_bytes": 1010,
+        "commits": 9,
+        "record_bytes_per_commit": 112.222
+      },
+      "wall_ms": [
+        93.356,
+        96.79,
+        98.648,
+        94.065,
+        95.624
+      ],
+      "warmup_sampled_peak_wal_bytes": 185432
+    },
+    {
+      "case": "fanout",
+      "binary": "baseline",
+      "durable": false,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 15.207,
+        "user_ms": 5.944,
+        "system_ms": 9.251,
+        "cpu_ms": 15.237,
+        "peak_rss_bytes": 7520256,
+        "report_bytes": 41573
+      },
+      "wall_ms": [
+        15.207,
+        12.545,
+        16.366,
+        12.613,
+        15.887
+      ]
+    },
+    {
+      "case": "fanout",
+      "binary": "current",
+      "durable": false,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 14.747,
+        "user_ms": 6.044,
+        "system_ms": 9.137,
+        "cpu_ms": 15.181,
+        "peak_rss_bytes": 8241152,
+        "report_bytes": 41573
+      },
+      "wall_ms": [
+        14.747,
+        22.641,
+        12.54,
+        24.09,
+        13.857
+      ]
+    },
+    {
+      "case": "fanout",
+      "binary": "baseline",
+      "durable": true,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 2424.92,
+        "user_ms": 79.566,
+        "system_ms": 253.073,
+        "cpu_ms": 333.245,
+        "peak_rss_bytes": 10043392,
+        "report_bytes": 41847,
+        "db_bytes": 274432,
+        "wal_bytes": 0,
+        "state_bytes": 274432,
+        "snapshot_bytes": 40758,
+        "event_rows": 768,
+        "record_bytes": 58624,
+        "commits": 513,
+        "record_bytes_per_commit": 114.277
+      },
+      "wall_ms": [
+        2470.168,
+        2424.92,
+        2472.278,
+        2374.722,
+        2343.622
+      ],
+      "warmup_sampled_peak_wal_bytes": 4132392
+    },
+    {
+      "case": "fanout",
+      "binary": "current",
+      "durable": true,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 2476.694,
+        "user_ms": 86.786,
+        "system_ms": 254.64,
+        "cpu_ms": 341.426,
+        "peak_rss_bytes": 10715136,
+        "report_bytes": 41847,
+        "db_bytes": 274432,
+        "wal_bytes": 0,
+        "state_bytes": 274432,
+        "snapshot_bytes": 40758,
+        "event_rows": 768,
+        "record_bytes": 58624,
+        "commits": 513,
+        "record_bytes_per_commit": 114.277
+      },
+      "wall_ms": [
+        2376.573,
+        2595.403,
+        2476.694,
+        2345.355,
+        2581.377
+      ],
+      "warmup_sampled_peak_wal_bytes": 4132392
+    },
+    {
+      "case": "if_all",
+      "binary": "current",
+      "durable": false,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 22.468,
+        "user_ms": 10.12,
+        "system_ms": 12.592,
+        "cpu_ms": 22.864,
+        "peak_rss_bytes": 8290304,
+        "report_bytes": 41697
+      },
+      "wall_ms": [
+        20.459,
+        22.688,
+        22.468,
+        22.497,
+        22.307
+      ]
+    },
+    {
+      "case": "if_all",
+      "binary": "current",
+      "durable": true,
+      "expanded": 256,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 2431.552,
+        "user_ms": 87.208,
+        "system_ms": 251.353,
+        "cpu_ms": 338.561,
+        "peak_rss_bytes": 10764288,
+        "report_bytes": 41971,
+        "db_bytes": 274432,
+        "wal_bytes": 0,
+        "state_bytes": 274432,
+        "snapshot_bytes": 41063,
+        "event_rows": 768,
+        "record_bytes": 58755,
+        "commits": 513,
+        "record_bytes_per_commit": 114.532
+      },
+      "wall_ms": [
+        2371.452,
+        2431.552,
+        2479.213,
+        2405.897,
+        2456.646
+      ],
+      "warmup_sampled_peak_wal_bytes": 4132392
+    },
+    {
+      "case": "if_half",
+      "binary": "current",
+      "durable": false,
+      "expanded": 256,
+      "skipped": 127,
+      "median": {
+        "wall_ms": 20.716,
+        "user_ms": 8.821,
+        "system_ms": 9.576,
+        "cpu_ms": 18.397,
+        "peak_rss_bytes": 8290304,
+        "report_bytes": 41316
+      },
+      "wall_ms": [
+        21.348,
+        20.702,
+        21.845,
+        20.716,
+        17.848
+      ]
+    },
+    {
+      "case": "if_half",
+      "binary": "current",
+      "durable": true,
+      "expanded": 256,
+      "skipped": 127,
+      "median": {
+        "wall_ms": 1292.779,
+        "user_ms": 46.543,
+        "system_ms": 147.096,
+        "cpu_ms": 193.639,
+        "peak_rss_bytes": 10715136,
+        "report_bytes": 41589,
+        "db_bytes": 253952,
+        "wal_bytes": 0,
+        "state_bytes": 253952,
+        "snapshot_bytes": 41190,
+        "event_rows": 641,
+        "record_bytes": 50881,
+        "commits": 259,
+        "record_bytes_per_commit": 196.452
+      },
+      "wall_ms": [
+        1292.779,
+        1276.797,
+        1337.582,
+        1386.066,
+        1280.51
+      ],
+      "warmup_sampled_peak_wal_bytes": 4128272
+    },
+    {
+      "case": "loop_cap3",
+      "binary": "current",
+      "durable": false,
+      "expanded": 11,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 34.673,
+        "user_ms": 10.761,
+        "system_ms": 12.518,
+        "cpu_ms": 23.279,
+        "peak_rss_bytes": 7192576,
+        "report_bytes": 1775
+      },
+      "wall_ms": [
+        36.34,
+        29.631,
+        35.145,
+        32.633,
+        34.673
+      ],
+      "iterations": 3
+    },
+    {
+      "case": "loop_cap3",
+      "binary": "current",
+      "durable": true,
+      "expanded": 11,
+      "skipped": 0,
+      "median": {
+        "wall_ms": 170.014,
+        "user_ms": 9.817,
+        "system_ms": 17.925,
+        "cpu_ms": 27.449,
+        "peak_rss_bytes": 9027584,
+        "report_bytes": 2047,
+        "db_bytes": 36864,
+        "wal_bytes": 0,
+        "state_bytes": 36864,
+        "snapshot_bytes": 1182,
+        "event_rows": 33,
+        "record_bytes": 2771,
+        "commits": 23,
+        "record_bytes_per_commit": 120.478
+      },
+      "wall_ms": [
+        164.766,
+        170.014,
+        173.819,
+        190.34,
+        157.691
+      ],
+      "iterations": 3,
+      "warmup_sampled_peak_wal_bytes": 428512
+    },
+    {
+      "case": "loop_cap84",
+      "binary": "current",
+      "durable": false,
+      "expanded": 254,
+      "skipped": 243,
+      "median": {
+        "wall_ms": 30.244,
+        "user_ms": 9.179,
+        "system_ms": 10.863,
+        "cpu_ms": 20.061,
+        "peak_rss_bytes": 8028160,
+        "report_bytes": 26063
+      },
+      "wall_ms": [
+        31.209,
+        30.613,
+        27.16,
+        30.244,
+        26.79
+      ],
+      "iterations": 3
+    },
+    {
+      "case": "loop_cap84",
+      "binary": "current",
+      "durable": true,
+      "expanded": 254,
+      "skipped": 243,
+      "median": {
+        "wall_ms": 171.723,
+        "user_ms": 11.543,
+        "system_ms": 20.248,
+        "cpu_ms": 32.894,
+        "peak_rss_bytes": 9863168,
+        "report_bytes": 26335,
+        "db_bytes": 139264,
+        "wal_bytes": 0,
+        "state_bytes": 139264,
+        "snapshot_bytes": 1183,
+        "event_rows": 519,
+        "record_bytes": 38417,
+        "commits": 23,
+        "record_bytes_per_commit": 1670.304
+      },
+      "wall_ms": [
+        167.527,
+        164.882,
+        185.662,
+        188.137,
+        171.723
+      ],
+      "iterations": 3,
+      "warmup_sampled_peak_wal_bytes": 580952
+    }
+  ]
+}

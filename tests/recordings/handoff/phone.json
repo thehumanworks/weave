@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "json_input",
+      "task": {
+        "kind": "json_input",
+        "value": {"draft":0}
+      },
+      "position": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "id": "loop",
+      "task": {
+        "kind": "loop",
+        "format": "json",
+        "max_iterations": 4
+      },
+      "position": {
+        "x": 0,
+        "y": 7
+      }
+    },
+    {
+      "id": "generate",
+      "task": {
+        "kind": "shell",
+        "command": "generate",
+        "inputs": {
+          "loop": "json"
+        },
+        "output": "json"
+      },
+      "position": {
+        "x": 0,
+        "y": -7
+      }
+    },
+    {
+      "id": "pi",
+      "task": {
+        "kind": "pi",
+        "prompt": "Approve draft 3.",
+        "output_example": {"approved":true,"draft":3},
+        "inputs": {
+          "generate": "json"
+        }
+      },
+      "max_steps": 3,
+      "position": {
+        "x": 0,
+        "y": -14
+      }
+    },
+    {
+      "id": "decision",
+      "task": {
+        "kind": "decision",
+        "mode": "if",
+        "pointer": "/approved"
+      },
+      "position": {
+        "x": 0,
+        "y": 16
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "json_input.out",
+      "to": "loop.seed"
+    },
+    {
+      "from": "loop.out",
+      "to": "generate.loop"
+    },
+    {
+      "from": "generate.out",
+      "to": "pi.generate"
+    },
+    {
+      "from": "pi.out",
+      "to": "decision.in"
+    },
+    {
+      "from": "decision.false",
+      "to": "loop.again"
+    }
+  ]
+}

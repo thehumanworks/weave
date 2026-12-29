@@ -116,14 +116,17 @@ def extend(node, output):
     path = flow.FILE
     graph = json.loads(path.read_bytes())
     assert all("position" in n for n in graph["nodes"])
-    node["position"] = {"x": 122, "y": 8}
+    assert "position" not in node
     graph["nodes"].append(node)
     graph["edges"].append({"from": output, "to": node["id"] + ".in"})
     path.write_text(json.dumps(graph))
     with Editor() as ui:
         keys(ui, "s")
         ui.find("Saved")
-    assert json.loads(path.read_bytes()) == graph
+    reopened = json.loads(path.read_bytes())
+    placed = reopened["nodes"][-1].pop("position")
+    assert all(placed != n["position"] for n in graph["nodes"][:-1])
+    assert reopened == graph
 
 
 @cache

@@ -181,6 +181,6 @@ Weave probes for the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/g
 - [Template invariants](docs/templates.md) · [Media design](docs/data-nodes.md)
 - [Original design invariants](docs/invariants.md) · [TLA+ models and counterexamples](formal/README.md)
 - [Replay the recorded Claude, Codex and Pi interactions offline](tests/recordings/README.md)
-- [Verification, measurements and limits](docs/verification.md)
+- [0.4 verification, measurements and limits](docs/verification-0.4.md) · [Earlier results](docs/verification.md)
 
 Run `nix develop -c ./scripts/check` for formatting, Clippy, Rust tests, schema checks, real subprocesses, PTY acceptance, graphics decoding and TLC. Replays run offline. The [installed provider checks](tests/recordings/structured/README.md) use locally served replies. [Live captures](tests/recordings/live-structured/README.md) are opt-in.

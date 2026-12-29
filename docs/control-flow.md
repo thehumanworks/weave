@@ -18,6 +18,10 @@ Keep v1 JSON with additive optional fields and new task kinds. Each wire names t
 
 **Keep credentials outside both stores.** The default If needs no credential. Opening or validating a model workflow preserves it offline. Read `OPENAI_API_KEY` first, then use the macOS Keychain or the default Linux Secret Service collection. Reject invalid overrides and unavailable stores. No file fallback. Use native APIs that report removal failures. Use masked entry separate from undo and workflow text. Remove the inherited variable in forward and compensation commands. Existing command-line agents must have their own sign-in. Only send the key to the fixed HTTPS origin, with no redirects, implicit retries or raw response logging. Workflow commands are trusted code and users must keep unrelated secrets out of commands, prompts, inputs and recordings.
 
+The single-field shorthand (`approved`) covers the common case. A field grid would require separate editing rules for nested objects and arrays. An example can be pasted on a phone, stored in Git, checked by each provider adapter and reused with an ordinary agent preset. This choice excludes optional properties, unions and user-defined numeric ranges. Users who need a business rule such as a minimum confidence can compute a JSON boolean in a shell node.
+
+The small [credential adapter](../src/credentials.rs) calls [security-framework](https://docs.rs/security-framework/latest/security_framework/passwords/) and [secret-service](https://docs.rs/secret-service/) directly. A cross-platform facade such as [keyring](https://docs.rs/keyring/) would still need platform-specific behavior here. On macOS we distinguish a missing item from a denied delete. On Linux we want a specific collection, an encrypted session, explicit locked and duplicate-item errors, and a five-second deadline covering even a silent session bus. Calling a password utility would add another process and another place to accidentally expose arguments or diagnostics. Weave supports environment-only operation when the platform has no usable store.
+
 ## Safety checks
 
 | Rule | Counterexample | Enforcement | Evidence to check |
