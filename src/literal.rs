@@ -81,14 +81,23 @@ impl<'de> Deserialize<'de> for Primitive {
     }
 }
 
+// Convert a visible discriminator to Serde's externally tagged form. This
+// keeps each value raw until the typed field reader requests it. In particular
+// a JSON object that resembles Serde's private representation of a number
+// cannot masquerade as a threshold.
+pub(crate) fn tagged(raw: &RawValue, key: &str) -> serde_json::Result<Vec<u8>> {
+    let mut fields: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_str(raw.get())?;
+    let tag = fields
+        .remove(key)
+        .ok_or_else(|| serde_json::Error::custom(format!("missing field {key}")))?;
+    let name: String = serde_json::from_str(tag.get())?;
+    serde_json::to_vec(&std::collections::BTreeMap::from([(name, fields)]))
+}
+
 fn primitive(raw: &RawValue) -> serde_json::Result<Primitive> {
     #[derive(Deserialize)]
-    #[serde(
-        tag = "kind",
-        rename_all = "snake_case",
-        deny_unknown_fields,
-        remote = "Primitive"
-    )]
+    #[serde(rename_all = "snake_case", deny_unknown_fields, remote = "Primitive")]
     enum Command {
         Shell(Shell),
         Codex(Agent),
@@ -106,49 +115,15 @@ fn primitive(raw: &RawValue) -> serde_json::Result<Primitive> {
         TextInput {
             value: String,
         },
+        JsonInput {
+            value: JsonObject,
+        },
         FileInput(FileInput),
         TextOutput(ResultOutput),
         JsonOutput(ResultOutput),
         FileOutput(FileOutput),
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input<'a> {
-        kind: String,
-        #[serde(borrow)]
-        value: &'a RawValue,
-    }
-    if let Ok(input) = serde_json::from_str::<Input>(raw.get())
-        && input.kind == "json_input"
-    {
-        return Ok(Primitive::JsonInput {
-            value: serde_json::from_str(input.value.get())?,
-        });
-    }
-    // A tagged enum buffers nested JSON as Serde content. Dispatch agents
-    // with an example from their original JSON so the example remains exact.
-    #[derive(Deserialize)]
-    struct Tag<'a> {
-        kind: String,
-        #[serde(default, borrow)]
-        output_example: Option<&'a RawValue>,
-    }
-    let tag: Tag = serde_json::from_str(raw.get())?;
-    if tag.output_example.is_some() {
-        let constructor: fn(Agent) -> Primitive = match tag.kind.as_str() {
-            "claude" => Primitive::Claude,
-            "codex" => Primitive::Codex,
-            "pi" => Primitive::Pi,
-            _ => {
-                return Err(serde::de::Error::custom(
-                    "only coding agents have output_example",
-                ));
-            }
-        };
-        let mut fields: std::collections::BTreeMap<String, &RawValue> =
-            serde_json::from_str(raw.get())?;
-        fields.remove("kind");
-        return serde_json::from_slice(&serde_json::to_vec(&fields)?).map(constructor);
-    }
-    Command::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
+    Command::deserialize(&mut serde_json::Deserializer::from_slice(&tagged(
+        raw, "kind",
+    )?))
 }

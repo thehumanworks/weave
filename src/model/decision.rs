@@ -27,10 +27,7 @@ impl Probability {
 
 impl<'de> Deserialize<'de> for Probability {
     fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        let n = serde_json::Number::deserialize(reader)?;
-        let n = n
-            .as_f64()
-            .ok_or_else(|| serde::de::Error::custom("expected a finite probability"))?;
+        let n = f64::deserialize(reader)?;
         Self::new(n).map_err(serde::de::Error::custom)
     }
 }
@@ -67,9 +64,19 @@ pub struct Arm {
     pub threshold: Probability,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Decision {
+// Keep one list of fields for the visible format and the raw reader.
+macro_rules! decision {
+    ($variants:tt) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        pub enum Decision $variants
+
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(rename_all = "snake_case", deny_unknown_fields, remote = "Decision")]
+        enum DecisionFields $variants
+    }
+}
+decision!({
     /// Local JSON boolean test. Both outputs carry the original input.
     If {
         /// RFC 6901 JSON Pointer. An empty string tests the root.
@@ -94,6 +101,16 @@ pub enum Decision {
         #[schemars(range(min = 1, max = 86400000))]
         timeout_ms: Option<u64>,
     },
+});
+
+impl<'de> Deserialize<'de> for Decision {
+    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let raw = Box::<serde_json::value::RawValue>::deserialize(reader)?;
+        let bytes = crate::literal::tagged(&raw, "mode").map_err(D::Error::custom)?;
+        DecisionFields::deserialize(&mut serde_json::Deserializer::from_slice(&bytes))
+            .map_err(D::Error::custom)
+    }
 }
 
 impl Default for Decision {
@@ -218,6 +235,12 @@ mod tests {
         for raw in ["-1", "1.0001", "1e1000", "true", "null", "\"0.5\""] {
             assert!(serde_json::from_str::<Probability>(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn a_number_lookalike_is_not_a_probability() {
+        let task = r#"{"kind":"decision","mode":"model","arms":[{"id":"a","name":"a","description":"a","threshold":{"$serde_json::private::Number":"0.75"}}]}"#;
+        assert!(serde_json::from_str::<Primitive>(task).is_err());
     }
 
     #[test]
