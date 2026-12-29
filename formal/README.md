@@ -2,7 +2,7 @@
 
 Run `./formal/check` from the repository root. It uses `tlc` on PATH or
 fetches a pinned TLA+ package with Nix. It checks safety and liveness
-separately, demands both counterexamples below and compares TLC's transitions
+separately, demands the expected counterexamples and compares TLC's transitions
 with [the Rust test fixture](transitions.tsv). Use `./formal/check --traces`
 for the full counterexamples. After an intentional model change, regenerate
 with `./formal/check --update` and review the diff.
@@ -102,11 +102,13 @@ work. The figure includes repeated cases at different capacities.
 
 ### Durability and recovery
 
-The same check runs five additional bounded models. Each explains its
+The same check runs six additional bounded models. Each explains its
 assumptions, expected counterexamples and how its decisions map to the engine.
 
 * [Save](save/README.md) covers a complete JSON image, publication under
   the writer lock, crash durability and a failed directory sync.
+* [Media](media/README.md) checks private file durability before committing
+  a descriptor, atomic output publication and recovery after a lost acknowledgement.
 * [Ownership](ownership/README.md) covers exclusive claims, intent before
   launch, orphaned effects, revision checks and manual reconciliation.
 * [Retry](retry/README.md) extends the diamond to selective retry, retained

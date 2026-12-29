@@ -58,3 +58,4 @@ if [ "$*" = --update ]; then ./ownership/check; else ./ownership/check "$@"; fi
 ./save/check "$@"
 ./retry/check "$@"
 ./compensation/check "$@"
+./media/check "$@"
