@@ -4,6 +4,8 @@ macOS, Python 3.10+, Apple Git. Build first with cargo build, then run
     python3 tests/providers.py
 For a version-manager shim, pass the native executable instead. For example
     python3 tests/providers.py --pi ~/.local/share/mise/installs/pi/latest/pi/pi
+With pyte installed, add --editor to exercise both review orders and a failed
+rerun in the same terminal session using a graph started on a phone-size PTY.
 
 The model service returns fixed responses. A macOS sandbox limits outbound
 connections to its port and writes to the fixture. Claude also gets --bare
@@ -19,7 +21,7 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier, BrokenBarrierError, Thread
+from threading import Barrier, BrokenBarrierError, Event, Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/review.json"
@@ -92,12 +94,20 @@ class Provider(BaseHTTPRequestHandler):
         messages = body["input" if tool == "codex" else "messages"]
         user = next(m for m in reversed(messages) if m.get("role") == "user")
         self.server.seen[tool].append(user["content"][-1]["text"])
+        self.server.requests.append(tool)
+        # A leaked sibling stdin writer prevents EOF. Let the peer finish
+        # immediately so the test can report the descriptor instead of timing out.
+        if self.server.inherited.exists():
+            self.server.reviewers.abort()
+            self.server.release.set()
         # Force concurrency to be observable without relying on elapsed time.
         if not self.server.reject and tool != "pi" and len(self.server.seen[tool]) == 1:
             try:
                 self.server.reviewers.wait(timeout=10)
             except BrokenBarrierError:
                 pass  # The main test reports the failure after collecting diagnostics.
+        if tool == self.server.hold and not self.server.release.wait(15):
+            return self.send_error(408)
         if tool == self.server.reject and not self.server.limited:
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -159,9 +169,16 @@ stream_max_retries = 0
         launcher = home / "bin" / name
         cmd = shlex.quote(str(binaries[name])) + (" --bare" if name == "claude" else "")
         launcher.write_text(f"""#!/bin/sh
-set -eu
+set -eu -o pipefail
+for fd in /dev/fd/*; do
+    case "$fd" in /dev/fd/[012]) continue ;; esac
+    if test -p "$fd"; then echo "{name} inherited pipe $fd" >> "$HOME/inherited"; fi
+done
 printf '%s\\0' "$@" >> "$HOME/{name}.argv"
-tee "$HOME/{name}.stdin" | {cmd} "$@"
+rc=0
+tee "$HOME/{name}.stdin" | {cmd} "$@" | tee "$HOME/{name}.stdout" || rc=$?
+echo {name} >> "$HOME/completed"
+exit "$rc"
 """)
         launcher.chmod(0o700)
 
@@ -178,12 +195,16 @@ tee "$HOME/{name}.stdin" | {cmd} "$@"
 (allow file-read* {allow})
 (allow file-read* file-write* (subpath "{home}") (literal "/dev/null"))
 (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))
+; No file watches are needed in the temporary repository.
+(deny mach-lookup (global-name "com.apple.FSEvents"))
 (deny process-exec (literal "/usr/bin/security"))
 """
 
+    sandbox = ["/usr/bin/sandbox-exec", "-p", policy]
+
     def run(*args, check=True):
         return subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", policy, *args],
+            [*sandbox, *args],
             cwd=home / "work",
             env=env,
             capture_output=True,
@@ -199,30 +220,36 @@ tee "$HOME/{name}.stdin" | {cmd} "$@"
     patch = run("git", "diff", "--cached").stdout.decode()
     assert "staged “τ”" in patch and "unstaged" not in patch
     shutil.copyfile(EXAMPLE, home / "review.json")
-    return run, patch
+    return run, patch, sandbox, env
+
+
+def reset(server, home, reject, *, limited=False, hold=None):
+    server.reject = reject
+    server.limited = limited
+    server.hold = hold
+    server.release = Event()
+    server.requests = []
+    server.seen = {name: [] for name in ANSWERS}
+    server.reviewers = Barrier(2)
+    server.inherited = home / "inherited"
+    server.inherited.unlink(missing_ok=True)
+    (home / "completed").unlink(missing_ok=True)
+    for f in [*home.glob("*.argv"), *home.glob("*.stdin"), *home.glob("*.stdout")]:
+        f.unlink()
 
 
 def exercise(server, home, weave, run, patch, reject, *, limited=False):
-    server.reject = reject
-    server.limited = limited
-    server.seen = {name: [] for name in ANSWERS}
-    server.reviewers = Barrier(2)
-    for f in [*home.glob("*.argv"), *home.glob("*.stdin")]:
-        f.unlink()
+    reset(server, home, reject, limited=limited)
     result = run(weave, "run", home / "review.json", "--json", check=False)
     assert (result.returncode == 0) == (reject is None), (result.stdout, result.stderr)
     report = json.loads(result.stdout)
     assert report["success"] == (reject is None), report
-    assert not server.reviewers.broken, "The two review requests did not overlap"
     nodes = report["nodes"]
     assert nodes["diff"]["output"] == patch
-    assert not (home / "work/BAD").exists()
-    tasks = {n["id"]: n["task"] for n in json.loads((home / "review.json").read_bytes())["nodes"]}
     for name, answer in ANSWERS.items():
         node = nodes[name]
         if name == "pi" and reject in ("claude", "codex"):
-            assert node["status"] == "blocked" and not server.seen[name], node
-            assert not (home / "pi.argv").exists()
+            assert node["status"] == "blocked", node
             continue
         if name == reject:
             assert node["status"] == "failed" and node.get("output") is None, node
@@ -231,9 +258,24 @@ def exercise(server, home, weave, run, patch, reject, *, limited=False):
                 assert "fixture rejection" in node["error"] + node["stderr"], node
         else:
             assert node["status"] == "succeeded" and node["output"] == answer + "\n", node
-        inputs = (
-            {"diff": patch} if name != "pi" else {n: nodes[n]["output"] for n in ("claude", "codex")}
-        )
+    graph = json.loads((home / "review.json").read_bytes())
+    check_streams(server, home, graph, patch, verbose=reject is None)
+    failure = "token limit" if limited else "HTTP 400"
+    print("PASS", f"{reject} {failure}" if reject else "parallel review")
+
+
+def check_streams(server, home, graph, patch, *, verbose=False):
+    assert not server.inherited.exists(), server.inherited.read_text()
+    assert not server.reviewers.broken, f"Review requests did not overlap: {server.requests}"
+    assert not (home / "work/BAD").exists()
+    tasks = {n["id"]: n["task"] for n in graph["nodes"]}
+    for name, answer in ANSWERS.items():
+        if name == "pi" and server.reject in ("claude", "codex"):
+            assert not server.seen[name] and not (home / "pi.argv").exists()
+            continue
+        if name != server.reject:
+            assert (home / f"{name}.stdout").read_bytes() == (answer + "\n").encode()
+        inputs = {"diff": patch} if name != "pi" else {n: ANSWERS[n] + "\n" for n in ("claude", "codex")}
         envelope = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         expected = tasks[name]["prompt"] + "\n\nInputs (JSON):\n" + envelope
         raw = (home / f"{name}.stdin").read_bytes()
@@ -242,21 +284,65 @@ def exercise(server, home, weave, run, patch, reject, *, limited=False):
         assert set(server.seen[name]) == {expected}, server.seen[name]
         argv = (home / f"{name}.argv").read_bytes().decode().split("\0")[:-1]
         assert argv.count("exec" if name == "codex" else "--print") == 1, argv
-        if reject is None:
+        if verbose:
             print(shlex.join([name, *argv]), "←", len(raw), "bytes")
-    failure = "token limit" if limited else "HTTP 400"
-    print("PASS", f"{reject} {failure}" if reject else "parallel review")
+
+
+def editor(server, home, weave, patch, sandbox, env):
+    from acceptance import Screen, sketch_and_extend
+
+    path = home / "sketch.json"
+    graph = sketch_and_extend(path, weave)
+
+    def cards(text):
+        # Exclude the header, toolbar and selected-node inspector.
+        return "\n".join(line[:92] for line in text.splitlines()[2:-3])
+
+    with Screen([*sandbox, weave, "edit", path, "--text"], home / "work", env) as ui:
+        for first, second in [("claude", "codex"), ("codex", "claude")]:
+            reset(server, home, None, hold=second)
+            try:
+                ui.send(b"r")
+                ui.wait_for(
+                    lambda t: (
+                        server.inherited.exists()
+                        or ("RUNNING" in t and cards(t).count("succeeded") == 2)
+                    )
+                )
+                assert not server.inherited.exists(), server.inherited.read_text()
+                assert (home / "completed").read_text().splitlines() == [first]
+                assert sorted(server.requests) == ["claude", "codex"], (server.requests, ui.text())
+            finally:
+                server.release.set()
+            ui.wait_for("Run complete · 4 succeeded")
+            assert cards(ui.text()).count("succeeded") == 4, ui.text()
+            assert (home / "completed").read_text().splitlines() == [first, second, "pi"]
+            assert server.requests[-1] == "pi", server.requests
+            check_streams(server, home, graph, patch)
+            print(f"PASS editor · {first} then {second} then pi")
+
+        reset(server, home, "claude")
+        ui.send(b"r")
+        ui.wait_for("claude failed · 1 blocked")
+        state = cards(ui.text())
+        assert state.count("succeeded") == 2 and "failed" in state and "blocked" in state, ui.text()
+        check_streams(server, home, graph, patch)
+        print("PASS editor · failed rerun blocks pi in the same session")
+    assert json.loads(path.read_text()) == graph
 
 
 def main():
     if sys.platform != "darwin" or not __debug__:
         sys.exit("Requires macOS sandbox-exec and Python assertions enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--editor", action="store_true", help="also test the interactive editor (pyte)")
     parser.add_argument("--weave", default=ROOT / "target/debug/weave")
     for tool in ANSWERS:
         parser.add_argument("--" + tool, default=tool)
     binaries = {}
-    for name, command in vars(parser.parse_args()).items():
+    args = parser.parse_args()
+    for name in ("weave", *ANSWERS):
+        command = getattr(args, name)
         path = shutil.which(command)
         if not path or Path(path).resolve().name == "mise":
             parser.error(f"pass --{name} /path/to/installed/{name} (direct executable required)")
@@ -266,13 +352,15 @@ def main():
         ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server,
     ):
         home = Path(folder)
-        run, patch = fixture(home, binaries, server.server_port)
+        run, patch, sandbox, env = fixture(home, binaries, server.server_port)
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for reject in (None, *ANSWERS):
                 exercise(server, home, binaries["weave"], run, patch, reject)
             # Pi 1.12.0 can exit 0 with empty stdout on a token limit.
             exercise(server, home, binaries["weave"], run, patch, "pi", limited=True)
+            if args.editor:
+                editor(server, home, binaries["weave"], patch, sandbox, env)
         finally:
             server.shutdown()
 
