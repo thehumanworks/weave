@@ -1,0 +1,170 @@
+//! Filesystem checks belong to a particular execution, never a graph or saved snapshot.
+use std::{
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+
+use super::{Plan, file_path};
+
+type Identity = (u64, u64);
+
+struct Location {
+    // Compare existing files by inode, and names yet to be created relative to
+    // their nearest existing directory. Keep its path for subtree checks.
+    file: Option<Identity>,
+    directory: Identity,
+    suffix: PathBuf,
+    absolute: PathBuf,
+}
+
+impl Location {
+    fn new(path: &Path) -> Result<Self> {
+        Self::resolve(path).with_context(|| format!("cannot check file path {path:?}"))
+    }
+
+    fn resolve(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let file = match path.metadata() {
+            Ok(m) => Some((m.dev(), m.ino())),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        // Resolve symlinks *before* interpreting '..'. A missing directory
+        // may appear before a retry, so compare its suffix without creating it.
+        let mut dir = PathBuf::from("/");
+        let mut suffix = PathBuf::new();
+        for component in path.components() {
+            if component == Component::ParentDir {
+                if !suffix.pop() {
+                    dir.pop();
+                }
+            } else if suffix.as_os_str().is_empty() {
+                let next = dir.join(component);
+                match next.metadata() {
+                    Ok(m) if m.is_dir() => dir = next.canonicalize()?,
+                    Ok(_) => suffix.push(component),
+                    Err(e) if e.kind() == ErrorKind::NotFound => suffix.push(component),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                suffix.push(component);
+            }
+        }
+        let meta = dir.metadata()?;
+        // Existing aliases (including Unicode variants) use file identity.
+        // For uncreated names, fold ordinary case only where the OS reports
+        // case-insensitivity. This is not a model of all volume collation rules.
+        #[cfg(target_os = "macos")]
+        {
+            let name = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+            // SAFETY: name is a live, NUL-terminated string.
+            if unsafe { libc::pathconf(name.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0
+                && let Some(s) = suffix.to_str()
+            {
+                suffix = s.to_lowercase().into();
+            }
+        }
+        Ok(Self {
+            file,
+            directory: (meta.dev(), meta.ino()),
+            absolute: dir.join(&suffix),
+            suffix,
+        })
+    }
+
+    fn aliases(&self, other: &Self) -> bool {
+        (self.file.is_some() && self.file == other.file)
+            || (self.directory == other.directory && self.suffix == other.suffix)
+    }
+
+    fn check_outside(&self, state: &Self) -> Result<()> {
+        ensure!(
+            !self.absolute.starts_with(&state.absolute)
+                && !(self.directory == state.directory && self.suffix.starts_with(&state.suffix)),
+            "file path {:?} is inside Weave's private state directory",
+            self.absolute
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn check_outside_state(path: &Path, state_dir: &Path) -> Result<()> {
+    Location::new(path)?.check_outside(&Location::new(state_dir)?)
+}
+
+impl Plan {
+    /// Check native file references in the execution working directory, without
+    /// opening data files. Recheck before every run. A later filesystem change
+    /// or arbitrary command can still introduce new aliases.
+    pub fn check_files(&self, workflow: Option<&Path>, state_dir: Option<&Path>) -> Result<()> {
+        let files = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| file_path(&step.task).map(|path| (i, step, path)));
+        if !files.clone().any(|(_, step, _)| step.task.is_writer()) {
+            // Readers can share files freely outside the private run store.
+            if let Some(state) = state_dir {
+                for (_, _, path) in files {
+                    super::check_outside_state(path, state)?;
+                }
+            }
+            return Ok(());
+        }
+        let workflow = workflow.map(Location::new).transpose()?;
+        let state = state_dir.map(Location::new).transpose()?;
+        let mut seen = Vec::<(usize, Location)>::new();
+        for (i, step, path) in files {
+            let writer = step.task.is_writer();
+            let here = Location::new(path)?;
+            if let Some(state) = &state {
+                here.check_outside(state)?;
+            }
+            ensure!(
+                !writer || !workflow.as_ref().is_some_and(|p| here.aliases(p)),
+                "node {} would overwrite the workflow at {path:?}",
+                step.id
+            );
+            for (j, there) in &seen {
+                if !here.aliases(there) {
+                    continue;
+                }
+                let previous = &self.steps[*j];
+                let wrote = previous.task.is_writer();
+                ensure!(
+                    !(writer && wrote),
+                    "multiple writers {} and {} target {path:?}",
+                    previous.id,
+                    step.id
+                );
+                ensure!(
+                    !(writer || wrote) || self.depends_on(i, *j),
+                    "nodes {} and {} read and write {path:?} without a dependency",
+                    previous.id,
+                    step.id
+                );
+            }
+            seen.push((i, here));
+        }
+        Ok(())
+    }
+
+    // Steps are topologically ordered. Include package gates, even when no
+    // input port on the nested step refers to the earlier node.
+    fn depends_on(&self, later: usize, earlier: usize) -> bool {
+        let mut reachable = vec![false; later + 1];
+        reachable[later] = true;
+        for i in (earlier + 1..=later).rev() {
+            if reachable[i] {
+                for &parent in &self.steps[i].dependencies {
+                    reachable[parent] = true;
+                }
+            }
+        }
+        reachable[earlier]
+    }
+}

@@ -1,5 +1,7 @@
 //! Validation is compilation. Only a complete check can produce an executable Plan.
 //! Packages become ordinary steps with qualified names and explicit dependencies.
+mod files;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
@@ -8,6 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::model::*;
+pub(crate) use files::check_outside_state;
 
 const MAX_STEPS: usize = 256;
 const MAX_PORTS: usize = 32;
@@ -164,6 +167,13 @@ fn check_ports(ports: &Ports) -> Result<()> {
 fn endpoint(s: &str) -> Result<(&str, &str)> {
     s.split_once('.')
         .with_context(|| format!("expected node.port, got {s:?}"))
+}
+
+fn file_path(task: &Primitive) -> Option<&Path> {
+    match task {
+        Primitive::FileInput(input) => Some(Path::new(&input.path)),
+        _ => task.destination().map(Path::new),
+    }
 }
 
 fn check_instruction(text: &str, shell: bool) -> Result<()> {
@@ -369,12 +379,12 @@ impl Compiler<'_> {
         gates: &BTreeSet<usize>,
     ) -> Result<Source> {
         let text = p.instruction();
-        if matches!(p, Primitive::FileInput(_)) || p.destination().is_some() {
-            let file = Path::new(text);
+        if let Some(file) = file_path(p) {
             ensure!(
                 !text.trim().is_empty()
                     && !text.contains('\0')
                     && !text.ends_with('/')
+                    && !text.ends_with("/.")
                     && file.file_name().is_some(),
                 "expected a nonempty regular file path"
             );
