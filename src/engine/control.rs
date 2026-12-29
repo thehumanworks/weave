@@ -319,3 +319,93 @@ fn repair_and_resume_do_not_refund_a_start_or_replay_decisions() {
     );
     assert!(resumed.retry(None).is_err());
 }
+
+#[test]
+fn retained_static_failure_does_not_block_a_newly_excluded_branch() {
+    let plan = branch();
+    let mut run = Run::new(&plan, 2);
+    native(&mut run, "seed");
+    let d = launch(&mut run, "d");
+    let u = launch(&mut run, "u");
+    finish(&mut run, d, "", true);
+    finish(&mut run, u, "", true);
+    run.retry(Some("d")).unwrap();
+    launch(&mut run, "d");
+    decide(&mut run, d, &["r"]);
+    let r = launch(&mut run, "r");
+    finish(&mut run, r, "r", false);
+    native(&mut run, "j");
+    native(&mut run, "t");
+    assert!(matches!(
+        run.records[step(&run, "l")].state,
+        State::Skipped { .. }
+    ));
+    assert!(!Report::from_records(&plan, run.records.clone()).success);
+    let repaired = run.retry(None).unwrap();
+    assert_eq!(repaired, [u]);
+    launch(&mut run, "u");
+    finish(&mut run, u, "u", false);
+    assert_eq!(run.records[d].attempt, 2);
+    assert!(Report::from_records(&plan, run.records).success);
+}
+
+#[test]
+fn refusing_a_successor_intent_keeps_an_atomic_if_choice_and_skips() {
+    let plan = plan(json!({"version":1,"nodes":[
+        {"id":"seed","task":{"kind":"json_input","value":{"again":false}}},
+        {"id":"loop","task":{"kind":"loop","format":"json","max_iterations":3}},
+        {"id":"d","max_steps":1,"task":{"kind":"decision","mode":"if","pointer":"/again"}},
+        {"id":"publish","task":{"kind":"json_output"}}
+    ],"edges":[
+        {"from":"seed.out","to":"loop.seed"},{"from":"loop.out","to":"d.in"},
+        {"from":"d.true","to":"loop.again"},{"from":"d.false","to":"publish.in"}
+    ]}));
+    let mut run = Run::new(&plan, 2);
+    let publish = step(&run, "publish");
+    let mut saved = run.records.clone();
+    let error = run
+        .drive(
+            None,
+            &Store::NoMedia,
+            &AtomicBool::new(false),
+            &|_| {},
+            |action, changed, records| {
+                if action == "start" && changed == [publish] {
+                    anyhow::bail!("refused start");
+                }
+                for &i in changed {
+                    saved[i] = records[i].clone();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "refused start");
+    assert_eq!(saved[publish].attempt, 0);
+    let d = step(&run, "d/@1");
+    assert_eq!(saved[d].decision.as_ref().unwrap().selected, ["false"]);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    let mut resumed = Run::restore(&plan, 2, serde_json::from_slice(&bytes).unwrap());
+    resumed
+        .drive(
+            None,
+            &Store::NoMedia,
+            &AtomicBool::new(false),
+            &|_| {},
+            |action, changed, _| {
+                if action == "start" {
+                    assert_eq!(changed, [publish]);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    let report = Report::from_records(&plan, resumed.records);
+    assert!(report.success);
+    assert_eq!(report.outputs["d"], "d/@1");
+    assert_eq!(report.nodes["d/@1"], saved[d]);
+    assert_eq!(
+        report.nodes["publish"].state.output(),
+        Some(r#"{"again":false}"#)
+    );
+}
