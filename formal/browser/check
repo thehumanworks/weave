@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--update|--traces) ;;
+    *) echo "usage: ./formal/browser/check [--update|--traces]" >&2; exit 2 ;;
+esac
+
+if ! command -v tlc >/dev/null; then
+    exec nix shell --extra-experimental-features 'nix-command flakes' \
+        github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6#tlaplus \
+        --command sh ./check "$@"
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp ./*.tla ./*.cfg "$work/"
+cd "$work"
+traces=$*
+check_model() {
+    model=$1 name=$2
+    expected=0
+    message='No error has been found.'
+    if [ "$#" -eq 4 ]; then
+        case "$3" in
+            INVARIANT) expected=12; message="Invariant $4 is violated." ;;
+            PROPERTY) expected=13; message="Action property $4 is violated." ;;
+        esac
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "$name" "$3" "$4" >"$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" "$model" >"$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf '%s %s  ' "$model" "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$traces" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$message"
+    fi
+}
+check_model Browser Safety
+check_model Namespace Crash
+check_model Browser enter INVARIANT Consent
+check_model Browser stale PROPERTY Fresh
+check_model Browser unlock PROPERTY Fresh
+check_model Browser replace PROPERTY Exclusive
+check_model Browser discard PROPERTY KeepOnFailure
+check_model Browser dirty PROPERTY Move
+check_model Browser copy PROPERTY Rescue
+check_model Browser revert PROPERTY KeepOnWarning
+check_model Namespace split INVARIANT Recoverable
+check_model Namespace early INVARIANT Recoverable
