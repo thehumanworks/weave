@@ -239,7 +239,7 @@ fn invalid_hook_edit_preserves_the_last_saved_workflow() -> anyhow::Result<()> {
         unreachable!()
     };
     assert_eq!(check.compensate(), Some("cat > 'review notes'\n"));
-    *check.compensate_mut() = Some(" ".into());
+    *check.compensate_mut().unwrap() = Some(" ".into());
     assert!(doc.save().is_err());
     assert_eq!(Document::open(&path)?.workflow, graph);
     Ok(())

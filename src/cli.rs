@@ -131,7 +131,7 @@ pub enum Command {
         /// Mark a step or hook failed. A later retry can repeat its effects.
         #[arg(long)]
         failed: bool,
-        /// Supply the successful forward step's exact UTF-8 stdout (up to 1 MiB).
+        /// Supply the exact output file. Text or JSON must be UTF-8 and at most 1 MiB.
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Confirm an interrupted or failed hook actually completed its work.

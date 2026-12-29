@@ -51,7 +51,10 @@
       "type": "string",
       "enum": [
         "text",
-        "json"
+        "json",
+        "image",
+        "audio",
+        "video"
       ]
     },
     "Definition": {
@@ -388,6 +391,206 @@
           "required": [
             "kind",
             "prompt"
+          ]
+        },
+        {
+          "description": "Literal text. Braces and whitespace are data.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "text_input"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "description": "An inline object, including nested arrays and exact JSON numbers.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "json_input"
+            },
+            "value": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "description": "Read a regular file at execution time.",
+          "type": "object",
+          "properties": {
+            "format": {
+              "$ref": "#/$defs/DataType",
+              "default": "text"
+            },
+            "kind": {
+              "type": "string",
+              "const": "file_input"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Publish the incoming text as a result, optionally also writing a file.",
+          "type": "object",
+          "properties": {
+            "compensate": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
+            "kind": {
+              "type": "string",
+              "const": "text_output"
+            },
+            "overwrite": {
+              "description": "Replace an existing regular file at the configured path.",
+              "type": "boolean"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Publish the incoming JSON as a result, optionally also writing a file.",
+          "type": "object",
+          "properties": {
+            "compensate": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
+            "kind": {
+              "type": "string",
+              "const": "json_output"
+            },
+            "overwrite": {
+              "description": "Replace an existing regular file at the configured path.",
+              "type": "boolean"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Atomically write a file in the declared format.",
+          "type": "object",
+          "properties": {
+            "compensate": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
+            "format": {
+              "$ref": "#/$defs/DataType",
+              "default": "text"
+            },
+            "kind": {
+              "type": "string",
+              "const": "file_output"
+            },
+            "overwrite": {
+              "description": "Replace an existing regular file at the configured path.",
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path"
           ]
         }
       ]

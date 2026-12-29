@@ -779,14 +779,15 @@ impl Editor {
             {
                 blocks.push((CORAL, err.into()));
             }
-            if let Some(output) = rec.state.output() {
+            if let Some(value) = rec.state.value() {
+                let output = value.display();
                 blocks.push((MINT, format!("\nOUTPUT  ·  {} ms", rec.elapsed_ms).into()));
                 blocks.push((
                     INK,
                     if output.is_empty() {
                         "(empty)".into()
                     } else {
-                        output.into()
+                        output
                     },
                 ));
             } else if rec.state.label() == "running" {

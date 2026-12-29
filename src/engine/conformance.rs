@@ -53,7 +53,7 @@ fn all_enabled_transitions_equal_tlc_projection() {
                 let mut next = run.clone();
                 let finished = if success {
                     Outcome {
-                        stdout: Ok(step.id.clone()),
+                        stdout: Ok(step.id.clone().into()),
                         stderr: String::new(),
                     }
                 } else {
@@ -158,7 +158,7 @@ fn check_repairs(run: &Run<'_>, sources: &[Vec<usize>]) -> usize {
                 // Re-blocking must not name a now successful prerequisite.
                 assert!(sources[i].iter().any(|&j| {
                     let cause = &next.records[j].state;
-                    cause.output().is_none()
+                    cause.value().is_none()
                         && next.records[i].state.error()
                             == Some(format!("n{j} {}", cause.label()).as_str())
                 }));
@@ -168,7 +168,7 @@ fn check_repairs(run: &Run<'_>, sources: &[Vec<usize>]) -> usize {
         }
         assert!(!code(&next).contains(['P', 'R']));
         if choice.is_none() {
-            assert!(next.records.iter().all(|r| r.state.output().is_some()));
+            assert!(next.records.iter().all(|r| r.state.value().is_some()));
         }
     }
     count
@@ -245,7 +245,7 @@ fn all_small_dags_progress_with_contention_and_stop_at_any_point() {
                             let mut next = run.clone();
                             let outcome = if success {
                                 Outcome {
-                                    stdout: Ok(i.to_string()),
+                                    stdout: Ok(i.to_string().into()),
                                     stderr: String::new(),
                                 }
                             } else {
@@ -254,7 +254,8 @@ fn all_small_dags_progress_with_contention_and_stop_at_any_point() {
                             next.complete(i, outcome, 0, stop);
                             assert!(match &next.records[i].state {
                                 State::Cancelled => stop,
-                                State::Succeeded { output } => success && *output == i.to_string(),
+                                State::Succeeded { output } =>
+                                    success && output.text() == Some(i.to_string().as_str()),
                                 State::Failed { .. } => !stop && !success,
                                 _ => false,
                             });
@@ -299,7 +300,7 @@ fn restart_decisions_equal_tlc_projection() {
             }
             let outcome = if mask & (1 << i) == 0 {
                 Outcome {
-                    stdout: Ok(format!("review-{i}")),
+                    stdout: Ok(format!("review-{i}").into()),
                     stderr: String::new(),
                 }
             } else {
@@ -314,7 +315,7 @@ fn restart_decisions_equal_tlc_projection() {
             let mut next = run.clone();
             if next.retry(choice).is_ok() {
                 for (old, new) in run.records.iter().zip(&next.records) {
-                    if old.state.output().is_some() {
+                    if old.state.value().is_some() {
                         assert_eq!(old, new);
                     }
                 }

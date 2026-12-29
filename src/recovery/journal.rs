@@ -195,8 +195,8 @@ fn snapshot(conn: &Connection, info: &Summary) -> Result<Snapshot> {
         let rec = forward
             .remove(&step.id)
             .with_context(|| format!("missing run record for {}", step.id))?;
-        if let Some(text) = rec.state.output() {
-            adapter::check_output(&step.task, text)?;
+        if let Some(value) = rec.state.value() {
+            adapter::check_output(&step.task, value)?;
         }
         records.push(rec);
     }
@@ -236,6 +236,10 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub fn store(&self) -> crate::storage::Store {
+        crate::storage::Store::for_run(&self.db.dir, &self.info.run_id)
+    }
+
     pub fn create(file: &Path, data: &Snapshot) -> Result<Self> {
         let bytes = document::encode(&data.workflow)?;
         let (cwd, identity) = working_directory()?;
@@ -373,5 +377,8 @@ pub fn forget(id: &str, revision: Option<u64>) -> Result<()> {
         .db
         .conn
         .execute("DELETE FROM runs WHERE run_id=?1", [id])?;
-    Ok(())
+    journal
+        .store()
+        .remove()
+        .context("removed journal entries but could not clean up private media")
 }

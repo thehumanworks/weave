@@ -1,6 +1,9 @@
 //! Validation is compilation. Only a complete check can produce an executable Plan.
 //! Packages become ordinary steps with qualified names and explicit dependencies.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -66,6 +69,7 @@ struct Compiler<'a> {
     stack: Vec<String>,
     missing: Vec<String>,
     config_bytes: usize,
+    destinations: BTreeSet<PathBuf>,
 }
 
 impl Workflow {
@@ -107,6 +111,7 @@ impl Workflow {
             missing: Vec::new(),
             stack: Vec::new(),
             config_bytes: 0,
+            destinations: BTreeSet::new(),
         };
         // A typo in a library should not lie dormant until its first use.
         for (name, def) in &self.definitions {
@@ -364,13 +369,36 @@ impl Compiler<'_> {
         gates: &BTreeSet<usize>,
     ) -> Result<Source> {
         let text = p.instruction();
-        ensure!(
-            p.destination().is_none()
-                && !matches!(p, Primitive::FileInput(_))
-                && !p.output().is_media()
-                && !p.inputs().values().any(|ty| ty.is_media()),
-            "file transport unavailable"
-        );
+        if matches!(p, Primitive::FileInput(_)) || p.destination().is_some() {
+            let file = Path::new(text);
+            ensure!(
+                !text.trim().is_empty()
+                    && !text.contains('\0')
+                    && !text.ends_with('/')
+                    && file.file_name().is_some(),
+                "expected a nonempty regular file path"
+            );
+            if p.is_writer() {
+                let dest = file
+                    .components()
+                    .filter(|part| *part != Component::CurDir)
+                    .collect();
+                ensure!(
+                    self.destinations.insert(dest),
+                    "multiple writers target {text:?}"
+                );
+            }
+        }
+        if p.is_process() && p.inputs().values().any(|ty| ty.is_media()) {
+            ensure!(
+                matches!(p, Primitive::Shell(_)),
+                "agents accept text and JSON only. Use a shell to convert media first"
+            );
+            ensure!(
+                p.inputs().len() == 1 || p.is_template(),
+                "multiple inputs with media need a shell stream selector such as {{{{clip.out}}}}"
+            );
+        }
         if p.is_process() {
             check_instruction(text, matches!(p, Primitive::Shell(_)))?;
         } else if matches!(p, Primitive::TextInput { .. } | Primitive::JsonInput { .. }) {

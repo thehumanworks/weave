@@ -32,14 +32,14 @@ fn rollback_orders_and_all_confirmed_prefixes_match_tlc() {
                 if step
                     .dependencies
                     .iter()
-                    .all(|&j| forward[j].state.output().is_some())
+                    .all(|&j| forward[j].state.value().is_some())
                     && mask & (1 << i) != 0
                 {
                     succeeded.push_str(&step.id);
                     record.begin();
                     record.finish(
                         Outcome {
-                            stdout: Ok(step.id.clone()),
+                            stdout: Ok(step.id.clone().into()),
                             stderr: String::new(),
                         },
                         1,

@@ -18,6 +18,8 @@ use crate::{
     model::OnFailure,
     plan::Plan,
     process::{Outcome, Stream},
+    storage::Store,
+    value::Value,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,7 +31,7 @@ pub enum State {
     /// A committed intent outlived its owner. Only an operator can settle it.
     Unknown,
     Succeeded {
-        output: String,
+        output: Value,
     },
     Failed {
         error: String,
@@ -53,7 +55,12 @@ impl State {
         }
     }
 
+    /// Text-only output. Use value() for media and for success checks.
     pub fn output(&self) -> Option<&str> {
+        self.value().and_then(Value::text)
+    }
+
+    pub fn value(&self) -> Option<&Value> {
         if let Self::Succeeded { output } = self {
             Some(output)
         } else {
@@ -86,6 +93,9 @@ pub struct Report {
     /// Top-level node ID to its publishing step (possibly inside a package).
     pub outputs: BTreeMap<String, String>,
     pub nodes: BTreeMap<String, Record>,
+    /// Explicit text/JSON result steps, including those in packages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<String>,
     pub rollback: BTreeMap<String, Record>,
     /// Successful forward steps without a hook on a rollback path.
     pub uncompensated: Vec<String>,
@@ -125,7 +135,7 @@ impl<'a> Run<'a> {
         self.plan.steps[i]
             .dependencies
             .iter()
-            .all(|&j| self.records[j].state.output().is_some())
+            .all(|&j| self.records[j].state.value().is_some())
     }
 
     fn start(&mut self, i: usize) -> bool {
@@ -140,26 +150,24 @@ impl<'a> Run<'a> {
         true
     }
 
-    fn stdin(&self, i: usize) -> anyhow::Result<Vec<u8>> {
-        let step = &self.plan.steps[i];
-        let inputs = step
+    fn inputs(&self, i: usize) -> adapter::Inputs<'a> {
+        self.plan.steps[i]
             .inputs
             .iter()
             .map(|(port, &source)| {
                 let value = self.records[source]
                     .state
-                    .output()
+                    .value()
                     .expect("start checked all inputs");
-                (port.as_str(), value)
+                (port.as_str(), value.clone())
             })
-            .collect();
-        adapter::stdin(step, inputs)
+            .collect()
     }
 
     fn complete(
         &mut self,
         i: usize,
-        result: Outcome,
+        result: Outcome<Value>,
         elapsed_ms: u64,
         cancelled: bool,
     ) -> Vec<usize> {
@@ -253,6 +261,7 @@ impl<'a> Run<'a> {
     pub fn drive(
         &mut self,
         run_id: Option<&str>,
+        store: &Store,
         cancel: &AtomicBool,
         observe: &(impl Fn(Update<'_>) + Sync),
         mut commit: impl FnMut(&str, &[usize], &[Record]) -> Result<()>,
@@ -286,7 +295,7 @@ impl<'a> Run<'a> {
                         continue;
                     }
                     publish("start", &[i], &self.records)?;
-                    let input = self.stdin(i);
+                    let inputs = self.inputs(i);
                     let invocation = adapter::Invocation {
                         run_id,
                         step: &step.id,
@@ -296,18 +305,12 @@ impl<'a> Run<'a> {
                     let launch = thread::Builder::new().spawn_scoped(scope, move || {
                         let started = Instant::now();
                         // A failed worker must still deliver one terminal transition.
-                        let result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || match input {
-                                    Ok(data) => {
-                                        invocation.execute(step, &data, cancel, |stream, bytes| {
-                                            observe(Update::Chunk(&step.id, stream, bytes))
-                                        })
-                                    }
-                                    Err(error) => failure(format!("{error:#}")),
-                                },
-                            ))
-                            .unwrap_or_else(|_| failure("worker panicked".into()));
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            invocation.execute(step, &inputs, store, cancel, |stream, bytes| {
+                                observe(Update::Chunk(&step.id, stream, bytes))
+                            })
+                        }))
+                        .unwrap_or_else(|_| failure("worker panicked".into()));
                         let _ = tx.send((i, result, started.elapsed().as_millis() as u64));
                     });
                     if let Err(error) = launch {
@@ -336,7 +339,13 @@ impl<'a> Run<'a> {
 impl Report {
     pub(crate) fn from_records(plan: &Plan, records: Vec<Record>) -> Self {
         Self {
-            success: records.iter().all(|r| r.state.output().is_some()),
+            success: records.iter().all(|r| r.state.value().is_some()),
+            results: plan
+                .steps
+                .iter()
+                .filter(|s| s.task.is_result())
+                .map(|s| s.id.clone())
+                .collect(),
             outputs: plan.outputs().map(|(k, v)| (k.into(), v.into())).collect(),
             nodes: plan
                 .steps
@@ -359,7 +368,7 @@ impl Record {
         };
     }
 
-    pub(crate) fn finish(&mut self, result: Outcome, elapsed_ms: u64, cancelled: bool) {
+    pub(crate) fn finish(&mut self, result: Outcome<Value>, elapsed_ms: u64, cancelled: bool) {
         // A worker can deliver a successful result just before a sibling is
         // stopped. Preserve this evidence for retry and compensation.
         self.state = match result.stdout {
@@ -385,12 +394,17 @@ impl Plan {
             "ephemeral execution cannot perform automatic rollback. Use a saved run or set on_failure to keep"
         );
         let mut run = Run::new(self, jobs);
-        run.drive(None, cancel, &observe, |_, _, _| Ok(()))?;
+        let store = if self.steps.iter().any(|step| step.task.output().is_media()) {
+            Store::temporary()?
+        } else {
+            Store::NoMedia
+        };
+        run.drive(None, &store, cancel, &observe, |_, _, _| Ok(()))?;
         Ok(Report::from_records(self, run.records))
     }
 }
 
-fn failure(error: String) -> Outcome {
+fn failure(error: String) -> Outcome<Value> {
     Outcome {
         stdout: Err(error),
         stderr: String::new(),

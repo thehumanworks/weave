@@ -2,25 +2,22 @@ mod cli;
 mod ui;
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::Parser;
 use cli::{Cli, Command, Recovery, Workers};
 use serde::Serialize;
 use weave::{
     document::{self, Document},
-    engine::{Record, State, Update},
+    engine::{Record, Report, State, Update},
     layout,
     model::{OnFailure, Workflow},
-    process::STDOUT_LIMIT,
     recovery::{self, Action, Preview, Resolution, Saved, Status, Summary},
 };
 
@@ -104,7 +101,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 if json {
                     write_json(&report)?;
                 } else {
-                    outputs(&report.nodes, "");
+                    results(&report)?;
                 }
                 return Ok(exit(report.success, &cancel));
             }
@@ -177,7 +174,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             json,
         } => {
             let decision = if let Some(path) = output {
-                Resolution::Output(read_output(&path)?)
+                Resolution::Output(path)
             } else if undone {
                 Resolution::Undone
             } else {
@@ -218,18 +215,6 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn read_output(path: &Path) -> Result<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(STDOUT_LIMIT as u64 + 1).read_to_end(&mut bytes))
-        .with_context(|| format!("cannot read {}", path.display()))?;
-    ensure!(
-        bytes.len() <= STDOUT_LIMIT,
-        "output exceeds {STDOUT_LIMIT} bytes"
-    );
-    String::from_utf8(bytes).context("output must be valid UTF-8")
 }
 
 fn recover(options: Recovery, action: Action) -> Result<ExitCode> {
@@ -284,7 +269,7 @@ fn finish(saved: &Saved, json: bool, rollback: bool, cancel: &AtomicBool) -> Res
         if rollback {
             outputs(&saved.report.rollback, "rollback:");
         } else {
-            outputs(&saved.report.nodes, "");
+            results(&saved.report)?;
         }
         eprintln!("{}", summary(&saved.info));
         guidance(saved);
@@ -307,15 +292,35 @@ fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
     }
 }
 
+fn results(report: &Report) -> Result<()> {
+    if report.results.is_empty() {
+        outputs(&report.nodes, "");
+    } else if report.results.len() == 1 && !io::stdout().is_terminal() {
+        // Enable byte-exact shell pipelines. Never emit raw controls to a TTY.
+        if let Some(text) = report.nodes[&report.results[0]].state.output() {
+            io::stdout().lock().write_all(text.as_bytes())?;
+        }
+    } else {
+        for id in &report.results {
+            output(id, &report.nodes[id], "");
+        }
+    }
+    Ok(())
+}
+
 fn outputs(records: &BTreeMap<String, Record>, prefix: &str) {
     for (node, record) in records {
-        if let Some(value) = record.state.output() {
-            println!(
-                "── {prefix}{}\n{}",
-                printable(node),
-                printable(value).trim_end_matches('\n')
-            );
-        }
+        output(node, record, prefix);
+    }
+}
+
+fn output(node: &str, record: &Record, prefix: &str) {
+    if let Some(value) = record.state.value() {
+        println!(
+            "── {prefix}{}\n{}",
+            printable(node),
+            printable(&value.display()).trim_end_matches('\n')
+        );
     }
 }
 
@@ -347,8 +352,8 @@ fn record(step: &str, record: &Record) {
             printable(&record.stderr).trim_end_matches('\n')
         );
     }
-    if let Some(output) = record.state.output() {
-        println!("{}", printable(output).trim_end_matches('\n'));
+    if let Some(output) = record.state.value() {
+        println!("{}", printable(&output.display()).trim_end_matches('\n'));
     }
 }
 

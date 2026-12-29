@@ -261,11 +261,11 @@ impl Live {
             // A package may contain several distinct effects. One completed
             // undo does not settle an interrupted or partly covered package.
             if self.members(id).any(|(step, forward)| {
-                forward.state.output().is_some()
+                forward.state.value().is_some()
                     && self
                         .rollback
                         .get(step)
-                        .is_none_or(|r| r.state.output().is_none())
+                        .is_none_or(|r| r.state.value().is_none())
             }) {
                 return "partial";
             }
@@ -345,9 +345,7 @@ fn package_surfaces_the_member_needing_intervention() {
 fn interrupted_package_undo_stays_partial_until_every_success_is_covered() {
     let mut live = Live::default();
     let done = Record {
-        state: State::Succeeded {
-            output: String::new(),
-        },
+        state: State::Succeeded { output: "".into() },
         ..Record::default()
     };
     live.records.insert("box/a".into(), done.clone());

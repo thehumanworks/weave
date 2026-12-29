@@ -9,5 +9,7 @@ pub mod pixels;
 pub mod plan;
 pub mod process;
 pub mod recovery;
+mod storage;
 mod template;
 pub mod terminal;
+pub mod value;

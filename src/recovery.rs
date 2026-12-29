@@ -66,7 +66,7 @@ impl Status {
             Self::Running
         } else if records.iter().any(|r| matches!(r.state, State::Cancelled)) {
             Self::Cancelled
-        } else if records.iter().all(|r| r.state.output().is_some()) {
+        } else if records.iter().all(|r| r.state.value().is_some()) {
             Self::Succeeded
         } else {
             Self::Failed
@@ -134,7 +134,7 @@ pub enum Action {
 
 pub enum Resolution {
     Failed,
-    Output(String),
+    Output(PathBuf),
     Undone,
 }
 
@@ -216,7 +216,11 @@ impl Snapshot {
             .steps
             .iter()
             .zip(&self.records)
-            .filter(|(s, r)| r.state.output().is_some() && s.task.compensate().is_none())
+            .filter(|(s, r)| {
+                r.state.value().is_some()
+                    && s.task.compensate().is_none()
+                    && (s.task.is_process() || s.task.destination().is_some())
+            })
             .map(|(s, _)| s.id.clone())
             .collect()
     }
@@ -279,11 +283,11 @@ fn undo_order(plan: &Plan, records: &[Record], rollback: &BTreeMap<String, Recor
         .rev()
         .filter(|&i| {
             let step = &plan.steps[i];
-            records[i].state.output().is_some()
+            records[i].state.value().is_some()
                 && step.task.compensate().is_some()
                 && rollback
                     .get(&step.id)
-                    .is_none_or(|r| r.state.output().is_none())
+                    .is_none_or(|r| r.state.value().is_none())
         })
         .collect()
 }
@@ -399,7 +403,28 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 kind: step.task.kind(),
                 template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
-                instruction: step.task.instruction().to_owned(),
+                instruction: if step.task.is_writer()
+                    || matches!(step.task, crate::model::Primitive::FileInput(_))
+                {
+                    let action = if !step.task.is_writer() {
+                        "read"
+                    } else if step.task.overwrite() {
+                        "replace"
+                    } else if step.task.destination().is_some() {
+                        "create"
+                    } else {
+                        "result"
+                    };
+                    format!(
+                        "{action} {} {}",
+                        step.task.output().name(),
+                        step.task.instruction()
+                    )
+                    .trim_end()
+                    .to_string()
+                } else {
+                    step.task.instruction().to_owned()
+                },
             }
         };
         result.commands.insert(step.id.clone(), command);
@@ -419,7 +444,7 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
             result.retained_failures.push(step.id.clone());
         } else if matches!(record.state, State::Blocked { .. }) {
             result.blocked.push(step.id.clone());
-        } else if !undo && record.state.output().is_some() {
+        } else if !undo && record.state.value().is_some() {
             result.kept.push(step.id.clone());
         }
     }
@@ -471,6 +496,7 @@ fn drive(
     changed: &[usize],
 ) -> Result<Saved> {
     let id = journal.info.run_id.clone();
+    let store = journal.store();
     observe(Update::Run(&id));
     for &i in changed {
         observe(Update::Status(&data.plan.steps[i].id, &data.records[i]));
@@ -480,24 +506,30 @@ fn drive(
         data.change(jobs, |run| {
             let plan = run.plan;
             let mut new_failure = false;
-            run.drive(Some(&id), cancel, observe, |action, changed, records| {
-                // Retained failures block their dependants, but must not undo
-                // a successful repair of a different branch.
-                new_failure |= changed
-                    .iter()
-                    .any(|&i| matches!(records[i].state, State::Failed { .. }));
-                let mut status = Status::forward(records);
-                if new_failure
-                    && status != Status::Running
-                    && plan.on_failure == OnFailure::Rollback
-                    && !cancel.load(Ordering::Relaxed)
-                    && !undo_order(plan, records, &BTreeMap::new()).is_empty()
-                {
-                    // Freeze forward work atomically with the last outcome.
-                    status = Status::RollingBack;
-                }
-                journal.forward(status, action, plan, records, changed)
-            })
+            run.drive(
+                Some(&id),
+                &store,
+                cancel,
+                observe,
+                |action, changed, records| {
+                    // Retained failures block their dependants, but must not undo
+                    // a successful repair of a different branch.
+                    new_failure |= changed
+                        .iter()
+                        .any(|&i| matches!(records[i].state, State::Failed { .. }));
+                    let mut status = Status::forward(records);
+                    if new_failure
+                        && status != Status::Running
+                        && plan.on_failure == OnFailure::Rollback
+                        && !cancel.load(Ordering::Relaxed)
+                        && !undo_order(plan, records, &BTreeMap::new()).is_empty()
+                    {
+                        // Freeze forward work atomically with the last outcome.
+                        status = Status::RollingBack;
+                    }
+                    journal.forward(status, action, plan, records, changed)
+                },
+            )
         })
         .with_context(stopped)?;
     }
@@ -537,8 +569,9 @@ fn compensate(
             &step.task,
             data.records[i]
                 .state
-                .output()
+                .value()
                 .expect("only successful steps have hooks to run"),
+            &journal.store(),
             cancel,
             |stream, bytes| observe(Update::Chunk(&name, stream, bytes)),
         );
@@ -595,12 +628,10 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
         );
         record.state = match decision {
             Resolution::Failed => failed(),
-            Resolution::Undone => State::Succeeded {
-                output: String::new(),
-            },
+            Resolution::Undone => State::Succeeded { output: "".into() },
             Resolution::Output(_) => bail!("use --undone or --failed for a compensation hook"),
         };
-        let status = if record.state.output().is_none() {
+        let status = if record.state.value().is_none() {
             Status::RollbackFailed
         } else if data.undo_order().is_empty() {
             Status::RolledBack
@@ -615,8 +646,12 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
         );
         data.records[i].state = match decision {
             Resolution::Failed => failed(),
-            Resolution::Output(output) => {
-                adapter::check_output(&data.plan.steps[i].task, &output)?;
+            Resolution::Output(path) => {
+                let task = &data.plan.steps[i].task;
+                let output =
+                    crate::value::Transfer::new(&journal.store(), task, &AtomicBool::new(false))
+                        .read(&path, task.output())?;
+                adapter::check_output(task, &output)?;
                 State::Succeeded { output }
             }
             Resolution::Undone => bail!("use --output or --failed for a forward step"),

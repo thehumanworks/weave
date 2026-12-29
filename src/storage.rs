@@ -114,6 +114,16 @@ pub struct Media {
     id: String,
 }
 
+impl Media {
+    pub(crate) fn check(&self, expected: DataType) -> Result<()> {
+        ensure!(
+            self.format.is_media() && self.format == expected,
+            "unexpected media format"
+        );
+        validate_id(&self.id)
+    }
+}
+
 fn validate_id(id: &str) -> Result<()> {
     ensure!(
         id.len() == ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()),
@@ -126,6 +136,7 @@ fn validate_id(id: &str) -> Result<()> {
 pub(crate) enum Store {
     Run(PathBuf, String),
     Temporary(TempDir),
+    NoMedia,
 }
 
 impl Store {
@@ -151,6 +162,7 @@ impl Store {
                 Ok(std::path::absolute(state)?.join(format!("{id}.media")))
             }
             Self::Temporary(temp) => Ok(temp.path().to_owned()),
+            Self::NoMedia => anyhow::bail!("media store unavailable"),
         }
     }
 
@@ -346,7 +358,7 @@ mod tests {
                     scope.spawn(move || {
                         let mut file = store.create()?;
                         file.write_all(&[byte])?;
-                        store.finish(file, DataType::Json)
+                        store.finish(file, DataType::Video)
                     })
                 })
                 .collect();
@@ -380,7 +392,7 @@ mod tests {
         let mut file = store.create()?;
         file.write_all(b"original")?;
         let path = file.path().to_owned();
-        let media = store.finish(file, DataType::Json)?;
+        let media = store.finish(file, DataType::Video)?;
         store.open(&media)?;
         for id in [
             "",
@@ -427,12 +439,12 @@ mod tests {
         let store = Store::temporary()?;
         let file = store.create()?;
         fs::remove_file(file.path())?;
-        assert!(store.finish(file, DataType::Json).is_err());
+        assert!(store.finish(file, DataType::Video).is_err());
         let file = store.create()?;
         fs::rename(file.path(), store.path()?.join("previous"))?;
         let replacement = file.path().to_owned();
         fs::write(&replacement, b"other")?;
-        assert!(store.finish(file, DataType::Json).is_err());
+        assert!(store.finish(file, DataType::Video).is_err());
         assert_eq!(fs::read(replacement)?, b"other");
         Ok(())
     }
@@ -443,7 +455,7 @@ mod tests {
         let valid = Store::for_run(state.path(), "0123456789abcdef");
         let alias = Store::for_run(state.path(), "fedcba9876543210");
         let traversal = Store::for_run(state.path(), "../other");
-        let media = valid.finish(valid.create()?, DataType::Json)?;
+        let media = valid.finish(valid.create()?, DataType::Video)?;
         symlink(valid.path()?, alias.path()?)?;
         for store in [&traversal, &alias] {
             assert!(store.create().is_err());

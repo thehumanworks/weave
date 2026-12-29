@@ -1,6 +1,13 @@
 //! Translate one validated primitive to argv + stdin. Edge values never
 //! become executable source, options, file names or environment variables.
-use std::{collections::BTreeMap, process::Command, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, Cursor, Write},
+    path::Path,
+    process::Command,
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -8,6 +15,10 @@ use serde_json::value::RawValue;
 
 use crate::model::{DataType, Primitive};
 use crate::plan::Step;
+use crate::storage::Store;
+use crate::value::{self, Transfer, Value};
+
+pub(crate) type Inputs<'a> = BTreeMap<&'a str, Value>;
 use crate::process::{self, Outcome, Stream};
 
 fn shell(source: &str) -> Command {
@@ -112,54 +123,99 @@ impl Invocation<'_> {
     pub fn execute(
         &self,
         step: &Step,
-        input: &[u8],
+        inputs: &Inputs<'_>,
+        store: &Store,
         cancel: &AtomicBool,
         progress: impl FnMut(Stream, &[u8]),
-    ) -> Outcome {
+    ) -> Outcome<Value> {
         let task = &step.task;
-        if !task.is_process() {
-            let text = if task.is_writer() {
-                String::from_utf8(input.to_vec()).map_err(|e| e.to_string())
-            } else {
-                Ok(task.instruction().to_owned())
+        outcome(|stderr| {
+            let transfer = Transfer::new(store, task, cancel);
+            let value = match task {
+                Primitive::TextInput { .. } | Primitive::JsonInput { .. } => {
+                    Value::from(task.instruction())
+                }
+                Primitive::FileInput(f) => transfer
+                    .read(Path::new(&f.path), f.format)
+                    .with_context(|| format!("reading {}", f.path))?,
+                Primitive::FileOutput(_) | Primitive::TextOutput(_) | Primitive::JsonOutput(_) => {
+                    let value = &inputs["in"];
+                    if let Some(path) = task.destination() {
+                        transfer.write(Path::new(path), task.overwrite(), value)?;
+                    }
+                    value.clone()
+                }
+                _ => {
+                    let mut input = bind(step, inputs, store)?;
+                    let mut snapshot = task
+                        .output()
+                        .is_media()
+                        .then(|| store.create())
+                        .transpose()?;
+                    let mut cmd = command(step);
+                    self.identify(&mut cmd, "forward");
+                    let result = process::stream(
+                        &mut cmd,
+                        &mut input,
+                        snapshot.as_mut().map(|s| s.as_file_mut() as &mut dyn Write),
+                        transfer
+                            .deadline
+                            .saturating_duration_since(std::time::Instant::now()),
+                        cancel,
+                        progress,
+                    );
+                    *stderr = result.stderr;
+                    let text = result.stdout.map_err(anyhow::Error::msg)?;
+                    match snapshot {
+                        Some(file) => Value::Media(store.finish(file, task.output())?),
+                        None => text.into(),
+                    }
+                }
             };
-            return Outcome {
-                stdout: text,
-                stderr: String::new(),
-            };
-        }
-        let mut cmd = command(step);
-        self.identify(&mut cmd, "forward");
-        let timeout = Duration::from_millis(task.timeout_ms());
-        let mut outcome = process::run(&mut cmd, input, timeout, cancel, progress);
-        outcome.stdout = outcome.stdout.and_then(|text| {
-            check_output(task, &text).map_err(|e| e.to_string())?;
-            Ok(text)
-        });
-        outcome
+            check_output(task, &value)?;
+            Ok(value)
+        })
     }
 
     pub fn undo(
         &self,
         task: &Primitive,
-        output: &str,
+        output: &Value,
+        store: &Store,
         cancel: &AtomicBool,
         progress: impl FnMut(Stream, &[u8]),
-    ) -> Outcome {
-        let mut cmd = shell(task.compensate().expect("selected compensation hook"));
-        self.identify(&mut cmd, "rollback");
-        process::run(
-            &mut cmd,
-            output.as_bytes(),
-            Duration::from_millis(task.timeout_ms()),
-            cancel,
-            progress,
-        )
+    ) -> Outcome<Value> {
+        outcome(|stderr| {
+            let mut input = output.reader(store)?;
+            let mut cmd = shell(task.compensate().expect("selected compensation hook"));
+            self.identify(&mut cmd, "rollback");
+            let result = process::stream(
+                &mut cmd,
+                &mut input,
+                None,
+                Duration::from_millis(task.timeout_ms()),
+                cancel,
+                progress,
+            );
+            *stderr = result.stderr;
+            Ok(result.stdout.map_err(anyhow::Error::msg)?.into())
+        })
     }
 }
 
+fn outcome(f: impl FnOnce(&mut String) -> Result<Value>) -> Outcome<Value> {
+    let mut stderr = String::new();
+    let stdout = f(&mut stderr).map_err(|e| format!("{e:#}"));
+    Outcome { stdout, stderr }
+}
+
 /// A reconciled output must satisfy exactly the same contract as a live one.
-pub(crate) fn check_output(task: &Primitive, text: &str) -> Result<()> {
+pub(crate) fn check_output(task: &Primitive, value: &Value) -> Result<()> {
+    let text = match value {
+        Value::Media(media) => return media.check(task.output()),
+        Value::Text(text) => text,
+    };
+    ensure!(!task.output().is_media(), "expected a media artifact");
     ensure!(text.len() <= process::STDOUT_LIMIT, "stdout exceeds 1 MiB");
     if task.output() == DataType::Json {
         serde_json::from_str::<&RawValue>(text)
@@ -174,10 +230,48 @@ pub(crate) fn check_output(task: &Primitive, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn bind<'a>(
+    step: &Step,
+    inputs: &'a Inputs<'_>,
+    store: &'a Store,
+) -> Result<Box<dyn BufRead + 'a>> {
+    // A shell's raw input never goes through the text or JSON encoder.
+    if matches!(step.task, Primitive::Shell(_)) {
+        if let Some(template) = &step.template {
+            let mut parts = Vec::new();
+            let mut text_bytes = 0;
+            template.render(step.task.instruction(), |_, name| {
+                let value = &inputs[name];
+                text_bytes += value.text().map_or(0, str::len);
+                ensure!(text_bytes <= MAX_STDIN, "combined stdin exceeds 8 MiB");
+                parts.push(value);
+                Ok(())
+            })?;
+            if parts.len() > 1 {
+                // Check all the immutable inputs before launching the child.
+                for value in inputs.values() {
+                    if let Value::Media(media) = value {
+                        store.open(media)?;
+                    }
+                }
+            }
+            return value::streams(parts, store);
+        }
+        if inputs.len() == 1 {
+            return inputs.first_key_value().unwrap().1.reader(store);
+        }
+    }
+    let fields = inputs
+        .iter()
+        .map(|(&k, v)| Ok((k, v.text().context("media requires a raw stream")?)))
+        .collect::<Result<_>>()?;
+    Ok(Box::new(Cursor::new(stdin(step, fields)?)))
+}
+
 // Keep JSON values verbatim (including large integers) when they are nested.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Value<'a> {
+enum Field<'a> {
     Text(&'a str),
     Json(&'a RawValue),
 }
@@ -193,13 +287,8 @@ fn append(bytes: &mut Vec<u8>, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
+fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
     let task = &step.task;
-    if !task.is_process() {
-        return Ok(inputs
-            .get("in")
-            .map_or_else(Vec::new, |s| s.as_bytes().to_vec()));
-    }
     let mut bytes = Vec::new();
     let shell = matches!(task, Primitive::Shell(_));
     if let Some(template) = &step.template {
@@ -210,21 +299,8 @@ pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec
             append(&mut bytes, inputs[name])
         })?;
         append(&mut bytes, tail)?;
-        if shell {
-            return Ok(bytes);
-        }
         inputs = unused;
-    } else if shell {
-        if inputs.len() <= 1 {
-            return Ok(inputs
-                .values()
-                .next()
-                .copied()
-                .unwrap_or("")
-                .as_bytes()
-                .to_owned());
-        }
-    } else {
+    } else if !shell {
         append(&mut bytes, task.instruction())?;
     }
     if inputs.is_empty() {
@@ -244,9 +320,9 @@ pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec
         serde_json::to_writer(&mut bytes, key)?;
         bytes.push(b':');
         let value = match task.inputs()[key] {
-            DataType::Text => Value::Text(text),
+            DataType::Text => Field::Text(text),
             DataType::Json => {
-                Value::Json(serde_json::from_str(text).context("invalid JSON input")?)
+                Field::Json(serde_json::from_str(text).context("invalid JSON input")?)
             }
             _ => anyhow::bail!("media requires a raw stream"),
         };

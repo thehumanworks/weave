@@ -15,7 +15,7 @@ const DATABASE: &str = "weave.sqlite3";
 
 pub(super) struct Local {
     pub conn: Connection,
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
 }
 
 impl Local {
