@@ -1,4 +1,4 @@
-"""Exercise examples/review.json through three installed native CLIs, offline.
+"""Exercise examples/review.json and scoped retries through three native CLIs, offline.
 
 macOS, Python 3.10+, Apple Git. Build first with cargo build, then run
     python3 tests/providers.py
@@ -29,9 +29,8 @@ ENDPOINTS = {"/v1/messages": "claude", "/v1/responses": "codex", "/v1/chat/compl
 ANSWERS = {"claude": "Claude says “α” $(false)", "codex": "Codex says 'β'\nline two", "pi": "Merged ✓"}
 
 
-def events(tool, model, limited):
+def events(tool, model, limited, text):
     """One assistant turn in Anthropic Messages, Responses or Chat Completions SSE."""
-    text = ANSWERS[tool]
     if tool == "claude":
         yield {
             "type": "message_start",
@@ -119,7 +118,7 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for event in events(tool, body["model"], self.server.limited):
+        for event in events(tool, body["model"], self.server.limited, self.server.answers[tool]):
             if "type" in event:
                 self.wfile.write(f"event: {event['type']}\n".encode())
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
@@ -127,7 +126,7 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
 
 
-def fixture(home, binaries, port):
+def isolated_env(home, port):
     url = f"http://127.0.0.1:{port}"
     for folder in ("work", "bin", "tmp", ".codex", ".pi/agent"):
         (home / folder).mkdir(parents=True)
@@ -165,6 +164,11 @@ stream_max_retries = 0
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
     }
+    return env
+
+
+def fixture(home, binaries, port):
+    env = isolated_env(home, port)
     for name in ANSWERS:
         launcher = home / "bin" / name
         cmd = shlex.quote(str(binaries[name])) + (" --bare" if name == "claude" else "")
@@ -223,14 +227,16 @@ exit "$rc"
     return run, patch, sandbox, env
 
 
-def reset(server, home, reject, *, limited=False, hold=None):
+def reset(server, home, reject, *, limited=False, hold=None, kept=None):
     server.reject = reject
+    server.kept = kept
+    server.answers = ANSWERS.copy()
     server.limited = limited
     server.hold = hold
     server.release = Event()
     server.requests = []
     server.seen = {name: [] for name in ANSWERS}
-    server.reviewers = Barrier(2)
+    server.reviewers = Barrier(1 if kept else 2)
     server.inherited = home / "inherited"
     server.inherited.unlink(missing_ok=True)
     (home / "completed").unlink(missing_ok=True)
@@ -240,13 +246,16 @@ def reset(server, home, reject, *, limited=False, hold=None):
 
 def exercise(server, home, weave, run, patch, reject, *, limited=False):
     reset(server, home, reject, limited=limited)
+    sibling = {"claude": "codex", "codex": "claude"}.get(reject)
+    if sibling:
+        server.answers[sibling] += " (original)"
     result = run(weave, "run", home / "review.json", "--json", check=False)
     assert (result.returncode == 0) == (reject is None), (result.stdout, result.stderr)
     report = json.loads(result.stdout)
     assert report["success"] == (reject is None), report
     nodes = report["nodes"]
     assert nodes["diff"]["output"] == patch
-    for name, answer in ANSWERS.items():
+    for name, answer in server.answers.items():
         node = nodes[name]
         if name == "pi" and reject in ("claude", "codex"):
             assert node["status"] == "blocked", node
@@ -262,6 +271,36 @@ def exercise(server, home, weave, run, patch, reject, *, limited=False):
     check_streams(server, home, graph, patch, verbose=reject is None)
     failure = "token limit" if limited else "HTTP 400"
     print("PASS", f"{reject} {failure}" if reject else "parallel review")
+    if sibling:
+        retry_reviewer(server, home, weave, run, graph, patch, report, reject, sibling)
+
+
+def retry_reviewer(server, home, weave, run, graph, patch, failed, reviewer, sibling):
+    reset(server, home, None, kept=sibling)
+    server.answers[sibling] = failed["nodes"][sibling]["output"].removesuffix("\n")
+    server.answers[reviewer] += " (retry)"
+    # Stage the previously unstaged edit. The retry must still see the old patch.
+    tree = run("git", "write-tree").stdout.decode().strip()
+    try:
+        run("git", "add", "change.txt")
+        assert "+unstaged" in run("git", "diff", "--cached").stdout.decode()
+        result = run(weave, "retry", failed["run_id"], "--from", reviewer, "--json", check=False)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+    finally:
+        run("git", "read-tree", tree)
+    assert run("git", "diff", "--cached").stdout.decode() == patch
+    report = json.loads(result.stdout)
+    assert report["success"] and report["run_id"] == failed["run_id"], report
+    nodes = report["nodes"]
+    for name in ("diff", sibling):
+        assert nodes[name] == failed["nodes"][name], nodes[name]
+    for name, attempt in [(reviewer, 2), ("pi", 1)]:
+        assert nodes[name]["attempt"] == attempt, nodes[name]
+        assert nodes[name]["output"] == server.answers[name] + "\n", nodes[name]
+    assert (home / "completed").read_text().splitlines() == [reviewer, "pi"]
+    assert server.requests == [reviewer, "pi"], server.requests
+    check_streams(server, home, graph, patch)
+    print(f"PASS retry {reviewer} on saved diff · pi received fresh {reviewer} and original {sibling}")
 
 
 def check_streams(server, home, graph, patch, *, verbose=False):
@@ -269,13 +308,13 @@ def check_streams(server, home, graph, patch, *, verbose=False):
     assert not server.reviewers.broken, f"Review requests did not overlap: {server.requests}"
     assert not (home / "work/BAD").exists()
     tasks = {n["id"]: n["task"] for n in graph["nodes"]}
-    for name, answer in ANSWERS.items():
-        if name == "pi" and server.reject in ("claude", "codex"):
-            assert not server.seen[name] and not (home / "pi.argv").exists()
+    for name, answer in server.answers.items():
+        if name == server.kept or (name == "pi" and server.reject in ("claude", "codex")):
+            assert not server.seen[name] and not (home / f"{name}.argv").exists()
             continue
         if name != server.reject:
             assert (home / f"{name}.stdout").read_bytes() == (answer + "\n").encode()
-        inputs = {"diff": patch} if name != "pi" else {n: ANSWERS[n] + "\n" for n in ("claude", "codex")}
+        inputs = {"diff": patch} if name != "pi" else {n: server.answers[n] + "\n" for n in ("claude", "codex")}
         envelope = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         expected = tasks[name]["prompt"] + "\n\nInputs (JSON):\n" + envelope
         raw = (home / f"{name}.stdin").read_bytes()

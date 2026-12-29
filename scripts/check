@@ -10,6 +10,8 @@ weave="${CARGO_TARGET_DIR:-target}/debug/weave"
 "$weave" schema | diff -u schema/workflow-v1.json -
 python3 -B - "$weave" <<'PY'
 import json
+import os
+import tempfile
 import subprocess
 import sys
 from pathlib import Path
@@ -30,7 +32,9 @@ for path in sorted(Path("examples").glob("*.json")):
     weave("validate", path)
     print("PASS schema and preflight of", path)
 
-report = json.loads(weave("run", "examples/local.json", "--json"))
+with tempfile.TemporaryDirectory() as state:
+    os.environ["WEAVE_STATE_DIR"] = state
+    report = json.loads(weave("run", "examples/local.json", "--json"))
 assert report["success"] and len(report["nodes"]) == 5
 assert json.loads(report["nodes"]["combine"]["output"]) == {
     "heading": "# STAGED CHANGES\n", "words": 2
@@ -38,5 +42,8 @@ assert json.loads(report["nodes"]["combine"]["output"]) == {
 print("PASS local shell example")
 PY
 python3 -B tests/acceptance.py --weave "$weave"
+python3 -B tests/recording.py --weave "$weave"
 python3 -B tests/graphics.py --weave "$weave"
+python3 -B tests/recovery.py --weave "$weave"
+python3 -B tests/recovery_ui.py --weave "$weave"
 ./formal/check
