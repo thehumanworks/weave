@@ -230,6 +230,7 @@ mod tests {
             id: id.into(),
             task: Task::Primitive(Primitive::Shell(Shell {
                 command: "cat".into(),
+                compensate: None,
                 inputs: (0..inputs)
                     .map(|n| (format!("in{n}"), Default::default()))
                     .collect(),

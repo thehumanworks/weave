@@ -12,6 +12,7 @@ const MAX_PORTS: usize = 32;
 /// Immutable, topologically ordered and independent of the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
+    pub on_failure: OnFailure,
     pub(crate) steps: Vec<Step>,
     pub(crate) outputs: BTreeMap<String, usize>,
 }
@@ -76,6 +77,7 @@ impl Workflow {
             compiler.missing.join(", ")
         );
         Ok(Plan {
+            on_failure: self.on_failure,
             steps: compiler.steps,
             outputs: outputs
                 .into_iter()
@@ -156,6 +158,18 @@ fn check_ports(ports: &Ports) -> Result<()> {
 fn endpoint(s: &str) -> Result<(&str, &str)> {
     s.split_once('.')
         .with_context(|| format!("expected node.port, got {s:?}"))
+}
+
+fn check_instruction(text: &str, shell: bool) -> Result<()> {
+    ensure!(
+        !text.trim().is_empty() && !text.contains('\0'),
+        "empty instruction or NUL byte"
+    );
+    ensure!(
+        !shell || text.len() <= MAX_COMMAND_BYTES,
+        "shell command exceeds 96 KiB"
+    );
+    Ok(())
 }
 
 impl Compiler<'_> {
@@ -349,27 +363,25 @@ impl Compiler<'_> {
         gates: &BTreeSet<usize>,
     ) -> Result<Source> {
         let text = p.instruction();
-        ensure!(
-            !text.trim().is_empty() && !text.contains('\0'),
-            "empty instruction or NUL byte"
-        );
+        check_instruction(text, matches!(p, Primitive::Shell(_)))?;
+        if let Some(command) = p.compensate() {
+            check_instruction(command, true).context("invalid compensate command")?;
+            self.config_bytes += command.len();
+        }
         ensure!(
             (1..=86_400_000).contains(&p.timeout_ms()),
             "timeout_ms must be 1..86400000"
         );
-        match p {
-            Primitive::Shell(_) => ensure!(text.len() <= 96 * 1024, "shell command exceeds 96 KiB"),
-            Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) => {
-                if let Some(model) = &a.model {
-                    ensure!(
-                        !model.starts_with('-')
-                            && !model.trim().is_empty()
-                            && !model.contains('\0')
-                            && model.len() <= 512,
-                        "invalid model name"
-                    );
-                }
-            }
+        if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
+            && let Some(model) = &a.model
+        {
+            ensure!(
+                !model.starts_with('-')
+                    && !model.trim().is_empty()
+                    && !model.contains('\0')
+                    && model.len() <= 512,
+                "invalid model name"
+            );
         }
         let index = self.steps.len();
         self.config_bytes += text.len();

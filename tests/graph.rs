@@ -1,9 +1,11 @@
 use proptest::{prelude::*, test_runner::RngSeed};
 use serde_json::{Value, json};
 use weave::{
-    document::{encode, parse},
+    document::{Document, encode, parse},
     layout::place_missing,
-    model::{DataType, Edge, Node, Position, Primitive, Shell, Task, WORLD_LIMIT, Workflow},
+    model::{
+        DataType, Edge, Node, OnFailure, Position, Primitive, Shell, Task, WORLD_LIMIT, Workflow,
+    },
 };
 
 fn phone() -> Value {
@@ -41,8 +43,10 @@ fn reload(graph: &Workflow) -> Workflow {
 fn extended() -> Workflow {
     let saved = load(&phone());
     let mut file: Value = serde_json::from_slice(&encode(&saved).unwrap()).unwrap();
+    file["on_failure"] = json!("rollback");
     file["nodes"].as_array_mut().unwrap().extend([
-        json!({"id":"check","task":{"kind":"codex","prompt":"Verify","inputs":{"diff":"text"}}}),
+        json!({"id":"check","task":{"kind":"codex","prompt":"Verify","inputs":{"diff":"text"},
+            "compensate":"cat > 'review notes'\n"}}),
         json!({"id":"synthesis","task":{"kind":"pi","prompt":"Compare",
             "inputs":{"a":"text","b":"text"}}}),
     ]);
@@ -75,6 +79,7 @@ fn linked_nodes(links: &Links) -> Workflow {
         let id = format!("n{to}");
         let mut shell = Shell {
             command: "cat".into(),
+            compensate: None,
             inputs: Default::default(),
             output: DataType::Json,
             timeout_ms: None,
@@ -132,6 +137,7 @@ proptest! {
             actual.sort();
             missing.sort();
             prop_assert_eq!(&actual, &missing);
+            prop_assert_eq!(graph.same_tasks_and_wiring(&original), graph.edges == original.edges);
             if missing.is_empty() {
                 prop_assert_eq!(&graph.validate().unwrap(), &plan);
             } else {
@@ -175,6 +181,102 @@ proptest! {
             prop_assert_eq!(reload(&graph).validate().unwrap(), plan);
         }
     }
+}
+
+#[test]
+fn rollback_is_opt_in_and_only_accepts_a_string_policy() {
+    let mut file = phone();
+    let old = load(&file);
+    assert_eq!(old.validate().unwrap().on_failure, OnFailure::Keep);
+    let saved = serde_json::to_value(&old).unwrap();
+    assert!(saved.get("on_failure").is_none());
+    assert!(saved["nodes"][0]["task"].get("compensate").is_none());
+    assert!(saved["definitions"]["critique"].get("compensate").is_none());
+    file["on_failure"] = json!("keep");
+    assert_eq!(load(&file), old);
+    file["on_failure"] = json!("rollback");
+    let changed = reload(&load(&file));
+    assert_eq!(changed.validate().unwrap().on_failure, OnFailure::Rollback);
+    assert_ne!(changed.validate().unwrap(), old.validate().unwrap());
+    assert!(!old.same_tasks_and_wiring(&changed));
+    for policy in [
+        json!({"rollback":null}),
+        json!("retry"),
+        json!(null),
+        json!(1),
+    ] {
+        file["on_failure"] = policy;
+        assert!(parse(&serde_json::to_vec(&file).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn changing_a_hook_invalidates_the_plan_even_in_a_nested_preset() {
+    let original = extended();
+    for path in [
+        "/nodes/0/task",
+        "/definitions/critique",
+        "/nodes/2/task",
+        "/nodes/3/task",
+    ] {
+        let mut file = serde_json::to_value(&original).unwrap();
+        file.pointer_mut(path).unwrap()["compensate"] = json!("cat > '変更'\n");
+        let changed = reload(&load(&file));
+        assert!(!original.same_tasks_and_wiring(&changed));
+        assert_ne!(original.validate().unwrap(), changed.validate().unwrap());
+    }
+}
+
+#[test]
+fn invalid_hook_edit_preserves_the_last_saved_workflow() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.json");
+    let graph = extended();
+    let mut doc = Document::create(&path, graph.clone());
+    doc.save()?;
+    let Task::Primitive(check) = &mut doc.workflow.nodes[2].task else {
+        unreachable!()
+    };
+    assert_eq!(check.compensate(), Some("cat > 'review notes'\n"));
+    *check.compensate_mut() = Some(" ".into());
+    assert!(doc.save().is_err());
+    assert_eq!(Document::open(&path)?.workflow, graph);
+    Ok(())
+}
+
+#[test]
+fn validate_hooks_in_unused_definitions_and_count_each_expansion() {
+    let mut file = phone();
+    file["definitions"]["unused"] = json!({"kind":"pi", "prompt":"review"});
+    for path in ["/nodes/0/task", "/definitions/unused"] {
+        for bad in [
+            String::new(),
+            " \n\t".into(),
+            "echo\0".into(),
+            "é".repeat(49_153),
+        ] {
+            file.pointer_mut(path).unwrap()["compensate"] = json!(bad);
+            let err = load(&file).draft().unwrap_err();
+            assert!(format!("{err:#}").contains("compensate"));
+        }
+        file.pointer_mut(path).unwrap()["compensate"] = json!("x".repeat(96 * 1024));
+        load(&file).validate().unwrap();
+    }
+    // Including the root hook, 85 commands fit in 8 MiB and 86 do not.
+    let mut graph = load(&file);
+    for i in 0..85 {
+        graph.nodes.push(Node {
+            id: format!("copy{i}"),
+            task: Task::Use {
+                name: "unused".into(),
+            },
+            position: None,
+        });
+    }
+    let error = graph.validate().unwrap_err();
+    assert!(format!("{error:#}").contains("8 MiB"));
+    graph.nodes.pop();
+    graph.validate().unwrap();
 }
 
 #[test]

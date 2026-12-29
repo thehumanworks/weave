@@ -6,6 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const WORLD_LIMIT: i32 = 1_000_000;
+pub(crate) const MAX_COMMAND_BYTES: usize = 96 * 1024;
+const COMMAND_PATTERN: &str = r"^\s*[^\s\u0000][^\u0000]*$";
 
 pub type Ports = BTreeMap<String, DataType>;
 
@@ -25,6 +27,34 @@ impl<'de> Deserialize<'de> for DataType {
             "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
             other => Err(serde::de::Error::unknown_variant(other, &["text", "json"])),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OnFailure {
+    #[default]
+    Keep,
+    Rollback,
+}
+
+impl OnFailure {
+    fn is_keep(&self) -> bool {
+        *self == Self::Keep
+    }
+}
+
+// As with DataType, an enum object must not silently enable a policy.
+impl<'de> Deserialize<'de> for OnFailure {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        match String::deserialize(reader)?.as_str() {
+            "keep" => Ok(Self::Keep),
+            "rollback" => Ok(Self::Rollback),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["keep", "rollback"],
+            )),
         }
     }
 }
@@ -59,6 +89,10 @@ workflow!({
     pub schema: Option<String>,
     #[schemars(range(min = 1, max = 1))]
     pub version: u8,
+    /// Keep results for retry by default. Rollback runs compensation hooks after failure.
+    #[serde(default, skip_serializing_if = "OnFailure::is_keep")]
+    #[schemars(extend("default" = OnFailure::default()))]
+    pub on_failure: OnFailure,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -76,6 +110,7 @@ impl Default for Workflow {
     fn default() -> Self {
         Self {
             version: 1,
+            on_failure: OnFailure::default(),
             schema: None,
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -102,6 +137,7 @@ impl Workflow {
     /// live results. Node order matters for selection, never for execution.
     pub fn same_tasks_and_wiring(&self, other: &Self) -> bool {
         self.version == other.version
+            && self.on_failure == other.on_failure
             && self.definitions == other.definitions
             && self.edges == other.edges
             && self
@@ -206,6 +242,11 @@ pub enum Primitive {
 pub struct Shell {
     /// Source passed verbatim to /bin/sh -c. Data always travels over stdin.
     pub command: String,
+    /// Shell command for rollback. Receives this step's successful output on stdin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
+    #[schemars(regex(pattern = COMMAND_PATTERN))]
+    pub compensate: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: Ports,
     #[serde(default)]
@@ -220,6 +261,11 @@ pub struct Shell {
 pub struct Agent {
     /// Instruction sent with the named inputs to a fresh non-interactive session.
     pub prompt: String,
+    /// Shell command for rollback. Receives this step's successful output on stdin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
+    #[schemars(regex(pattern = COMMAND_PATTERN))]
+    pub compensate: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: Ports,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +318,20 @@ impl Primitive {
         match self {
             Self::Shell(s) => &s.command,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.prompt,
+        }
+    }
+
+    pub fn compensate(&self) -> Option<&str> {
+        match self {
+            Self::Shell(s) => s.compensate.as_deref(),
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.compensate.as_deref(),
+        }
+    }
+
+    pub fn compensate_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Self::Shell(s) => &mut s.compensate,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &mut a.compensate,
         }
     }
 }

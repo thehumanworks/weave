@@ -28,6 +28,11 @@
         "$ref": "#/$defs/Node"
       }
     },
+    "on_failure": {
+      "description": "Keep results for retry by default. Rollback runs compensation hooks after failure.",
+      "$ref": "#/$defs/OnFailure",
+      "default": "keep"
+    },
     "version": {
       "type": "integer",
       "format": "uint8",
@@ -106,6 +111,13 @@
         "task"
       ]
     },
+    "OnFailure": {
+      "type": "string",
+      "enum": [
+        "keep",
+        "rollback"
+      ]
+    },
     "Package": {
       "type": "object",
       "properties": {
@@ -171,6 +183,16 @@
               "description": "Source passed verbatim to /bin/sh -c. Data always travels over stdin.",
               "type": "string"
             },
+            "compensate": {
+              "description": "Shell command for rollback. Receives this step's successful output on stdin.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
@@ -204,6 +226,16 @@
         {
           "type": "object",
           "properties": {
+            "compensate": {
+              "description": "Shell command for rollback. Receives this step's successful output on stdin.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
@@ -243,6 +275,16 @@
         {
           "type": "object",
           "properties": {
+            "compensate": {
+              "description": "Shell command for rollback. Receives this step's successful output on stdin.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
@@ -282,6 +324,16 @@
         {
           "type": "object",
           "properties": {
+            "compensate": {
+              "description": "Shell command for rollback. Receives this step's successful output on stdin.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 98304,
+              "minLength": 1,
+              "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
