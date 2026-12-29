@@ -1014,14 +1014,28 @@ impl Editor {
 
     pub(super) fn targets(&mut self, from: Hit) -> Result<()> {
         let mut menu = Menu::new(format!("Wire {}", self.port_label(from)));
+        // An already closed loop restricts both exits and internal links.
+        // Ask the planner about the exact proposed graph, including any new
+        // input, instead of mirroring its region rules in the editor.
+        let loops = self.graph().nodes.iter().any(|n| {
+            matches!(
+                self.graph().primitive(&n.task),
+                Some(Primitive::Loop { .. })
+            )
+        });
+        let allowed = |a, b, slot, output: &str, upstream: &BTreeSet<String>| {
+            self.compatible(a, b, slot, upstream).is_ok()
+                && (!loops || self.proposal(a, output, b, slot).draft().is_ok())
+        };
         match from {
-            Hit::Output(a, _) => {
+            Hit::Output(a, out) => {
                 let src = &self.graph().nodes[a];
+                let output = self.graph().output_names(&src.task)[out];
                 let upstream = self.graph().ancestors(&src.id);
                 for b in 0..self.graph().nodes.len() {
                     for input in self.open_inputs(b) {
                         if let Hit::Input(_, slot) = input
-                            && self.compatible(a, b, slot, &upstream).is_ok()
+                            && allowed(a, b, slot, output, &upstream)
                         {
                             menu.add(' ', self.port_label(input), Action::Connect(from, input));
                         }
@@ -1039,17 +1053,14 @@ impl Editor {
                     "Input wired · x to cut"
                 );
                 for (a, src) in self.graph().nodes.iter().enumerate() {
-                    if self
-                        .compatible(a, b, slot, &self.graph().ancestors(&src.id))
-                        .is_ok()
+                    let upstream = self.graph().ancestors(&src.id);
+                    for (out, name) in self.graph().output_names(&src.task).into_iter().enumerate()
                     {
-                        for (slot, name) in
-                            self.graph().output_names(&src.task).into_iter().enumerate()
-                        {
+                        if allowed(a, b, slot, name, &upstream) {
                             menu.add(
                                 ' ',
                                 format!("{}.{name}", src.id),
-                                Action::Connect(Hit::Output(a, slot), from),
+                                Action::Connect(Hit::Output(a, out), from),
                             );
                         }
                     }
@@ -1116,6 +1127,40 @@ impl Editor {
             _ => anyhow::bail!("Choose an input on the left"),
         };
         self.compatible(a, b, slot, &upstream)?;
+        let next = self.proposal(a, output, b, slot);
+        let dest = &next.nodes[b];
+        let edge = next.edges.last().unwrap();
+        let (_, name) = edge.to.split_once('.').unwrap();
+        let src = &source_node.id;
+        let src = if output == "out" { src } else { &edge.from };
+        let label = match &dest.task {
+            Task::Primitive(p) if p.is_process() => {
+                let token = Primitive::reference(name);
+                match p {
+                    Primitive::Shell(s) if s.template && !s.command.contains(&token) => {
+                        format!("unselected e e → Vars · {token}")
+                    }
+                    Primitive::Shell(s) if s.template => {
+                        format!("{token} · selected · {src} → {}", edge.to)
+                    }
+                    Primitive::Shell(s) if s.command == "cat" && s.inputs.len() > 1 => {
+                        format!("{token} · JSON · {src} → {}", edge.to)
+                    }
+                    _ => format!("{token} · e e · Vars · {src} → {}", edge.to),
+                }
+            }
+            _ => format!("{src} → {}", edge.to),
+        };
+        self.commit(next, b)?;
+        self.pick(b, view);
+        self.notice(label);
+        Ok(())
+    }
+
+    // Both menu preview and commit use the same normalized output → input pair.
+    fn proposal(&self, a: usize, output: &str, b: usize, slot: usize) -> Workflow {
+        let source_node = &self.graph().nodes[a];
+        let inputs = self.graph().inputs(&self.graph().nodes[b].task).unwrap();
         let port = inputs.keys().nth(slot).cloned();
         let endpoint = format!("{}.{output}", source_node.id);
         let mut next = self.graph().clone();
@@ -1140,30 +1185,8 @@ impl Editor {
             from: endpoint,
             to: format!("{}.{name}", dest.id),
         };
-        let src = if output == "out" { &src } else { &edge.from };
-        let label = match &dest.task {
-            Task::Primitive(p) if p.is_process() => {
-                let token = Primitive::reference(&name);
-                match p {
-                    Primitive::Shell(s) if s.template && !s.command.contains(&token) => {
-                        format!("unselected e e → Vars · {token}")
-                    }
-                    Primitive::Shell(s) if s.template => {
-                        format!("{token} · selected · {src} → {}", edge.to)
-                    }
-                    Primitive::Shell(s) if s.command == "cat" && s.inputs.len() > 1 => {
-                        format!("{token} · JSON · {src} → {}", edge.to)
-                    }
-                    _ => format!("{token} · e e · Vars · {src} → {}", edge.to),
-                }
-            }
-            _ => format!("{src} → {}", edge.to),
-        };
         next.edges.push(edge);
-        self.commit(next, b)?;
-        self.pick(b, view);
-        self.notice(label);
-        Ok(())
+        next
     }
 
     pub(super) fn wired_inputs(&self) -> impl Iterator<Item = &str> {

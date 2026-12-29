@@ -732,6 +732,15 @@ fn feedback_requires_an_explicit_loop_input_and_an_exclusive_descendant() {
     let wire = scene.wires.last().unwrap();
     let h = scene.cards.last().unwrap();
     assert_eq!(wire.points.last(), Some(&(h.x, h.y + 4)));
+    // The generator cannot bypass the exit Decision. Its feedback arm
+    // cannot also publish a result. Invariant upstream data remains usable.
+    e.targets(Hit::Input(3, 0)).unwrap();
+    let Mode::Menu(m) = &e.mode else { panic!() };
+    assert_eq!(
+        m.items.iter().map(|i| i.1.as_str()).collect::<Vec<_>>(),
+        ["seed.out", "test.true"]
+    );
+    e.cancel(v);
     keys(&mut e, "z");
     assert!(!e.dirty());
 }
