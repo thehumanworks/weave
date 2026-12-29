@@ -1,5 +1,7 @@
 # What must survive an edit and a run
 
+[Wire binding](templates.md), [native values and files](data-nodes.md) and [recovery](recovery-design.md) extend these rules with specific failure cases and checks.
+
 Start on a small tap-only terminal. Place **diff** and **review**, wire the staged diff to the reviewer and save. A second writer adds **check** on the same diff and **synthesis** on both reviews, omitting coordinates. Open on a wide terminal, move a card, save again and run. Both orders must give synthesis the same two named inputs, exactly once. Run again. This time one reviewer prints a plausible answer and exits unsuccessfully. Synthesis must never launch, even if the successful review from the last run is still visible.
 
 [Durable recovery](recovery-design.md) extends this initial scenario with

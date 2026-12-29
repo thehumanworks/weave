@@ -37,8 +37,8 @@ weave run hello.json --json
 - Keep `version`, `nodes`, `edges` and any optional `definitions`, `on_failure` and `$schema`. Use [the generated schema](../schema/workflow-v1.json) for field names and shapes. `weave schema` prints it. Weave never fetches `$schema`.
 - Preserve IDs and named ports. IDs, port names and definition names match `[A-Za-z_][A-Za-z0-9_-]{0,63}`. The node ID `input` is reserved. IDs are unique in each graph. A rename needs matching endpoint edits. The editor does this for you.
 - Positions are integer cell coordinates of a card's top left, from −1,000,000 to 1,000,000 on each axis. Omit `position` on new nodes to request placement. Opening computes missing top-level positions in memory. Save or run `weave layout FILE` to persist them. Existing coordinates stay fixed, even if two cards overlap. Screen width, zoom, focus and camera never enter the plan.
-- Connect `source.out` to `destination.port`. A source can feed many ports. Each declared input requires exactly one edge with an identical type, either `text` or `json`. Disconnect a wired input before changing its name or type. When connecting to a primitive's **+ in**, the editor can add a typed input named after its source.
-- Run `weave validate FILE` after editing. The schema alone cannot check names, types across edges, cycles or the expanded graph. Validation covers unused definitions too. A draft can be empty or have open top-level inputs. Saving and layout accept drafts. Run requires a nonempty, complete graph.
+- Connect `source.out` to `destination.port`. A source can feed many ports. Each declared input requires exactly one edge with an identical type, one of `text`, `json`, `image`, `audio` or `video`. Disconnect a wired input before changing its name or type. When connecting to a primitive's **+ in**, the editor can add a typed input named after its source.
+- Run `weave validate FILE` after editing. The schema alone cannot check names, types across edges, cycles or the expanded graph. Validation covers unused definitions too. A draft can be empty, have open top-level inputs or temporarily share destinations while you edit a writer preset. Saving and layout accept drafts. Run requires a nonempty, complete graph.
 
 The reader rejects unknown versions, unknown fields and duplicate JSON keys. Saving preserves the graph's meaning. Whitespace, key order and the spelling of defaults may change. Results, logs, camera, undo history and credentials from the process environment stay outside the file.
 
@@ -48,17 +48,22 @@ Weave compares the original bytes before replacing an existing file. On conflict
 
 | Task | Required field | Optional fields | Published value |
 |---|---|---|---|
-| `"kind": "shell"` | `command` | `inputs`, `template`, `output`, `timeout_ms`, `compensate` | UTF-8 stdout. Set `output` to `"json"` to require a JSON value. Default is `"text"`. |
+| `"kind": "shell"` | `command` | `inputs`, `template`, `output`, `timeout_ms`, `compensate` | Stdout. Defaults to `text`. Set `output` to `json` for checked JSON, or use a media format for raw bytes. |
 | `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `timeout_ms`, `compensate` | Nonblank UTF-8 stdout as text. |
+| `"kind": "text_input"` | `value` string | None | Literal text |
+| `"kind": "json_input"` | `value` object | None | A JSON object |
+| `"kind": "file_input"` | `path` | `format`, `timeout_ms` | File contents in the chosen format |
+| `"kind": "text_output"`, `"json_output"` | Matching wire to `in` | `path`, `overwrite`, `timeout_ms`, `compensate` | A result and an unchanged copy on `out` |
+| `"kind": "file_output"` | `path` and matching wire to `in` | `format`, `overwrite`, `timeout_ms`, `compensate` | The exact value written to disk |
 | `"use": "name"` | An entry in `definitions` | None | The preset's output or the package's designated output. |
 
-`inputs` is a map such as `{"patch":"text","counts":"json"}`. Omit it for a source. Each invocation runs in Weave's current working directory. A shell step uses `/bin/sh -c -- COMMAND weave`. A command can read files, change the machine or call other programs. Treat workflow files as executable code.
+`inputs` is a map such as `{"patch":"text","counts":"json"}`. Only shell and agent tasks take this field. The six data tasks have fixed ports. Omit it for a source. Each invocation runs in Weave's current working directory. A shell step uses `/bin/sh -c -- COMMAND weave`. A command can read files, change the machine or call other programs. Treat workflow files as executable code.
 
 | Receiver | What Weave writes to stdin |
 |---|---|
 | Shell with no inputs | Immediate EOF |
-| Shell with one input | The complete source stdout, with its original newlines |
-| Shell with two or more inputs | One JSON object keyed by input name |
+| Shell with one input | The complete value, including original newlines or media bytes |
+| Shell with two or more text or JSON inputs | One JSON object keyed by input name |
 | Agent with no inputs | The configured prompt |
 | Agent with inputs | The prompt, then `\n\nInputs (JSON):\n`, then the named JSON object |
 
@@ -74,8 +79,9 @@ the sender. Press **Enter** to inspect the mapping. In **Edit → Command** or
 Tap **Menu → Help** or press **?** for worked examples inside the editor.
 
 For a new shell, the first wire replaces the default `cat` with the variable.
-On a second wire, the bare starter returns to `cat` so both values flow into
-the default JSON object. Custom commands and prompts stay in place.
+On a second text or JSON wire, the bare starter returns to `cat` so both
+values flow into the default JSON object. A multi-input shell with media
+needs an explicit list of streams. Custom commands and prompts stay in place.
 
 | Goal | Receiving command or prompt |
 |---|---|
@@ -119,9 +125,41 @@ In the review example, if Claude prints `Check bounds` and Codex prints `Add tes
 
 [The adapters](../src/adapter.rs) invoke the CLIs on PATH in noninteractive mode with fresh sessions and restricted tool options. They pass a configured model as a single `--model` argument. Pi's `--offline` flag still allows inference requests. A real run needs configured providers and can use quota. There is no host sandbox in the runner. The [local provider test](../tests/providers.py) has its own isolated environment.
 
+## Text, JSON and files
+
+Choose **a i** for an input or **a o** for an output. Then choose **t**, **j**
+or **f** and press **Enter** to place it. **e e** edits the main field.
+**Ctrl+N** adds a line. Paste works for multiline values. **? → Data** opens
+the same guide on a narrow screen.
+
+A complete example that writes the text of a prompt and also returns it follows.
+
+```json
+{
+  "version": 1,
+  "nodes": [
+    {"id":"draft","task":{"kind":"text_input","value":"Check the tests.\n"}},
+    {"id":"save","task":{"kind":"text_output","path":"prompt.txt"}}
+  ],
+  "edges": [{"from":"draft.out","to":"save.in"}]
+}
+```
+
+- **Literal values.** Text sends its contents unchanged. Braces stay literal in data. Use a JSON object directly, for example `"value":{"id":42,"tags":["rust"]}`. The editor removes insignificant whitespace from inline objects. It preserves number spellings and string contents. Use **File input → JSON** to keep file whitespace or accept a top-level array or scalar. Inline objects reject duplicate keys and the parser’s reserved key `$serde_json::private::RawValue`.
+- **Prompts.** Wire a Text input named `brief` to an agent. Insert `{{brief.out}}` from **Vars**. The agent receives the text where the token appears. It also receives any other unmentioned text or JSON inputs as a named JSON object. The agent adapters do not accept media.
+- **Files.** Paths are literal. Relative paths start in Weave’s working directory. Use an existing parent directory and a regular file, with no symlink at the leaf. Nothing expands `~`, environment names or variables in a path. Choose **e f** to set `format` on files and `output` on shells. The default is `text`. Filenames do not determine types.
+- **Media.** Choose `image`, `audio` or `video`. Connect compatible file nodes directly or send the bytes through a shell with the corresponding input type. Set the shell’s output to match what its command produces. For example, `{{clip.out}} | ffmpeg -v error -i pipe:0 -frames:v 1 -f image2pipe -vcodec png pipe:1` takes video and publishes an image when FFmpeg is installed. Weave trusts the declared media type and does no codec detection. The inspector shows format and size. See [files.json](../examples/files.json).
+- **Output paths.** Text and JSON outputs can just return a result. Add a path to write a file as well. File output always needs a path. Writers stage and sync a private file, publish it atomically and sync the directory. Existing files are protected unless you enable **e w** or `"overwrite":true`. Replacing a file creates a new inode with private permissions. Changing the path in the editor turns overwrite off. Shell redirects and commands such as `tee` follow the shell’s own rules.
+- **Conflicts.** Validation rejects two writers at the same destination, a writer targeting the workflow, access to Weave’s private state and unordered reads and writes of one file. A read followed by a dependent write can deliberately update the same path. Filesystem alias checks run again before execution. They assume stable directories and cannot see arbitrary shell effects. To reuse a writer preset, place the copy, press **e e** to detach it and set a different destination. Review any rollback command tied to the old path.
+- **Results.** Without `--json`, explicit Text and JSON outputs select which results to display. A single result on a successful run sends exact bytes to a pipe or redirected stdout with no extra newline. Weave suppresses explicit piped results after failure or rollback. Terminal and multi-result views are labelled. Without explicit results the CLI shows all successful steps. Use `--json` for structured reports.
+
+Read [the retry and file durability rules](recovery.md#files-and-retries)
+before enabling replacement. Try [data.json](../examples/data.json) or
+[listing.json](../examples/listing.json) without an account.
+
 ### Recovery options
 
-`on_failure` is a workflow field. Omit it or set it to `"keep"` to retain results for retry. Set it to `"rollback"` for automatic compensation after a new failure. A primitive may include a nonempty `compensate` shell command. It receives that step’s original successful stdout on stdin. A package uses the hooks on its expanded members. [Read the recovery contract](recovery.md) before running a workflow with side effects.
+`on_failure` is a workflow field. Omit it or set it to `"keep"` to retain results for retry. Set it to `"rollback"` for automatic compensation after a new failure. Process and output tasks may include a nonempty `compensate` shell command. It receives that step’s original successful value on stdin. A package uses the hooks on its expanded members. [Read the recovery contract](recovery.md) before running a workflow with side effects.
 
 ## Build reusable nodes
 
@@ -139,7 +177,7 @@ The [local workflow](../examples/local.json) shows both kinds of definition. A p
 
 Each new run starts empty. By default, a validated graph, its results and diagnostics go into a private local SQLite database. Use `weave run FILE --ephemeral` to skip it. An explicit [retry](recovery.md#choose-what-to-run) keeps the successful results of the chosen run. A pending node starts after all its current prerequisites succeed. A failed, cancelled or blocked prerequisite immediately blocks its pending descendants. The reason names a direct prerequisite. Other branches continue. Observe live output with **Enter** and switch nodes with **Tab**. Press **r** on the canvas or **Ctrl+C** to stop a run. Live previews are bounded and can skip intermediate chunks. Only successful completion publishes a value.
 
-`weave run FILE --json` writes a single report to stdout. The top-level `success` covers every expanded step. `outputs` maps public node IDs to the steps that publish them. For instance, read the result of `heading` as `report.nodes[report.outputs.heading].output`. A successful step has `output` as a string, including when it contains JSON. Failed or blocked steps have `error`. Every step has `status`, `attempt`, `stderr` and `elapsed_ms`. A durable report also identifies the run by `run_id` and `revision`. The `rollback` map records undo attempts separately. A file or validation error has top-level `error` and empty maps. Invalid command-line arguments exit with a usage diagnostic on stderr before JSON reporting starts. Without `--json`, changes of state go to stderr and successful results go to stdout.
+`weave run FILE --json` writes a single report to stdout. The top-level `success` covers every expanded step. `outputs` maps public node IDs to the steps that publish them. For instance, read the result of `heading` as `report.nodes[report.outputs.heading].output`. Text and JSON steps store `output` as a string. Media uses a descriptor with `format`, `bytes`, private artifact `id` and `crc32`. Use a file output to export it. When present, `results` lists the explicit Text and JSON outputs. Failed or blocked steps have `error`. Every step has `status`, `attempt`, `stderr` and `elapsed_ms`. A durable report also identifies the run by `run_id` and `revision`. The `rollback` map records undo attempts separately. A file or validation error has top-level `error` and empty maps. Invalid command-line arguments exit with a usage diagnostic on stderr before JSON reporting starts. Without `--json`, changes of state go to stderr and successful results go to stdout.
 
 | Exit | Meaning |
 |---|---|
@@ -152,5 +190,5 @@ Each new run starts empty. By default, a validated graph, its results and diagno
 
 - The file and expanded instructions each have an 8 MiB limit. A workflow supports 128 definitions, 16 levels of package nesting, 256 expanded steps and 32 input ports per node. Commands are limited to 96 KiB.
 - A deadline defaults to 300,000 ms per primitive and may be set from 1 to 86,400,000 ms. It covers process start, input, output and observed exit. A blocked OS call can delay cleanup. Configure commands to wait for work they start.
-- Combined stdin is limited to 8 MiB. Output over 1 MiB, invalid UTF-8, malformed declared JSON, incomplete input delivery or a nonzero exit fails the step. The runner keeps the last 16 KiB of stderr. A failed exit with empty stderr can include the last 1 KiB of stdout in the error.
+- Combined text and JSON stdin is limited to 8 MiB. Text and JSON values over 1 MiB, invalid UTF-8, malformed declared JSON, incomplete input delivery or a nonzero exit fail the step. Raw media streams use bounded buffers and need sufficient disk, with no text size limit. The runner keeps the last 16 KiB of stderr. A failed exit with empty stderr can include the last 1 KiB of stdout in the error.
 - The runner gives inherited output pipes 250 ms to close after observing the child exit. It cleans up the process group and reaps its direct child. A descendant that deliberately leaves the group can escape cleanup. Process cancellation cannot reverse side effects already performed.

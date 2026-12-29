@@ -1,4 +1,4 @@
-"""Record native Weave running an offline replay of the six CLI recordings."""
+"""Record the native editor writing a listing or replaying the six recorded CLI sessions."""
 
 import argparse
 import json
@@ -15,6 +15,7 @@ from recording import install_review, PATCH, HERE, MODELS
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--weave", type=Path, default=Path("target/debug/weave"))
+parser.add_argument("--listing", action="store_true", help="Sketch and run a shell redirect using a wired variable")
 parser.add_argument("--verbose", action="store_true")
 parser.add_argument("--cast", type=Path, help="Save a paced demo to a new asciinema v2 file")
 args = parser.parse_args()
@@ -168,11 +169,68 @@ def record(root):
         diff=1, codex=1, claude=3, pi=2
     )
     print("PASS one saved run in the editor, two Claude retries and a Pi-only retry")
+    save(ui, duration, "Weave · Retry a staged review (offline replay)")
+
+
+def listing(root):
+    env = dict(HOME=str(root), PATH="/usr/bin:/bin", TERM="xterm-256color",
+               LANG="en_US.UTF-8", WEAVE_STATE_DIR=str(root / "state"))
+    work = root / "demo"
+    work.mkdir()
+    (work / "meeting notes.txt").touch()
+    with Take([binary, "edit", "--text", "listing.json"], work, env, cols, rows) as ui:
+        ui.caption("Send a directory listing to a file.")
+        ui.hold(1.1)
+
+        def keys(sequence, hint, caption, end=0.7):
+            ui.caption(caption, hint)
+            for char in sequence:
+                ui.press(char, 0.42 if len(sequence) < 5 else 0.105)
+            ui.hold(end)
+
+        keys("as\r", "a  s  Enter", "Place a shell on the canvas.")
+        keys("ee\x15", "e  e  Ctrl+U", "Edit the command and clear the default.", 0.25)
+        keys("ls -la", "ls -la", "List every entry in the working directory.")
+        ui.press("\r", 0.55, "Apply the command.")
+        keys("as\r", "a  s  Enter", "Place a second shell.")
+        ui.press("\t", 0.6, "Select the first shell.")
+        ui.press("w", 1, "Choose a receiving input.")
+        ui.press("\r", 1.5, "The wire creates an input named shell.")
+        ui.find("{{shell.out}}")
+        keys("ee", "e  e", "Weave filled in the variable for you.", 1.2)
+        keys(" > test.txt", " > test.txt", "Append a space and the file redirect.", 1.35)
+        ui.find("{{shell.out}} > test.txt")
+        ui.press("\r", 0.65, "Apply the second command.")
+        ui.press("s", 0.75, "Save the workflow.")
+        ui.press("r", 0, "Run both steps.")
+        ui.wait_for("Run complete", timeout=12)
+        saved, = json.loads(subprocess.check_output(
+            [binary, "runs", "listing.json", "--json"], cwd=work, env=env))
+        result = json.loads(subprocess.check_output(
+            [binary, "show", saved["run_id"], "--json"], cwd=work, env=env))
+        written = (work / "test.txt").read_bytes()
+        assert b"meeting notes.txt" in written
+        assert written == result["nodes"]["shell"]["output"].encode()
+        assert result["nodes"]["shell_2"]["output"] == ""
+        ui.caption("Verified test.txt against the first shell’s exact output.")
+        ui.hold(1.8)
+        ui.press("?", 2.8, "Open the wiring guide for more examples.")
+        ui.find("{{shell.out}} > test.txt")
+        ui.press("\t", 2.8, "Find the native inputs and outputs on the Data page.")
+        ui.find("Text, JSON & files")
+        ui.press("\x1b", 1, "Return to the saved graph.")
+        ui.finish()
+        duration = ui.now()
+    print("PASS editor listing → wired variable → test.txt")
+    save(ui, duration, "Weave · Send a listing to a file")
+
+
+def save(ui, duration, title):
     if not args.cast:
         return
     path = args.cast
     metadata = {
-        "title": "Weave · Retry a staged review (offline replay)",
+        "title": title,
         "duration": round(duration, 3),
         "env": {"TERM": "xterm-256color"},
         "captions": ui.captions,
@@ -203,4 +261,4 @@ def record(root):
 if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="review-", dir="/tmp") as folder:
-        record(Path(folder))
+        (listing if args.listing else record)(Path(folder))

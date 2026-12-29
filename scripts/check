@@ -86,6 +86,7 @@ PY
 python3 -B tests/acceptance.py --weave "$weave"
 python3 -B tests/recording.py --weave "$weave"
 python3 -B tests/record_editor.py --weave "$weave"
+python3 -B tests/record_editor.py --weave "$weave" --listing
 python3 -B tests/graphics.py --weave "$weave"
 python3 -B tests/recovery.py --weave "$weave"
 python3 -B tests/recovery_ui.py --weave "$weave"

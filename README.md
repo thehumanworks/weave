@@ -1,6 +1,6 @@
 # Weave
 
-Weave is a native terminal editor and runner for graphs of shell commands, Claude Code, Codex and Pi. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. The editor and CLI save each run separately, so you can [retry a failed branch, resume interrupted work or roll back](docs/recovery.md).
+Weave connects shell commands, Claude Code, Codex, Pi and [typed inputs and outputs](#text-json-and-files) on a terminal canvas. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. The editor and CLI save each run separately, so you can [retry a failed branch, resume interrupted work or roll back](docs/recovery.md).
 
 ![The agent-extended staged review open in the running editor, with two paths from the diff and two distinct inputs to Pi](docs/images/review.png)
 
@@ -70,21 +70,62 @@ The final output is `Approved ticket-42`. To try the three simulated undo comman
 
 ## Pass a result to the next node
 
-Connect a shell running `ls -la` to a new shell. Weave fills in `{{shell.out}}`.
-Press **e e**, append ` > test.txt` and press **Enter**. The resulting command
-`{{shell.out}} > test.txt` writes the exact listing in the directory where you
-started Weave. Use `{{shell.out}} | tee test.txt` to forward it as well.
+**One wire gives a shell the exact value on stdin.** With `ls -la` as the
+first command, the second shell reads a listing. There is no `.shell` field
+for `jq` to extract.
 
-One wire already puts the listing on stdin, so `cat > test.txt` also works.
-Multiple wires normally send a named JSON object. **Tab** or **Vars** in a command
-or prompt shows the variables for that node. **?** opens the I/O guide.
-[See the binding rules and JSON syntax](docs/workflows.md#use-a-wired-value).
+1. Connect the first shell’s **out** to a new shell’s **+ in**. Weave names the input `shell` and fills in `{{shell.out}}`.
+2. Press **e e** and append ` > test.txt`. The command is now `{{shell.out}} > test.txt`. Press **Enter**, **s**, then **r**.
+3. Open `test.txt` in the directory where you launched Weave. The file contains the exact listing, including trailing newlines.
+
+Already wired a custom shell? Replace its command with `cat > test.txt` or
+clear the field, press **Tab** and choose a variable. A plain `>` replaces
+an existing file. Use `{{shell.out}} | tee test.txt` to keep the listing on
+**out** as well. To protect existing files, connect the first shell straight
+to **File output** with path `test.txt`, as in [listing.json](examples/listing.json).
+
+With multiple text or JSON wires, a shell normally reads one object keyed
+by input name. In a shell, put variables first to select streams. In a
+prompt, put them anywhere. **?** opens the I/O guide. [See the full rules
+and JSON syntax](docs/workflows.md#use-a-wired-value).
+
+<img src="docs/images/shell-wire.png" width="215" alt="Two connected shell cards with the automatically inserted variable">
+<img src="docs/images/inputs-help.png" width="215" alt="The I/O guide in the phone terminal">
+
+## Text, JSON and files
+
+Choose **Add → Inputs** or **Add → Outputs**. Pick a type, tap to place
+and use **Edit node** to set the value or path. Every output takes one
+matching **in** and passes the same value on to **out**.
+
+| Type | Input | Output |
+|---|---|---|
+| **Text** | A literal prompt, note or multiline string | Show the result and optionally write it to a file |
+| **JSON** | An object with nested values and exact numbers | Show the typed JSON result and optionally write it to a file |
+| **File** | Read a regular file during the run | Write the received bytes to a required path |
+
+For files choose **text**, **JSON**, **image**, **audio** or **video** with
+**e f**. Match the format at both ends. Media streams through shells as
+raw bytes. The inspector shows the type and size. **Overwrite** starts off.
+On a successful run a single Text or JSON output sends its exact bytes
+to a pipe, so `weave run examples/data.json | jq .options` works.
+
+Try [data.json](examples/data.json) without an account. [files.json](examples/files.json)
+copies the screenshot through a shell into `weave-review-copy.png` from
+the project root. [Read the file and media contract](docs/workflows.md#text-json-and-files).
+
+<img src="docs/images/video-copy.png" width="215" alt="Video input and output succeeded in a phone terminal">
+<img src="docs/images/video-details.png" width="215" alt="Video output shows the 112,270-byte result">
+<img src="docs/images/video-protected.png" width="215" alt="On rerun, the existing file was protected">
 
 ## Controls
 
 | Action | Keyboard |
 |---|---|
 | Add a node and place it | **a**, choose with arrows, **Enter**, adjust with arrows, **Enter** |
+| Add data | **a i** input or **a o** output, then **t** text, **j** JSON or **f** file |
+| Edit data or insert a variable | **e e** edits the value, path, prompt or command. **Tab** or **Vars** lists inputs in commands and prompts. |
+| Set format or replace a file | **e f** selects the shell or file format. **e w** toggles replacement for a configured output path. |
 | Recreate the phone sketch from an empty file | **a d Enter**, **a c Enter**, **Tab w Enter**, **s** |
 | Select or find | **Tab**, **Shift+Tab**, **n** |
 | Move, pan, frame | **Arrows** move the selection. **h j k l** pan. **f** fits the graph if possible or centres the selection. |
@@ -109,6 +150,7 @@ Weave probes for the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/g
 
 - [File format, CLI reports and reusable nodes](docs/workflows.md) · [JSON Schema](schema/workflow-v1.json)
 - [Recovery guide](docs/recovery.md) · [Storage decisions](docs/recovery-design.md) · [Storage comparison](benchmarks/storage/README.md)
+- [Template invariants](docs/templates.md) · [Media design](docs/data-nodes.md)
 - [Original design invariants](docs/invariants.md) · [TLA+ models and counterexamples](formal/README.md)
 - [Replay the recorded Claude, Codex and Pi interactions offline](tests/recordings/README.md)
 - [Verification, measurements and limits](docs/verification.md)

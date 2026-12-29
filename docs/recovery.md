@@ -47,7 +47,7 @@ A child may keep running after its parent dies. Weave records intent before laun
 | Interrupted attempt failed | `weave resolve ID STEP --revision N --failed` |
 | An interrupted or failed hook completed its effect | `weave resolve ID STEP --revision N --undone` |
 
-Supply the expanded step ID without a `rollback:` prefix. The normal UTF-8, size and output type checks apply. The editor’s **x** action asks you to type `failed` or `undone` where applicable. Supply successful forward output through the CLI.
+Supply the expanded step ID without a `rollback:` prefix. The normal size and output type checks apply. Supply raw bytes for media and UTF-8 for text or JSON. The editor’s **x** action asks you to type `failed` or `undone` where applicable. Supply successful forward output through the CLI.
 
 ## Undo effects deliberately
 
@@ -64,7 +64,7 @@ The default `"on_failure": "keep"` leaves successful steps available for retry. 
 Set the hook with **e b**. Set `"on_failure": "rollback"` at the workflow root or toggle it with **Space b**. A new forward failure triggers automatic rollback after the workers finish, if a successful step has a hook. A retained failure, an operator decision or stopping an invocation does not trigger it. After a crash, resume counts only new failures. Manual rollback is also available after success or cancellation, or to abandon unstarted work after resolving unknowns.
 
 - Rollback freezes forward work for this run. Use `retry --all` to start over under a new ID. Successful steps without hooks stay in effect. A rollback preview lists them.
-- Weave runs hooks in reverse dependency order, including dependencies through packages and steps without hooks. Each hook receives the step’s exact successful stdout on stdin and inherits its timeout. Read the input completely. A hook that needs none of it can start with `cat >/dev/null &&` before the actual command. Closing stdin early can produce an error even after the effect happened.
+- Weave runs hooks in reverse dependency order, including dependencies through packages and steps without hooks. Each hook receives the step’s exact successful result on stdin and inherits its timeout. Read the input completely. A hook that needs none of it can start with `cat >/dev/null &&` before the actual command. Closing stdin early can produce an error even after the effect happened.
 - A failed or uncertain hook stops rollback. Check the effect before repeating it. Run `rollback` again to retry a failed hook and continue. Use `resolve --undone` for a verified effect. Confirmed hooks stay complete.
 - `status: rolled_back` means all applicable hooks completed. The report keeps the original records, separate `rollback` records and `success: false`. A completed manual rollback exits 0. A failed forward run still exits 1 if automatic rollback succeeds.
 
@@ -72,13 +72,37 @@ Set the hook with **e b**. Set `"on_failure": "rollback"` at the workflow root o
 
 For services that support idempotency, use `WEAVE_EFFECT_ID` as the request key. It stays stable for a given run, expanded step and phase. A fresh run gets new keys. Each process also sees `WEAVE_STEP_ID`, `WEAVE_PHASE` (`forward` or `rollback`) and `WEAVE_ATTEMPT` (starts at 1 per phase). Only saved runs set `WEAVE_RUN_ID` and `WEAVE_EFFECT_ID`. A key alone does nothing unless the recipient deduplicates requests.
 
+## Files and retries
+
+Suppose a **File input** read `clip.mp4` and a **File output** named `copy`
+failed because `exports/` was missing. Create the directory, then use
+`weave retry ID --from copy`. The writer receives the first run’s bytes
+even if `clip.mp4` has since changed or disappeared. To read the current
+source using the saved graph, use `weave retry ID --all`. Use **r** or
+`weave run FILE` for changes made to the workflow itself.
+
+- A failed input gets another read on retry. A **successful** input stays fixed. Reopening the editor or showing an old run never opens the original file. Selective retry verifies the saved media it needs before committing any new work. If a retained file is missing or damaged, restore that snapshot or start a fresh run.
+- If a writer refused an existing file, check its contents before moving it aside. Changing the path or overwrite flag in the editor requires a new run. A retry uses the old settings. No built-in undo restores the prior contents of an overwritten file. Provide a safe compensation command or keep your own backup.
+- A writer makes a completed file visible with one atomic operation. Its SQLite success commit comes later. If the owner dies in between, check the destination and any surviving processes. When the effect is confirmed, use `weave resolve ID copy --revision N --output exports/clip.mp4`. Weave compares the evidence with the saved input byte for byte, keeps the original value and does no second write. Matching bytes alone cannot tell you who published the file. To report a confirmed failure, use `--failed`. A directory sync failure can leave the new file visible with uncertain durability.
+- Rollback runs configured hooks. A file writer’s hook reads the bytes **written**. It has no copy of the earlier destination. Literal values, file reads and result-only outputs without hooks have no external effect to undo. Check file effects directly before repeating a failed or interrupted command.
+
 ## Where data lives
 
 - The JSON is the portable source. [Saving](workflows.md#edit-without-losing-work) syncs a temporary file, publishes it atomically and syncs the parent directory. Use cooperating writers and local storage that honours locks and flushes.
 - A separate transaction creates a run with a complete validated snapshot and initial step records. Each start commits before dispatch. Each completion and the resulting blocked steps commit together before downstream work. A storage error stops dispatch. Check `runs` and `show` before repeating anything. [The design note](recovery-design.md) explains the durability assumptions and measured alternatives.
 - By default `weave.sqlite3` is under `$XDG_STATE_HOME/weave` when that variable is absolute, otherwise `$HOME/.local/state/weave`. Set `WEAVE_STATE_DIR` to a private, stable local directory to override it. The directory must be owned by you with mode 0700 and the database 0600. Use the same host and state directory to continue a run. A copied JSON file carries no history. The original working directory is checked by canonical path and device/inode.
-- History is **plaintext** and can contain secrets, diffs, unsaved drafts, prompts, results and diagnostic logs. There is no automatic expiry. Use `weave run FILE --ephemeral` to skip history and recovery. This requires the default keep policy. External programs may maintain their own histories.
-- `weave forget ID --revision N` removes an inactive run and its events after unknowns are resolved. It leaves a small lock file to avoid races. It cannot erase all traces from disk, backups or providers. For backups use SQLite’s backup interface, or stop all users before copying the state directory including sidecar files. Keep the database on local storage.
+- Each durable run that produces media owns a private `<run-id>.media` directory. The journal holds descriptors. Each distinct binary producer stores its own copy and downstream writers share it. Budget for these copies, destination files and temporary staging space. Mode 0400 and CRC32 checks help catch accidental changes. They do not authenticate a file against someone who can change your state directory. Keep the entire directory with the database when backing up a stopped instance.
+- History is **plaintext** and can contain secrets, diffs, unsaved drafts, prompts, results and diagnostic logs. There is no automatic expiry. Use `weave run FILE --ephemeral` to skip history and recovery. Ephemeral media still needs temporary disk space. This requires the default keep policy. External programs may maintain their own histories.
+- `weave forget ID --revision N` removes an inactive run and its events after unknowns are resolved, then deletes its private media. It leaves exported files in place. A crash or cleanup error can leave orphaned files. It leaves a small lock file to avoid races. It cannot erase all traces from disk, backups or providers. For backups use SQLite’s backup interface, or stop all users before copying the state directory including sidecar files. Keep the database on local storage.
+
+### Upgrading from 0.2
+
+Version 1 documents and the SQLite schema stay compatible. Existing braces
+remain literal until you opt into a template. The older client rejects
+new task kinds and template fields. Use 0.3 for runs that use these features.
+Before downgrading, keep a copy of the stopped instance’s entire state directory.
+The Rust API exposes media through `State::value()` and keeps `State::output()`
+for text and JSON.
 
 ### Upgrading from 0.1
 
