@@ -327,6 +327,27 @@ def check_streams(server, home, graph, patch, *, verbose=False):
             print(shlex.join([name, *argv]), "←", len(raw), "bytes")
 
 
+def templates(server, home, weave, run, patch):
+    reset(server, home, None)
+    graph = json.loads(EXAMPLE.read_bytes())
+    tasks = {n["id"]: n["task"] for n in graph["nodes"]}
+    for name in ("claude", "codex"):
+        tasks[name].update(template=True, prompt="Review this diff.\n{{diff.out}}End of diff.")
+    tasks["pi"].update(template=True, prompt="Compare {{claude.out}}with the other review.")
+    server.answers["claude"] = "Keep {{codex.out}} literal."
+    file = home / "template.json"
+    file.write_text(json.dumps(graph))
+    report = json.loads(run(weave, "run", file, "--json").stdout)
+    assert report["success"], report
+    expected = f"Review this diff.\n{patch}End of diff."
+    other = json.dumps({"codex": server.answers["codex"] + "\n"}, separators=(",", ":"), ensure_ascii=False)
+    synthesis = "Compare Keep {{codex.out}} literal.\nwith the other review.\n\nInputs (JSON):\n" + other
+    for name, text in (("claude", expected), ("codex", expected), ("pi", synthesis)):
+        assert (home / f"{name}.stdin").read_bytes() == text.encode()
+        assert server.seen[name] == [text], server.seen[name]
+    print("PASS inline prompts through three CLIs, no recursive expansion or duplicate inputs")
+
+
 def editor(server, home, weave, patch, sandbox, env):
     from acceptance import Screen, sketch_and_extend
 
@@ -398,6 +419,7 @@ def main():
                 exercise(server, home, binaries["weave"], run, patch, reject)
             # Pi 1.12.0 can exit 0 with empty stdout on a token limit.
             exercise(server, home, binaries["weave"], run, patch, "pi", limited=True)
+            templates(server, home, binaries["weave"], run, patch)
             if args.editor:
                 editor(server, home, binaries["weave"], patch, sandbox, env)
         finally:

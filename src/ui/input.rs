@@ -10,6 +10,7 @@ pub struct Input {
     value: String,
     cursor: usize,
     column: Option<usize>,
+    pub inserted_variable: bool,
 }
 
 impl Input {
@@ -18,6 +19,7 @@ impl Input {
             cursor: value.len(),
             value,
             column: None,
+            inserted_variable: false,
         }
     }
 

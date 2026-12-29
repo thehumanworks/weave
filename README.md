@@ -68,6 +68,18 @@ The final output is `Approved ticket-42`. To try the three simulated undo comman
 <img src="docs/images/retry-plan.png" width="220" alt="The phone shows two commands to retry and one result to keep">
 <img src="docs/images/retry-done.png" width="220" alt="After Apply, all three nodes have succeeded">
 
+## Pass a result to the next node
+
+Connect a shell running `ls -la` to a new shell. Weave fills in `{{shell.out}}`.
+Press **e e**, append ` > test.txt` and press **Enter**. The resulting command
+`{{shell.out}} > test.txt` writes the exact listing in the directory where you
+started Weave. Use `{{shell.out}} | tee test.txt` to forward it as well.
+
+One wire already puts the listing on stdin, so `cat > test.txt` also works.
+Multiple wires normally send a named JSON object. **Tab** or **Vars** in a command
+or prompt shows the variables for that node. **?** opens the I/O guide.
+[See the binding rules and JSON syntax](docs/workflows.md#use-a-wired-value).
+
 ## Controls
 
 | Action | Keyboard |

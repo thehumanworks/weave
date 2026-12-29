@@ -142,6 +142,8 @@ pub enum Resolution {
 #[derive(Debug, Serialize)]
 pub struct PreviewCommand {
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub template: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub instruction: String,
@@ -153,6 +155,9 @@ impl PreviewCommand {
         if self.kind != step {
             heading.push_str(" · ");
             heading.push_str(self.kind);
+        }
+        if self.template {
+            heading.push_str(" · template");
         }
         if let Some(model) = &self.model {
             heading.push_str(" · ");
@@ -385,12 +390,14 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
         let command = if undo {
             PreviewCommand {
                 kind: "shell",
+                template: false,
                 model: None,
                 instruction: step.task.compensate().expect("hook selected").to_owned(),
             }
         } else {
             PreviewCommand {
                 kind: step.task.kind(),
+                template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
                 instruction: step.task.instruction().to_owned(),
             }

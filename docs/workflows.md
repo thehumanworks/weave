@@ -48,8 +48,8 @@ Weave compares the original bytes before replacing an existing file. On conflict
 
 | Task | Required field | Optional fields | Published value |
 |---|---|---|---|
-| `"kind": "shell"` | `command` | `inputs`, `output`, `timeout_ms`, `compensate` | UTF-8 stdout. Set `output` to `"json"` to require a JSON value. Default is `"text"`. |
-| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `model`, `timeout_ms`, `compensate` | Nonblank UTF-8 stdout as text. |
+| `"kind": "shell"` | `command` | `inputs`, `template`, `output`, `timeout_ms`, `compensate` | UTF-8 stdout. Set `output` to `"json"` to require a JSON value. Default is `"text"`. |
+| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `timeout_ms`, `compensate` | Nonblank UTF-8 stdout as text. |
 | `"use": "name"` | An entry in `definitions` | None | The preset's output or the package's designated output. |
 
 `inputs` is a map such as `{"patch":"text","counts":"json"}`. Omit it for a source. Each invocation runs in Weave's current working directory. A shell step uses `/bin/sh -c -- COMMAND weave`. A command can read files, change the machine or call other programs. Treat workflow files as executable code.
@@ -63,6 +63,53 @@ Weave compares the original bytes before replacing an existing file. On conflict
 | Agent with inputs | The prompt, then `\n\nInputs (JSON):\n`, then the named JSON object |
 
 The object uses sorted port names. Text becomes an escaped JSON string. JSON values stay typed, including large numbers. The binder never substitutes data into a shell command or an argument. Model input can still contain hostile instructions. Review prompts, provider settings and the data being sent.
+
+### Use a wired value
+
+A wire carries the successful `out` value. The receiver names it. For an edge
+from `listing.out` to `save.shell`, **save** sees `{{shell.out}}`. A new input
+takes the sender’s name when available. Its name stays the same if you rename
+the sender. Press **Enter** to inspect the mapping. In **Edit → Command** or
+**Edit → Prompt**, choose **Vars** or press **Tab** to insert a reference.
+Tap **Menu → Help** or press **?** for worked examples inside the editor.
+
+For a new shell, the first wire replaces the default `cat` with the variable.
+On a second wire, the bare starter returns to `cat` so both values flow into
+the default JSON object. Custom commands and prompts stay in place.
+
+| Goal | Receiving command or prompt |
+|---|---|
+| Save one raw listing from `ls -la` | `cat > test.txt` or `{{shell.out}} > test.txt` |
+| Append to a file | `{{shell.out}} >> test.txt` |
+| Save and keep the listing on `out` | `{{shell.out}} \| tee test.txt` |
+| Concatenate two streams and sort them | `{{a.out}} {{b.out}} \| sort` |
+| Use one value from the default multi-wire JSON object | `jq -j .shell > test.txt` |
+| Include results in a prompt | `Compare {{a.out}} with {{b.out}}.` |
+
+A shell reference goes at the **start**. It selects a stream, like `cat`.
+Weave feeds the selected values to stdin in the order written, without
+separators. Follow the references with a redirect or a pipe, or leave them
+alone to forward their contents. The shell sees the command you wrote and
+never evaluates a filename or model reply as shell source. A plain redirect
+leaves an empty stdout. A single listing is plain text, so `jq` cannot look
+up a `.shell` member in it.
+
+A prompt reference can go anywhere. Weave inserts the exact value once.
+Unmentioned inputs still follow the prompt as named JSON. A shell template
+ignores unselected streams. In both cases **every wire is required**.
+If a source fails, its consumers cannot run. stderr is a separate log.
+
+For hand-edited JSON, enable templates explicitly. The editor sets this flag
+for you. Older documents without the flag keep literal double braces.
+
+```json
+{
+  "kind": "shell",
+  "command": "{{shell.out}} > test.txt",
+  "template": true,
+  "inputs": {"shell": "text"}
+}
+```
 
 In the review example, if Claude prints `Check bounds` and Codex prints `Add tests`, each with a trailing newline, the last line sent to Pi is identical in either order.
 

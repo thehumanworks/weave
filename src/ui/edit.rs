@@ -394,6 +394,7 @@ impl Editor {
             Insert(token) => {
                 self.cancel(view);
                 if let Mode::Edit(edit::Field::Instruction, input) = &mut self.mode {
+                    input.inserted_variable = true;
                     match self.doc.workflow.nodes[self.selected].task {
                         Task::Primitive(Primitive::Shell(_)) => input.insert_stream(&token),
                         _ => input.paste(&token),
@@ -424,7 +425,9 @@ impl Editor {
                 self.scroll = 0;
             }
             Help => {
-                self.mode = Mode::Help;
+                self.mode = Mode::Help {
+                    keys: matches!(self.mode, Mode::Help { keys: false }),
+                };
                 self.scroll = 0;
             }
             Scroll(n) => self.scroll = self.scroll.saturating_add_signed(n),
@@ -537,7 +540,7 @@ impl Editor {
         use Action::*;
         let mut m = edit::Menu::new("Workflow");
         m.add('u', "Runs & recovery", Runs);
-        m.add('?', "Help", Help);
+        m.add('?', "Help · inputs & keys", Help);
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
@@ -985,7 +988,11 @@ impl Editor {
                     }
                 }
             }
-            (Instruction, Task::Primitive(p)) => p.edit_instruction(value),
+            (Instruction, Task::Primitive(p)) => {
+                if value != p.instruction() || input.inserted_variable {
+                    p.edit_instruction(value);
+                }
+            }
             (
                 Model,
                 Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),

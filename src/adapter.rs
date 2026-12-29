@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use crate::model::{DataType, Primitive};
+use crate::plan::Step;
 use crate::process::{self, Outcome, Stream};
 
 fn shell(source: &str) -> Command {
@@ -15,9 +16,17 @@ fn shell(source: &str) -> Command {
     cmd
 }
 
-fn command(task: &Primitive) -> Command {
+fn command(step: &Step) -> Command {
+    let task = &step.task;
     let (agent, args): (_, &[&str]) = match task {
-        Primitive::Shell(s) => return shell(&s.command),
+        Primitive::Shell(s) => {
+            return shell(
+                step.template
+                    .as_ref()
+                    .and_then(|t| t.command.as_deref())
+                    .unwrap_or(&s.command),
+            );
+        }
         Primitive::Claude(a) => (
             a,
             &[
@@ -101,12 +110,13 @@ impl Invocation<'_> {
 
     pub fn execute(
         &self,
-        task: &Primitive,
+        step: &Step,
         input: &[u8],
         cancel: &AtomicBool,
         progress: impl FnMut(Stream, &[u8]),
     ) -> Outcome {
-        let mut cmd = command(task);
+        let task = &step.task;
+        let mut cmd = command(step);
         self.identify(&mut cmd, "forward");
         let timeout = Duration::from_millis(task.timeout_ms());
         let mut outcome = process::run(&mut cmd, input, timeout, cancel, progress);
@@ -160,9 +170,34 @@ enum Value<'a> {
     Json(&'a RawValue),
 }
 
-pub(crate) fn stdin(task: &Primitive, inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
+const MAX_STDIN: usize = 8 * 1024 * 1024;
+
+fn append(bytes: &mut Vec<u8>, value: &str) -> Result<()> {
+    ensure!(
+        bytes.len() + value.len() <= MAX_STDIN,
+        "combined stdin exceeds 8 MiB"
+    );
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
+    let task = &step.task;
     let mut bytes = Vec::new();
-    if matches!(task, Primitive::Shell(_)) {
+    let shell = matches!(task, Primitive::Shell(_));
+    if let Some(template) = &step.template {
+        let mut unused = inputs.clone();
+        let tail = template.render(task.instruction(), |literal, name| {
+            append(&mut bytes, literal)?;
+            unused.remove(name);
+            append(&mut bytes, inputs[name])
+        })?;
+        append(&mut bytes, tail)?;
+        if shell {
+            return Ok(bytes);
+        }
+        inputs = unused;
+    } else if shell {
         if inputs.len() <= 1 {
             return Ok(inputs
                 .values()
@@ -173,11 +208,13 @@ pub(crate) fn stdin(task: &Primitive, inputs: BTreeMap<&str, &str>) -> Result<Ve
                 .to_owned());
         }
     } else {
-        bytes.extend_from_slice(task.instruction().as_bytes());
-        if inputs.is_empty() {
-            return Ok(bytes);
-        }
-        bytes.extend_from_slice(b"\n\nInputs (JSON):\n");
+        append(&mut bytes, task.instruction())?;
+    }
+    if inputs.is_empty() {
+        return Ok(bytes);
+    }
+    if !shell {
+        append(&mut bytes, "\n\nInputs (JSON):\n")?;
     }
 
     // Use one object in stable port order, regardless of completion order.
@@ -196,11 +233,48 @@ pub(crate) fn stdin(task: &Primitive, inputs: BTreeMap<&str, &str>) -> Result<Ve
             }
         };
         serde_json::to_writer(&mut bytes, &value)?;
-        ensure!(
-            bytes.len() < 8 * 1024 * 1024,
-            "combined stdin exceeds 8 MiB"
-        );
+        ensure!(bytes.len() < MAX_STDIN, "combined stdin exceeds 8 MiB");
     }
     bytes.push(b'}');
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Agent, Ports};
+    use crate::template::Template;
+
+    #[test]
+    fn prompt_templates_bind_once_preserve_json_and_limit_the_complete_message() {
+        let task = Primitive::Pi(Agent {
+            prompt: "{{a.out}}\n{{a.out}}.".to_string(),
+            inputs: Ports::from([("a".into(), DataType::Text), ("b".into(), DataType::Json)]),
+            model: None,
+            timeout_ms: None,
+            compensate: None,
+            template: true,
+        });
+        let step = Step {
+            id: "ask".into(),
+            template: Template::compile(&task).unwrap(),
+            task,
+            inputs: BTreeMap::new(),
+            dependencies: Default::default(),
+        };
+        let repeated = "{{b.out}}\n";
+        let bind = |data| {
+            stdin(
+                &step,
+                BTreeMap::from([("a", data), ("b", "123456789012345678901")]),
+            )
+        };
+        let result = bind(repeated).unwrap();
+        assert_eq!(
+            result,
+            b"{{b.out}}\n\n{{b.out}}\n.\n\nInputs (JSON):\n{\"b\":123456789012345678901}"
+        );
+        let long = "x".repeat(MAX_STDIN / 2);
+        assert!(bind(&long).unwrap_err().to_string().contains("8 MiB"));
+    }
 }

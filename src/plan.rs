@@ -21,6 +21,7 @@ pub struct Plan {
 pub(crate) struct Step {
     pub id: String,
     pub task: Primitive,
+    pub template: Option<crate::template::Template>,
     pub inputs: BTreeMap<String, usize>,
     // A subgraph starts as a unit. No internal root may run before *all*
     // its external inputs arrive, even if it consumes just a subset.
@@ -396,6 +397,7 @@ impl Compiler<'_> {
         let dependencies = gates.iter().chain(inputs.values()).copied().collect();
         self.steps.push(Step {
             id: path.to_owned(),
+            template: crate::template::Template::compile(p)?,
             task: p.clone(),
             inputs,
             dependencies,

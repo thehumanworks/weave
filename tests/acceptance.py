@@ -485,6 +485,65 @@ def gestures(binary, root):
     print("PASS narrow toolbar, long port labels and connected input edits")
 
 
+def wire_variables(binary, root):
+    work = root / "variables"
+    work.mkdir()
+    path = work / "stream.json"
+    (work / "dollar $ and spaces").touch()
+    with Screen([binary, "edit", path], work, cols=38, rows=20) as ui:
+        ui.tap("Menu")
+        ui.tap("Help")
+        ui.find("Inputs & outputs")
+        ui.find("{{shell.out}} > test.txt")
+        ui.tap("Keys")
+        ui.find("Keyboard shortcuts")
+        ui.send(b"\t")
+        ui.find("One wire into a shell")
+        ui.tap("Back")
+        for key in b"as\ree":
+            ui.send(bytes([key]))
+        ui.tap("Clear")
+        ui.send(b"\x1b[200~ls -la\x1b[201~")
+        ui.tap("Apply")
+        for key in b"as\r":
+            ui.send(bytes([key]))
+        ui.tap("●")
+        ui.tap("○", last=True)
+        ui.find("{{shell.out}}")
+        ui.send(b"z")
+        assert "{{shell.out}}" not in ui.text()
+        ui.send(b"y")
+        ui.send(b"e")
+        ui.tap("Command")
+        ui.find("{{shell.out}}")
+        ui.tap("Clear")
+        ui.tap("Vars")
+        ui.tap("{{shell.out}}")
+        ui.send(b"\x1b[200~ > test.txt\x1b[201~")
+        ui.send(b"\t")
+        ui.tap("Back")
+        ui.find("{{shell.out}} > test.txt")
+        ui.tap("Apply")
+        ui.tap("Save", last=True)
+        ui.tap("Run", last=True)
+        ui.wait_for("Run complete", timeout=8)
+    tasks = json.loads(path.read_text())["nodes"]
+    assert tasks[1]["task"]["template"] and tasks[1]["task"]["command"] == "{{shell.out}} > test.txt"
+    saved, = json.loads(subprocess.check_output([binary, "runs", path, "--json"], cwd=work))
+    report = json.loads(subprocess.check_output([binary, "show", saved["run_id"], "--json"], cwd=work))
+    written = (work / "test.txt").read_bytes()
+    assert b"dollar $ and spaces" in written and written == report["nodes"]["shell"]["output"].encode()
+    assert report["nodes"]["shell_2"]["output"] == ""
+    with Screen([binary, "edit", path], work, cols=124, rows=35) as ui:
+        ui.send(b"\t")
+        ui.find("stdin · selected streams")
+        ui.send(b"e")
+        ui.send(b"e")
+        ui.find("{{shell.out}} > test.txt")
+        ui.send(b"\x1b")
+    print("PASS help, tap wiring, variable insertion and exact file bytes after reopening")
+
+
 def presets(binary, root):
     path = root / "preset.json"
     with Screen([binary, "edit", path], root, cols=36, rows=22) as ui:
@@ -693,6 +752,7 @@ if __name__ == "__main__":
         os.environ["WEAVE_STATE_DIR"] = str(root / "state")
         exercise(binary, root)
         gestures(binary, root)
+        wire_variables(binary, root)
         presets(binary, root)
         reuse(binary, root)
         delayed_observer(binary, root)

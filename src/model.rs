@@ -306,11 +306,13 @@ impl Primitive {
     /// Editing an instruction is the only implicit opt-in. Simply opening an old
     /// command containing literal braces must not change how it executes.
     pub fn edit_instruction(&mut self, value: &str) {
-        if value == self.instruction() {
-            return;
-        }
-        let template = value.contains("{{")
-            && (value.contains(".out") || self.is_template() && !value.contains("}}"));
+        let template = self.is_template() && value.contains("{{")
+            || value.split("{{").skip(1).any(|token| {
+                token
+                    .split_once("}}")
+                    .map_or(token, |(key, _)| key)
+                    .contains(".out")
+            });
         match self {
             Self::Shell(s) => {
                 s.command = value.to_owned();

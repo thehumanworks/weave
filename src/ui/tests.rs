@@ -267,6 +267,14 @@ fn unchanged_legacy_tokens_remain_literal_and_manual_edits_enable_templates() {
     e.action(Action::Apply, v).unwrap();
     assert_eq!(instruction(&e), ("{{source.out}}", false));
     e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.action(Action::Clear, v).unwrap();
+    e.event(Event::Key(Key::Tab), v).unwrap();
+    e.event(Event::Key(Key::Enter), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(instruction(&e), ("{{source.out}}", true));
+    e.action(Action::Undo, v).unwrap();
+    assert_eq!(instruction(&e), ("{{source.out}}", false));
+    e.action(Action::Field(Field::Instruction), v).unwrap();
     e.event(Event::Paste(" | sort".into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
     assert_eq!(instruction(&e), ("{{source.out}} | sort", true));

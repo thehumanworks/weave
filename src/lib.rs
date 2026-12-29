@@ -8,4 +8,5 @@ pub mod pixels;
 pub mod plan;
 pub mod process;
 pub mod recovery;
+mod template;
 pub mod terminal;

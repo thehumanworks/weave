@@ -180,7 +180,7 @@
           "type": "object",
           "properties": {
             "command": {
-              "description": "Source passed verbatim to /bin/sh -c. Data always travels over stdin.",
+              "description": "Shell command. A stream template starts with {{port.out}}. Data travels over stdin.",
               "type": "string"
             },
             "compensate": {
@@ -206,6 +206,11 @@
             "output": {
               "$ref": "#/$defs/DataType",
               "default": "text"
+            },
+            "template": {
+              "description": "Enable leading {{port.out}} stream selection for this command.",
+              "type": "boolean",
+              "default": false
             },
             "timeout_ms": {
               "type": [
@@ -256,6 +261,11 @@
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
             },
+            "template": {
+              "description": "Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.",
+              "type": "boolean",
+              "default": false
+            },
             "timeout_ms": {
               "type": [
                 "integer",
@@ -305,6 +315,11 @@
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
             },
+            "template": {
+              "description": "Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.",
+              "type": "boolean",
+              "default": false
+            },
             "timeout_ms": {
               "type": [
                 "integer",
@@ -353,6 +368,11 @@
             "prompt": {
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
+            },
+            "template": {
+              "description": "Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.",
+              "type": "boolean",
+              "default": false
             },
             "timeout_ms": {
               "type": [

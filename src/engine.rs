@@ -153,7 +153,7 @@ impl<'a> Run<'a> {
                 (port.as_str(), value)
             })
             .collect();
-        adapter::stdin(&step.task, inputs)
+        adapter::stdin(step, inputs)
     }
 
     fn complete(
@@ -299,14 +299,11 @@ impl<'a> Run<'a> {
                         let result =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                 || match input {
-                                    Ok(data) => invocation.execute(
-                                        &step.task,
-                                        &data,
-                                        cancel,
-                                        |stream, bytes| {
+                                    Ok(data) => {
+                                        invocation.execute(step, &data, cancel, |stream, bytes| {
                                             observe(Update::Chunk(&step.id, stream, bytes))
-                                        },
-                                    ),
+                                        })
+                                    }
                                     Err(error) => failure(format!("{error:#}")),
                                 },
                             ))
