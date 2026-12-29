@@ -48,6 +48,15 @@ python3 -B tests/record_editor.py --weave target/release/weave --cast review.cas
 asciinema play review.cast
 ```
 
+Add `--listing` to [record_editor.py](../record_editor.py) to capture a
+second, independent demonstration. It builds a pair of shell nodes in a
+fresh terminal, connects them, verifies the exact bytes in `test.txt` and
+opens the I/O and Data help pages. It makes no model requests.
+
+```sh
+python3 -B tests/record_editor.py --weave target/release/weave --listing --cast listing.cast
+```
+
 ## Refresh intentionally
 
 Recording is separate from the normal suite. It calls real providers,
