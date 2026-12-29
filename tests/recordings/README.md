@@ -27,11 +27,26 @@ records environment variables, credentials or HTTP headers.
 | [pi-2](pi-2.cast) | Only Pi retried. The CLI consumed a scripted local reply and printed the synthesis. |
 
 The sequence combines captures from several passes. Earlier calls were
-replayed while capturing later repairs. The first three attempts tagged
+replayed while capturing later repairs. The three attempts tagged
 `live` include only **one** successful live inference. For local replies
 Claude gets an extra `--bare` and Pi uses `fixture/local` in a disposable
 home. These changes are confined to the recorder. Weave always uses the
 explicit model and executable from the workflow and PATH.
+
+## Watch and repeat the editor test
+
+The [editor test](../record_editor.py) drives a 96 × 27 PTY through the same
+retries. It checks the rendered diagnostics, retained results and final attempt
+counts. The default test needs only Python, pyte, Git and Weave. For a paced
+screen recording install asciinema 2.4.0 in the same Python environment, then
+choose a new output path. This mode replays the captured replies at six times
+their original speed. It records terminal updates and keystrokes, with captions
+in the header. Neither mode contacts a provider.
+
+```sh
+python3 -B tests/record_editor.py --weave target/release/weave --cast review.cast
+asciinema play review.cast
+```
 
 ## Refresh intentionally
 

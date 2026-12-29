@@ -71,6 +71,9 @@ class Screen:
         os.close(self.master)
         os.close(self.slave)
 
+    def read_chunk(self):
+        return os.read(self.master, 65536)
+
     def close(self):
         if self.proc.poll() is None:
             os.write(self.master, b"q")
@@ -79,7 +82,7 @@ class Screen:
         deadline = monotonic() + 3
         while self.proc.poll() is None and monotonic() < deadline:
             if select.select([self.master], [], [], 0.02)[0]:
-                self.stream.feed(os.read(self.master, 65536))
+                self.stream.feed(self.read_chunk())
         assert self.proc.poll() == 0, self.text()
         after = termios.tcgetattr(self.slave)
         # Darwin sets PENDIN when ICANON is restored, until the next read.
@@ -99,7 +102,7 @@ class Screen:
                 raise AssertionError(
                     f"No complete frame. {self.pending[-300:]!r}\n{self.text()}"
                 )
-            self.pending += os.read(self.master, 65536)
+            self.pending += self.read_chunk()
             if b"\x1b[c" in self.pending:
                 query, _, self.pending = self.pending.partition(b"\x1b[c")
                 os.write(self.master, self.reply(query))

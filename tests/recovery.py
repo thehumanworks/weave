@@ -230,17 +230,111 @@ def abandon_pending():
 
 
 @contextmanager
-def reject(step, status):
+def reject(step, status, phase=None):
+    where = f" AND NEW.phase='{phase}'" if phase else ""
     # A deferred FK lets the INSERT succeed and fails the transaction at COMMIT.
     with closing(sqlite3.connect("state/weave.sqlite3")) as db:
         db.executescript(f"""
             CREATE TABLE fault(id TEXT REFERENCES runs(run_id) DEFERRABLE INITIALLY DEFERRED);
             CREATE TRIGGER reject AFTER INSERT ON events
-            WHEN NEW.step='{step}' AND json_extract(NEW.record,'$.status')='{status}'
+            WHEN NEW.step='{step}' AND json_extract(NEW.record,'$.status')='{status}'{where}
             BEGIN INSERT INTO fault VALUES ('absent'); END;
         """)
-        yield
-        db.executescript("DROP TRIGGER reject; DROP TABLE fault;")
+        try:
+            yield
+        finally:
+            db.executescript("DROP TRIGGER reject; DROP TABLE fault;")
+
+
+def two_orphans():
+    # A killed owner leaves two real children and two independent intents.
+    # One succeeds after the owner dies. The other never produces a value.
+    worker = """
+import os, socket
+from pathlib import Path
+step = os.environ['WEAVE_STEP_ID']
+with socket.socket(socket.AF_UNIX) as gate:
+    gate.settimeout(15)
+    gate.connect("pair")
+    gate.sendall(step.encode())
+    if gate.recv(1) == b"+":
+        Path("result").write_bytes(b"first")
+"""
+    command = TRACE + f'if [ "$WEAVE_ATTEMPT" = 1 ]; then exec {shlex.quote(sys.executable)} -IBc {shlex.quote(worker)}; fi; printf second'
+    graph = {"version": 1, "nodes": [
+        {"id": name, "task": {"kind": "shell", "command": command}} for name in ("a", "b")
+    ], "edges": [{"from": "a.out", "to": "join.a"}, {"from": "b.out", "to": "join.b"}]}
+    graph["nodes"].append({"id": "join", "task": {
+        "kind": "shell", "command": TRACE + "cat", "inputs": {"a": "text", "b": "text"}
+    }})
+    Path("test.json").write_text(json.dumps(graph))
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.bind("pair")
+        gate.listen()
+        gate.settimeout(15)
+        owner = subprocess.Popen([WEAVE, "run", "test.json", "--json"], stdout=subprocess.PIPE)
+        children = {}
+        try:
+            for _ in range(2):
+                connection, _ = gate.accept()
+                connection.settimeout(15)
+                children[connection.recv(1)] = connection
+            (info,) = cli("runs")
+            run = info["run_id"]
+            owner.kill()
+            owner.communicate(timeout=5)
+            for name in (b"a", b"b"):
+                child = children[name]
+                child.sendall(b"+" if name == b"a" else b"-")
+                assert child.recv(1) == b""
+        finally:
+            for child in children.values():
+                child.close()
+            owner.kill()
+            owner.communicate(timeout=5)
+    unknown = cli("show", run)
+    assert [unknown["nodes"][s]["status"] for s in ("a", "b")] == ["unknown", "unknown"]
+    rev = str(unknown["revision"])
+    partial = cli("resolve", run, "a", "--revision", rev, "--output", "result")
+    assert partial["status"] == "interrupted" and partial["nodes"]["b"]["status"] == "unknown"
+    for cmd in ("retry", "resume", "rollback", "forget"):
+        cli(cmd, run, code=2)
+    cli("resolve", run, "b", "--revision", rev, "--failed", code=2)
+    failed = cli("resolve", run, "b", "--revision", str(partial["revision"]), "--failed")
+    assert failed["nodes"]["join"]["error"] == "b failed"
+    # Two writers previewed the same revision. Exactly one can publish it.
+    def retry(_):
+        return subprocess.run(
+            [WEAVE, "retry", run, "--revision", str(failed["revision"]), "--json"],
+            capture_output=True, timeout=15
+        )
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(retry, range(2)))
+    assert sorted(a.returncode for a in answers) == [0, 2], answers
+    done = cli("show", run)
+    assert json.loads(done["nodes"]["join"]["output"]) == {"a": "first", "b": "second"}
+    assert sorted(Path("launches").read_text().splitlines()) == [
+        "a forward 1", "b forward 1", "b forward 2", "join forward 1"
+    ]
+
+
+def lost_undo_result():
+    graph = json.loads(Path("test.json").read_text())
+    graph["nodes"][1]["task"]["command"] = "cat >/dev/null; exit 1"
+    graph["on_failure"] = "rollback"
+    Path("test.json").write_text(json.dumps(graph))
+    assert not cli("runs")
+    with reject("make", "succeeded", phase="rollback"):
+        error = cli("run", "test.json", code=2)
+    (info,) = cli("runs")
+    run = info["run_id"]
+    assert run in error["error"] and Path("undone").read_bytes() == b"42"
+    saved = cli("show", run)
+    assert saved["status"] == "rollback_interrupted" and saved["rollback"]["make"]["status"] == "unknown"
+    cli("rollback", run, code=2)
+    done = cli("resolve", run, "make", "--revision", str(saved["revision"]), "--undone")
+    assert done["status"] == "rolled_back"
+    assert Path("launches").read_text() == "make forward 1\nmake rollback 1\n"
 
 
 def reject_undo():
@@ -295,6 +389,8 @@ if __name__ == "__main__":
         (interrupt_undo,),
         (abandon_pending,),
         (reject_undo,),
+        (two_orphans,),
+        (lost_undo_result,),
         (reject_commit, "running"),
         (reject_commit, "succeeded"),
     ]:

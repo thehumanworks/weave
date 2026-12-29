@@ -40,9 +40,31 @@ assert json.loads(report["nodes"]["combine"]["output"]) == {
     "heading": "# STAGED CHANGES\n", "words": 2
 }
 print("PASS local shell example")
+
+with tempfile.TemporaryDirectory() as state:
+    os.environ["WEAVE_STATE_DIR"] = state
+    failure = subprocess.run([sys.argv[1], "run", "examples/recovery.json", "--json"],
+                             capture_output=True, timeout=15)
+    assert failure.returncode == 1
+    report = json.loads(failure.stdout)
+    run = report["run_id"]
+    assert report["nodes"]["publish"]["status"] == "blocked"
+    preview = json.loads(weave("retry", run, "--from", "review", "--dry-run", "--json"))
+    assert preview["execute"] == ["review", "publish"] and preview["kept"] == ["reserve"]
+    repaired = json.loads(weave("retry", run, "--from", "review", "--revision",
+                                str(preview["revision"]), "--json"))
+    assert repaired["success"] and repaired["nodes"]["reserve"] == report["nodes"]["reserve"]
+    assert repaired["nodes"]["publish"]["output"] == "Approved ticket-42"
+    undone = json.loads(weave("rollback", run, "--json"))
+    assert undone["status"] == "rolled_back"
+    assert undone["rollback"]["reserve"]["output"] == "Released ticket-42"
+    weave("forget", run)
+    assert json.loads(weave("runs", "--json")) == []
+print("PASS example repair, rollback and deletion")
 PY
 python3 -B tests/acceptance.py --weave "$weave"
 python3 -B tests/recording.py --weave "$weave"
+python3 -B tests/record_editor.py --weave "$weave"
 python3 -B tests/graphics.py --weave "$weave"
 python3 -B tests/recovery.py --weave "$weave"
 python3 -B tests/recovery_ui.py --weave "$weave"

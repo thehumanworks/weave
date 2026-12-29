@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "on_failure": "keep",
+  "nodes": [
+    {
+      "id": "reserve",
+      "task": {
+        "kind": "shell",
+        "command": "printf 'ticket-42'",
+        "compensate": "printf 'Released '; cat"
+      },
+      "position": { "x": 2, "y": 0 }
+    },
+    {
+      "id": "review",
+      "task": {
+        "kind": "shell",
+        "inputs": { "ticket": "text" },
+        "command": "if [ \"$WEAVE_ATTEMPT\" = 1 ]; then cat >/dev/null; echo 'Reviewer unavailable' >&2; exit 7; fi; printf 'Approved '; cat",
+        "compensate": "printf 'Withdrew review for '; cat"
+      },
+      "position": { "x": 5, "y": 8 }
+    },
+    {
+      "id": "publish",
+      "task": {
+        "kind": "shell",
+        "inputs": { "decision": "text" },
+        "command": "cat",
+        "compensate": "printf 'Retracted '; cat"
+      },
+      "position": { "x": 8, "y": 16 }
+    }
+  ],
+  "edges": [
+    { "from": "reserve.out", "to": "review.ticket" },
+    { "from": "review.out", "to": "publish.decision" }
+  ]
+}

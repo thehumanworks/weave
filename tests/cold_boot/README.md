@@ -1,0 +1,34 @@
+# Weave Linux cold-boot check
+
+Run on an Apple Silicon Mac with HVF, QEMU (tested with 11.1.3), Nix and Python 3. Copy `host.py` and `guest.py` into a fresh private scratch directory, along with a trusted static Linux AArch64 binary named `weave`. The guest never gets a host mount, real block device or network interface. No provider credentials are needed. Run one copy per scratch directory.
+
+Run these commands from the scratch directory. Omit `--offline` to fetch missing packages.
+
+```sh
+set -eu
+ref=github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
+for name in linuxPackages.kernel pkgsStatic.busybox python3; do
+    nix build --offline --out-link "$name" "$ref#legacyPackages.aarch64-linux.$name"
+done
+# Provide a native mke2fs on PATH, or link one into this directory.
+e2=$(nix build --offline --no-link --print-out-paths "$ref#e2fsprogs.bin")
+ln -s "$e2/bin/mke2fs" mke2fs
+python3 -u host.py
+```
+
+The host builds a guest initramfs from the Linux Python closure, static BusyBox, Weave and the test script. It formats a new 128 MiB regular file with ext4 (4 KiB blocks) and deletes the file after the test. Each boot starts a fresh QEMU ARM64 machine with 2 vCPUs, 2 GiB RAM and a virtio-blk writeback disk. Linux 6.18.68 mounts ext4 with `commit=600` to limit unrelated background commits. Weave runs as UID 1000.
+
+A local Unix-socket NBD server serves reads from a memory image. It writes dirty bytes to the backing file and calls fsync only on a guest FLUSH request. It advertises FLUSH and no FUA. At each cut the guest overwrites a preallocated control file with 4 KiB using O_DIRECT without a sync. On the serial CUT marker the host kills QEMU with SIGKILL, checks that this control write was in the pending queue and discards the queue. Each cold boot checks that the old control bytes returned. The guest performs an explicit sync only once to establish the fixture before layout.
+
+The six boots exercise a single workflow and disk.
+
+1. Save missing positions with `weave layout`, record the resulting SHA-256, then cut power.
+2. Match the SHA-256. Run a three-step chain, observe the second step writing the first step's typed output `42` to guest RAM, and cut power while the process is still alive.
+3. Check the WAL exists before opening the database. Verify the original output, recorded intent and unknown second step. Verify that resume, retry, rollback and forget refuse the run. Supply a synthetic verified output with resolve, resume to success and cut power.
+4. Verify that success and the downstream output survived. Start rollback, observe the second step's hook receiving its stored output and cut power while that hook is alive.
+5. Verify the WAL, interrupted rollback, unknown hook and all four refusals. Confirm the hook with `--undone` and continue rollback. Verify the first hook gets `42` without repeating the second. Cut power.
+6. Verify the rolled-back run and both hook records. Exit cleanly.
+
+Each reboot checks the workflow hash. Boots 3 through 6 also check SQLite integrity and foreign keys. Expect five exits of -9 with a dropped control write, one exit of 0 and a final PASS.
+
+This is a synthetic crash model. It drops all writes since the last completed flush. It does not simulate torn sectors, reordered writes, lying storage hardware, a physical host outage, other filesystems or all possible interruption points. The shell effects are witnessed in guest RAM, and the operator decisions are synthetic. The test cannot prove external effects occurred exactly once.
