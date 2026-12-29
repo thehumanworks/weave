@@ -111,6 +111,7 @@ python3 -B tests/browser_ui.py --weave "$weave"
 python3 -B tests/navigation.py --weave "$weave"
 python3 -B tests/flow_cli.py --weave "$weave" --transport "$transport"
 python3 -B tests/flow_editor.py --weave "$weave" --transport "$transport"
+python3 -B tests/live_structured.py --weave "$weave"
 python3 -B tests/structured_providers.py --weave "$weave" --editor
 python3 -B tests/recording.py --weave "$weave"
 python3 -B tests/record_editor.py --weave "$weave"

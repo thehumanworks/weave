@@ -1,0 +1,4 @@
+{"version": 2, "width": 80, "height": 24, "source": "configured-cli", "argv": ["pi", "--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--offline", "--model", "openai-codex/gpt-6.2-sol:low"], "exit": 1, "category": "authentication"}
+[0, "i", "Classify this synthetic test. Approve only if all checks passed. Set summary to exactly \"pass\" or \"fail\". Return only the requested JSON, without Markdown, notes or tool calls.\n\nInputs (JSON):\n{\"checks\":\"3 tests passed and 1 failed.\"}\n\nReturn only one JSON object matching this JSON Schema. No Markdown or commentary.\n{\"type\":\"object\",\"properties\":{\"approved\":{\"type\":\"boolean\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"approved\",\"summary\"],\"additionalProperties\":false}"]
+[1.057619, "o", "\n"]
+[1.057619, "m", ""]

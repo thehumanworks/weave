@@ -1,0 +1,4 @@
+{"version": 2, "width": 80, "height": 24, "source": "configured-cli", "argv": ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--color", "never", "--skip-git-repo-check", "--no-read-memories", "--no-subagents", "--web-search", "disabled", "--output-schema", "<schema>", "--model", "gpt-6.2-sol", "-"], "exit": 0}
+[0, "i", "Classify this synthetic test. Approve only if all checks passed. Set summary to exactly \"pass\" or \"fail\". Return only the requested JSON, without Markdown, notes or tool calls.\n\nInputs (JSON):\n{\"checks\":\"3 tests passed and 1 failed.\"}"]
+[12.156443, "o", "{\"approved\":false,\"summary\":\"fail\"}\n"]
+[12.156443, "m", ""]
