@@ -70,3 +70,28 @@ Compare all enabled actions and successors from the Rust scheduler with
 the fixture, starting at `PPPP`. A reset means constructing a new invocation.
 The projection checks control flow. The full TLA+ checks retain provenance,
 and integration tests must check actual bytes and launch counts across runs.
+
+## Checking worker limits and cancellation in Rust
+
+A [second state search](../src/engine/conformance.rs) exercises the Rust
+methods directly. It enumerates the 64 subsets of the six forward edges
+among four vertices. Every simple four-node DAG has such a topological
+ordering. It compiles each graph and independently checks input bindings
+and readiness against the original adjacency matrix.
+
+For one through four workers, the search tries every enabled start,
+successful and failed return, and a permanent stop at every nonterminal
+state. It checks that terminal states stick, every blocked node has a
+failed, cancelled or blocked parent, capacity holds and no active state
+is stuck. A stop prevents new starts. Pending nodes whose inputs are ready
+become cancelled, and failed prerequisites still explain blocked work.
+
+The nonnegative rank is twice the number pending plus the number running
+plus one if no stop has occurred. Every non-idle transition must decrease
+it. Progress therefore needs workers to report and the scheduler to take
+enabled actions. This check assumes a single owner and a monotonic stop
+request. It cannot prove signal delivery, callback behaviour or OS timeouts.
+
+Run `cargo test --locked --lib all_small_dags -- --nocapture`. The search
+visited 21,656 states across graph and capacity choices and checked 45,962
+actions. Both kinds of worker return can lead to the same cancelled state.
