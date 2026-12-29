@@ -495,6 +495,10 @@ def wire_variables(binary, root):
         ui.tap("Help")
         ui.find("Inputs & outputs")
         ui.find("{{shell.out}} > test.txt")
+        ui.tap("Data")
+        ui.find("Text, JSON & files")
+        ui.tap("Down")
+        ui.find("Outputs")
         ui.tap("Keys")
         ui.find("Keyboard shortcuts")
         ui.send(b"\t")
@@ -542,6 +546,97 @@ def wire_variables(binary, root):
         ui.find("{{shell.out}} > test.txt")
         ui.send(b"\x1b")
     print("PASS help, tap wiring, variable insertion and exact file bytes after reopening")
+
+
+def native_nodes(binary, root):
+    work = root / "native"
+    work.mkdir()
+
+    def field(ui, value):
+        ui.tap("Clear")
+        ui.send(b"\x1b[200~" + value.encode() + b"\x1b[201~")
+        ui.tap("Apply")
+
+    for key, payload in [
+        ("t", "  Snow 雪\n{{literal.out}}\n"),
+        ("j", '{"kind":42,"flags":[true,false],"id":184467440737095516199}'),
+    ]:
+        file = work / f"{key}.json"
+        dest = work / f"{key}.result"
+        with Screen([binary, "edit", "--text", file], work, cols=38, rows=20) as ui:
+            for char in f"ai{key}\ree":
+                ui.send(char.encode())
+            field(ui, payload)
+            for char in f"ao{key}\ree":
+                ui.send(char.encode())
+            field(ui, dest.name)
+            for char in "\tw\rsr":
+                ui.send(char.encode())
+            ui.wait_for("Run complete")
+            assert dest.read_bytes() == payload.encode()
+        cfg = json.loads(file.read_bytes())
+        assert cfg["edges"][0]["to"].endswith("_output.in")
+        assert "template" not in cfg["nodes"][0]["task"]
+        with Screen([binary, "edit", file], work, cols=124, rows=35) as ui:
+            ui.send(b"e")
+            ui.send(b"e")
+            ui.find("literal.out" if key == "t" else "184467440737095516199")
+            ui.send(b"\x1b")
+    print("PASS literal text, exact JSON and optional output paths from phone to desktop")
+
+    file = work / "movie.json"
+    src = work / "original.mp4"
+    dest = work / "copy.mp4"
+    payload = bytes(range(256)) * 4097
+    src.write_bytes(payload)
+    with Screen([binary, "edit", "--text", file], work, cols=38, rows=20) as ui:
+        for palette, row, path in (("Inputs", 4, src), ("Outputs", 12, dest)):
+            ui.tap("Add", last=True)
+            ui.tap(palette)
+            ui.tap("File")
+            ui.tap((14, row))
+            ui.tap("Menu")
+            ui.tap("Edit node")
+            ui.tap("Format")
+            ui.tap("video")
+            ui.tap("Menu")
+            ui.tap("Edit node")
+            ui.tap("File path")
+            field(ui, path.name)
+        assert "+ in" not in ui.text()
+        ui.drag(ui.find("●"), ui.find("○"))
+        ui.find("file_input → file_output.in")
+        ui.tap("Save")
+        ui.tap("Run")
+        ui.wait_for("Run complete")
+        assert dest.read_bytes() == payload
+        ui.send(b"\r")
+        ui.find(f"video · {len(payload)} bytes")
+        ui.tap("Back")
+        src.write_bytes(b"new\xff")
+        ui.tap("Run", last=True)
+        ui.wait_for("failed")
+        assert dest.read_bytes() == payload
+        ui.tap("Menu")
+        ui.tap("Edit node")
+        ui.tap("Overwrite")
+        ui.tap("Save", last=True)
+        ui.tap("Run", last=True)
+        ui.wait_for("Run complete")
+        assert dest.read_bytes() == src.read_bytes()
+    tasks = [n["task"] for n in json.loads(file.read_bytes())["nodes"]]
+    assert [t["format"] for t in tasks] == ["video", "video"]
+    assert tasks[1]["overwrite"] is True
+    with Screen([binary, "edit", "--text", file], work, cols=22, rows=9) as ui:
+        ui.send(b"?")
+        ui.tap("Data", last=True)
+        ui.find("Text, JSON & files")
+        ui.tap("Keys", last=True)
+        ui.find("Keyboard shortcuts")
+        ui.tap("I/O", last=True)
+        ui.find("Inputs & outputs")
+        ui.tap("Back")
+    print("PASS video ports, drag wiring, media summary, overwrite guard and 22×9 tap help")
 
 
 def presets(binary, root):
@@ -753,6 +848,7 @@ if __name__ == "__main__":
         exercise(binary, root)
         gestures(binary, root)
         wire_variables(binary, root)
+        native_nodes(binary, root)
         presets(binary, root)
         reuse(binary, root)
         delayed_observer(binary, root)
