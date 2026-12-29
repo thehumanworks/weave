@@ -2,6 +2,7 @@ mod adapter;
 pub mod document;
 pub mod engine;
 pub mod layout;
+pub mod literal;
 pub mod model;
 mod package;
 pub mod pixels;

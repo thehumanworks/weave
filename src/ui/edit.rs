@@ -766,6 +766,7 @@ impl Editor {
                 }
             }
             p.inputs_mut()
+                .ok_or_else(|| anyhow::anyhow!("Fixed inputs"))?
                 .insert(name.clone(), self.draft.outputs[&src]);
             name
         };
@@ -961,7 +962,9 @@ impl Editor {
                 node.id = value.into();
             }
             (Compensate, Task::Primitive(p)) => {
-                *p.compensate_mut() = (!value.trim().is_empty()).then(|| value.to_owned());
+                *p.compensate_mut()
+                    .ok_or_else(|| anyhow::anyhow!("No rollback hook"))? =
+                    (!value.trim().is_empty()).then(|| value.to_owned());
             }
             (Inputs, Task::Primitive(p)) => {
                 let ports = weave::document::parse_ports(value.as_bytes())?;
@@ -973,7 +976,8 @@ impl Editor {
                         anyhow::bail!("Disconnect {port} first (x)");
                     }
                 }
-                *p.inputs_mut() = ports;
+                *p.inputs_mut()
+                    .ok_or_else(|| anyhow::anyhow!("Fixed inputs"))? = ports;
             }
             (Timeout, Task::Primitive(p)) => {
                 let timeout = if value.is_empty() {
@@ -981,12 +985,7 @@ impl Editor {
                 } else {
                     Some(value.parse()?)
                 };
-                match p {
-                    Primitive::Shell(s) => s.timeout_ms = timeout,
-                    Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) => {
-                        a.timeout_ms = timeout
-                    }
-                }
+                p.set_timeout_ms(timeout);
             }
             (Instruction, Task::Primitive(p)) => {
                 if value != p.instruction() || input.inserted_variable {

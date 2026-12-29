@@ -74,6 +74,7 @@ fn command(step: &Step) -> Command {
                 "--offline",
             ],
         ),
+        _ => unreachable!("native nodes never launch subprocesses"),
     };
     let mut cmd = Command::new(task.kind());
     cmd.args(args);
@@ -116,6 +117,17 @@ impl Invocation<'_> {
         progress: impl FnMut(Stream, &[u8]),
     ) -> Outcome {
         let task = &step.task;
+        if !task.is_process() {
+            let text = if task.is_writer() {
+                String::from_utf8(input.to_vec()).map_err(|e| e.to_string())
+            } else {
+                Ok(task.instruction().to_owned())
+            };
+            return Outcome {
+                stdout: text,
+                stderr: String::new(),
+            };
+        }
         let mut cmd = command(step);
         self.identify(&mut cmd, "forward");
         let timeout = Duration::from_millis(task.timeout_ms());
@@ -152,7 +164,7 @@ pub(crate) fn check_output(task: &Primitive, text: &str) -> Result<()> {
     if task.output() == DataType::Json {
         serde_json::from_str::<&RawValue>(text)
             .map_err(|e| anyhow::anyhow!("expected JSON on stdout: {e}"))?;
-    } else if !matches!(task, Primitive::Shell(_)) {
+    } else if task.is_process() && !matches!(task, Primitive::Shell(_)) {
         ensure!(
             !text.trim().is_empty(),
             "{} returned an empty response",
@@ -183,6 +195,11 @@ fn append(bytes: &mut Vec<u8>, value: &str) -> Result<()> {
 
 pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec<u8>> {
     let task = &step.task;
+    if !task.is_process() {
+        return Ok(inputs
+            .get("in")
+            .map_or_else(Vec::new, |s| s.as_bytes().to_vec()));
+    }
     let mut bytes = Vec::new();
     let shell = matches!(task, Primitive::Shell(_));
     if let Some(template) = &step.template {
@@ -231,6 +248,7 @@ pub(crate) fn stdin(step: &Step, mut inputs: BTreeMap<&str, &str>) -> Result<Vec
             DataType::Json => {
                 Value::Json(serde_json::from_str(text).context("invalid JSON input")?)
             }
+            _ => anyhow::bail!("media requires a raw stream"),
         };
         serde_json::to_writer(&mut bytes, &value)?;
         ensure!(bytes.len() < MAX_STDIN, "combined stdin exceeds 8 MiB");

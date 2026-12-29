@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use tempfile::NamedTempFile;
 
 use crate::model::{Workflow, WorkflowFields};
@@ -23,11 +23,7 @@ fn check_object(bytes: &[u8]) -> Result<()> {
     check_size(bytes)?;
     // Check JSON structure before Serde can collapse duplicate map keys or accept
     // positional structs. Keep the original input for line numbers in typed errors.
-    ensure!(
-        matches!(serde_json::from_slice::<Shape>(bytes)?, Shape::Object),
-        "expected a workflow object"
-    );
-    Ok(())
+    Check::Fields.object(bytes)
 }
 
 pub fn parse_ports(bytes: &[u8]) -> Result<crate::model::Ports> {
@@ -182,67 +178,101 @@ enum Shape {
     Scalar,
 }
 
-impl<'de> Deserialize<'de> for Shape {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Self::Scalar)
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Fields,
+    Definitions,
+    Literal,
+}
+
+impl<'de> DeserializeSeed<'de> for Check {
+    type Value = Shape;
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<Shape, D::Error> {
+        reader.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Shape {
-    type Value = Self;
+impl Check {
+    fn object(self, bytes: &[u8]) -> Result<()> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        ensure!(
+            matches!(self.deserialize(&mut de)?, Shape::Object),
+            "expected a JSON object"
+        );
+        de.end()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn check_literal(s: &str) -> Result<()> {
+    Check::Literal.object(s.as_bytes())
+}
+
+impl<'de> Visitor<'de> for Check {
+    type Value = Shape;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JSON with unique object keys")
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Shape, M::Error> {
         let mut keys = HashSet::new();
 
         while let Some(key) = map.next_key::<String>()? {
+            // A definition named "value" is still workflow syntax. In a
+            // literal, even "kind", "nodes" and "edges" are ordinary data.
+            let child = match (self, key.as_str()) {
+                (Check::Literal, _) | (Check::Fields, "value") => Check::Literal,
+                (Check::Fields, "definitions") => Check::Definitions,
+                _ => Check::Fields,
+            };
             let list = matches!(key.as_str(), "nodes" | "edges");
             let tag = key == "kind";
             if let Some(key) = keys.replace(key) {
                 return Err(M::Error::custom(format!("duplicate key {key:?}")));
             }
-            let value = map.next_value::<Self>()?;
-            if matches!(value, Self::Array) && !list {
+            let value = map.next_value_seed(child)?;
+            if self == Check::Literal {
+                continue;
+            }
+            if matches!(value, Shape::Array) && !list {
                 return Err(M::Error::custom("only nodes and edges take arrays"));
             }
             // When buffering internally tagged enums, Serde will also
             // accept a numeric ordinal. v1 tool tags are always strings.
-            if tag && matches!(value, Self::Number) {
+            if tag && matches!(value, Shape::Number) {
                 return Err(M::Error::custom("kind must be a string"));
             }
         }
-        Ok(Self::Object)
+        Ok(Shape::Object)
     }
 
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
-        while let Some(item) = seq.next_element::<Self>()? {
-            if !matches!(item, Self::Object) {
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Shape, S::Error> {
+        while let Some(item) = seq.next_element_seed(self)? {
+            if self != Check::Literal && !matches!(item, Shape::Object) {
                 return Err(S::Error::custom("nodes and edges must contain objects"));
             }
         }
-        Ok(Self::Array)
+        Ok(Shape::Array)
     }
 
-    fn visit_unit<E>(self) -> Result<Self, E> {
-        Ok(Self::Scalar)
+    fn visit_unit<E>(self) -> Result<Shape, E> {
+        Ok(Shape::Scalar)
     }
-    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
-        Ok(self)
+    fn visit_bool<E>(self, _: bool) -> Result<Shape, E> {
+        Ok(Shape::Scalar)
     }
-    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
-        Ok(Self::Number)
+    fn visit_i64<E>(self, _: i64) -> Result<Shape, E> {
+        Ok(Shape::Number)
     }
-    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
-        Ok(Self::Number)
+    fn visit_u64<E>(self, _: u64) -> Result<Shape, E> {
+        Ok(Shape::Number)
     }
-    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
-        Ok(Self::Number)
+    fn visit_f64<E>(self, _: f64) -> Result<Shape, E> {
+        Ok(Shape::Number)
     }
-    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
-        Ok(self)
+    fn visit_str<E>(self, _: &str) -> Result<Shape, E> {
+        Ok(Shape::Scalar)
     }
 }
 

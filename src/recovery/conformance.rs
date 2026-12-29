@@ -19,7 +19,7 @@ fn rollback_orders_and_all_confirmed_prefixes_match_tlc() {
         let mut configured = String::new();
         for (i, step) in plan.steps.iter_mut().enumerate() {
             let enabled = hooks & (1 << i) != 0;
-            *step.task.compensate_mut() = enabled.then(|| ":".to_owned());
+            *step.task.compensate_mut().unwrap() = enabled.then(|| ":".to_owned());
             if enabled {
                 configured.push_str(&step.id);
             }

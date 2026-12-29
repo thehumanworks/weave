@@ -1,5 +1,7 @@
 //! The complete file format. No execution state or viewport lives here.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+use crate::literal::JsonObject;
 
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
@@ -11,15 +13,50 @@ const COMMAND_PATTERN: &str = r"^\s*[^\s\u0000][^\u0000]*$";
 
 pub type Ports = BTreeMap<String, DataType>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DataType {
     #[default]
     Text,
     Json,
+    Image,
+    Audio,
+    Video,
 }
 
 impl DataType {
+    pub const ALL: [Self; 5] = [
+        Self::Text,
+        Self::Json,
+        Self::Image,
+        Self::Audio,
+        Self::Video,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Audio | Self::Video)
+    }
+
+    fn sink(self) -> &'static Ports {
+        static PORTS: LazyLock<BTreeMap<DataType, Ports>> = LazyLock::new(|| {
+            DataType::ALL
+                .into_iter()
+                .map(|ty| (ty, Ports::from([("in".to_owned(), ty)])))
+                .collect()
+        });
+        &PORTS[&self]
+    }
+
     fn is_text(&self) -> bool {
         *self == Self::Text
     }
@@ -29,11 +66,11 @@ impl DataType {
 // which would silently rewrite invalid declarations when the UI saves.
 impl<'de> Deserialize<'de> for DataType {
     fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        match String::deserialize(reader)?.as_str() {
-            "text" => Ok(Self::Text),
-            "json" => Ok(Self::Json),
-            other => Err(serde::de::Error::unknown_variant(other, &["text", "json"])),
-        }
+        let name = String::deserialize(reader)?;
+        Self::ALL
+            .into_iter()
+            .find(|ty| ty.name() == name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown port type {name:?}")))
     }
 }
 
@@ -196,7 +233,7 @@ impl Edge {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Task {
     /// An instance of a named preset or subgraph in definitions.
@@ -208,7 +245,7 @@ pub enum Task {
 }
 
 /// Define a reusable configured primitive, or compose a graph from other nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Definition {
     Preset(Primitive),
@@ -234,13 +271,79 @@ pub struct Package {
     pub output: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Primitive {
     Shell(Shell),
     Claude(Agent),
     Codex(Agent),
     Pi(Agent),
+    /// Literal text. Braces and whitespace are data.
+    TextInput {
+        value: String,
+    },
+    /// An inline object, including nested arrays and exact JSON numbers.
+    JsonInput {
+        #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
+        value: JsonObject,
+    },
+    /// Read a regular file at execution time.
+    FileInput(FileInput),
+    /// Publish the incoming text as a result, optionally also writing a file.
+    TextOutput(ResultOutput),
+    /// Publish the incoming JSON as a result, optionally also writing a file.
+    JsonOutput(ResultOutput),
+    /// Atomically write a file in the declared format.
+    FileOutput(FileOutput),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileInput {
+    #[schemars(length(min = 1))]
+    pub path: String,
+    #[serde(default)]
+    pub format: DataType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400000))]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub path: Option<String>,
+    /// Replace an existing regular file at the configured path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400000))]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
+    #[schemars(regex(pattern = COMMAND_PATTERN))]
+    pub compensate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileOutput {
+    #[schemars(length(min = 1))]
+    pub path: String,
+    #[serde(default)]
+    pub format: DataType,
+    /// Replace an existing regular file at the configured path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400000))]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
+    #[schemars(regex(pattern = COMMAND_PATTERN))]
+    pub compensate: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -291,10 +394,43 @@ pub struct Agent {
 }
 
 impl Primitive {
+    /// Processes can add named ports. Native nodes have fixed ports.
+    pub fn is_process(&self) -> bool {
+        matches!(
+            self,
+            Self::Shell(_) | Self::Claude(_) | Self::Codex(_) | Self::Pi(_)
+        )
+    }
+
+    pub fn is_result(&self) -> bool {
+        matches!(self, Self::TextOutput(_) | Self::JsonOutput(_))
+    }
+
+    pub fn is_writer(&self) -> bool {
+        self.is_result() || matches!(self, Self::FileOutput(_))
+    }
+
+    pub fn destination(&self) -> Option<&str> {
+        match self {
+            Self::TextOutput(t) | Self::JsonOutput(t) => t.path.as_deref(),
+            Self::FileOutput(t) => Some(&t.path),
+            _ => None,
+        }
+    }
+
+    pub fn overwrite(&self) -> bool {
+        match self {
+            Self::TextOutput(t) | Self::JsonOutput(t) => t.overwrite,
+            Self::FileOutput(t) => t.overwrite,
+            _ => false,
+        }
+    }
+
     pub fn is_template(&self) -> bool {
         match self {
             Self::Shell(s) => s.template,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.template,
+            _ => false,
         }
     }
 
@@ -322,13 +458,14 @@ impl Primitive {
                 a.prompt = value.to_owned();
                 a.template = template;
             }
+            _ => (),
         }
     }
 
     pub fn model(&self) -> Option<&str> {
         match self {
-            Self::Shell(_) => None,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.model.as_deref(),
+            _ => None,
         }
     }
 
@@ -338,27 +475,51 @@ impl Primitive {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
             Self::Pi(_) => "pi",
+            Self::TextInput { .. } => "text_input",
+            Self::JsonInput { .. } => "json_input",
+            Self::FileInput(_) => "file_input",
+            Self::TextOutput(_) => "text_output",
+            Self::JsonOutput(_) => "json_output",
+            Self::FileOutput(_) => "file_output",
         }
     }
 
     pub fn inputs(&self) -> &Ports {
+        static EMPTY: Ports = Ports::new();
         match self {
             Self::Shell(s) => &s.inputs,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.inputs,
+            Self::TextInput { .. } | Self::JsonInput { .. } | Self::FileInput(_) => &EMPTY,
+            _ => self.output().sink(),
         }
     }
 
-    pub fn inputs_mut(&mut self) -> &mut Ports {
+    pub fn inputs_mut(&mut self) -> Option<&mut Ports> {
         match self {
-            Self::Shell(s) => &mut s.inputs,
-            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &mut a.inputs,
+            Self::Shell(s) => Some(&mut s.inputs),
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => Some(&mut a.inputs),
+            _ => None,
         }
     }
 
     pub fn output(&self) -> DataType {
         match self {
             Self::Shell(s) => s.output,
+            Self::JsonInput { .. } | Self::JsonOutput(_) => DataType::Json,
+            Self::FileInput(f) => f.format,
+            Self::FileOutput(f) => f.format,
             _ => DataType::Text,
+        }
+    }
+
+    pub fn set_timeout_ms(&mut self, timeout: Option<u64>) {
+        match self {
+            Self::Shell(s) => s.timeout_ms = timeout,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.timeout_ms = timeout,
+            Self::FileInput(f) => f.timeout_ms = timeout,
+            Self::FileOutput(f) => f.timeout_ms = timeout,
+            Self::TextOutput(t) | Self::JsonOutput(t) => t.timeout_ms = timeout,
+            _ => (),
         }
     }
 
@@ -366,6 +527,10 @@ impl Primitive {
         match self {
             Self::Shell(s) => s.timeout_ms,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.timeout_ms,
+            Self::FileInput(f) => f.timeout_ms,
+            Self::FileOutput(f) => f.timeout_ms,
+            Self::TextOutput(t) | Self::JsonOutput(t) => t.timeout_ms,
+            _ => None,
         }
         .unwrap_or(300_000)
     }
@@ -374,6 +539,10 @@ impl Primitive {
         match self {
             Self::Shell(s) => &s.command,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.prompt,
+            Self::TextInput { value } => value,
+            Self::JsonInput { value } => value.as_str(),
+            Self::FileInput(f) => &f.path,
+            _ => self.destination().unwrap_or(""),
         }
     }
 
@@ -381,13 +550,19 @@ impl Primitive {
         match self {
             Self::Shell(s) => s.compensate.as_deref(),
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.compensate.as_deref(),
+            Self::FileOutput(f) => f.compensate.as_deref(),
+            Self::TextOutput(t) | Self::JsonOutput(t) => t.compensate.as_deref(),
+            _ => None,
         }
     }
 
-    pub fn compensate_mut(&mut self) -> &mut Option<String> {
+    pub fn compensate_mut(&mut self) -> Option<&mut Option<String>> {
         match self {
-            Self::Shell(s) => &mut s.compensate,
-            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &mut a.compensate,
+            Self::Shell(s) => Some(&mut s.compensate),
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => Some(&mut a.compensate),
+            Self::FileOutput(f) => Some(&mut f.compensate),
+            Self::TextOutput(t) | Self::JsonOutput(t) => Some(&mut t.compensate),
+            _ => None,
         }
     }
 }

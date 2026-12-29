@@ -364,7 +364,25 @@ impl Compiler<'_> {
         gates: &BTreeSet<usize>,
     ) -> Result<Source> {
         let text = p.instruction();
-        check_instruction(text, matches!(p, Primitive::Shell(_)))?;
+        ensure!(
+            p.destination().is_none()
+                && !matches!(p, Primitive::FileInput(_))
+                && !p.output().is_media()
+                && !p.inputs().values().any(|ty| ty.is_media()),
+            "file transport unavailable"
+        );
+        if p.is_process() {
+            check_instruction(text, matches!(p, Primitive::Shell(_)))?;
+        } else if matches!(p, Primitive::TextInput { .. } | Primitive::JsonInput { .. }) {
+            ensure!(
+                text.len() <= crate::process::STDOUT_LIMIT,
+                "inline input exceeds 1 MiB"
+            );
+        }
+        ensure!(
+            p.destination().is_some() || !p.overwrite(),
+            "overwrite requires an output path"
+        );
         if let Some(command) = p.compensate() {
             check_instruction(command, true).context("invalid compensate command")?;
             self.config_bytes += command.len();

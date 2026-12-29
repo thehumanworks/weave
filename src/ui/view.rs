@@ -52,6 +52,8 @@ pub(super) fn accent(node: &Node) -> u32 {
         Task::Primitive(Primitive::Claude(_)) => GOLD,
         Task::Primitive(Primitive::Codex(_)) => VIOLET,
         Task::Primitive(Primitive::Pi(_)) => MINT,
+        Task::Primitive(ref p) if p.is_writer() => VIOLET,
+        Task::Primitive(_) => MINT,
         Task::Use { .. } => CORAL,
     }
 }
