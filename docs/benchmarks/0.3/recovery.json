@@ -1,0 +1,46 @@
+{
+  "system": "macOS-27.4-arm64-arm-64bit-Mach-O",
+  "binary": "weave",
+  "sha256": "7bc2ed03bbfea0569cc6ff34b0de8857d3ff784f9c3f8b0b203865adf7b28f6a",
+  "samples": 30,
+  "patch_bytes": 65536,
+  "results": [
+    {
+      "case": "ephemeral",
+      "median_ms": 32.127,
+      "p95_ms": 36.75,
+      "median_growth_bytes": 0.0,
+      "median_report_bytes": 335309.0
+    },
+    {
+      "case": "durable_first",
+      "median_ms": 121.759,
+      "p95_ms": 163.19,
+      "median_growth_bytes": 368640.0,
+      "median_report_bytes": 335581.0,
+      "median_paired_overhead_ms": 90.025
+    },
+    {
+      "case": "durable_next",
+      "median_ms": 97.065,
+      "p95_ms": 113.273,
+      "median_growth_bytes": 335872.0,
+      "median_report_bytes": 335581.0,
+      "median_paired_overhead_ms": 64.939
+    },
+    {
+      "case": "failed",
+      "median_ms": 76.961,
+      "p95_ms": 88.482,
+      "median_growth_bytes": 135168.0,
+      "median_report_bytes": 134888.0
+    },
+    {
+      "case": "retry",
+      "median_ms": 73.769,
+      "p95_ms": 85.418,
+      "median_growth_bytes": 204800.0,
+      "median_report_bytes": 335581.0
+    }
+  ]
+}
