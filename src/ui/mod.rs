@@ -1,5 +1,6 @@
 //! The editor operates on the same document that the CLI reads. A preview
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
+mod control;
 mod edit;
 mod grid;
 mod help;

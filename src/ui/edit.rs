@@ -1,12 +1,16 @@
 //! Actions have one implementation whether dispatched by shortcut, button,
 //! drag or menu. Validate a proposed edit before swapping it into the canvas.
-use super::{runs::Check, *};
+use super::{
+    control::{Control, Setting},
+    runs::Check,
+    *,
+};
 use std::collections::BTreeSet;
 use weave::{
     document::{encode, parse},
     model::{
-        Agent, DataType, Definition, Edge, FileInput, FileOutput, OnFailure, Ports, Primitive,
-        Shell,
+        Agent, DataType, Decision, Definition, Edge, FileInput, FileOutput, OnFailure, Ports,
+        Primitive, Shell,
     },
     plan::identifier,
     recovery,
@@ -14,6 +18,7 @@ use weave::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Field {
+    Setting(Setting),
     Instruction,
     Text,
     Object,
@@ -34,6 +39,7 @@ pub(super) enum Field {
 impl Field {
     pub fn title(&self) -> &'static str {
         match self {
+            Self::Setting(field) => field.title(),
             Self::Instruction => "Command or prompt",
             Self::Text => "Literal text · no variables",
             Self::Object => "JSON object",
@@ -63,6 +69,7 @@ impl Field {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Action {
+    Control(Control),
     Add,
     Inputs,
     Outputs,
@@ -197,7 +204,7 @@ impl Menu {
     }
 }
 
-fn unique(base: &str, used: impl Fn(&str) -> bool) -> String {
+pub(super) fn unique(base: &str, used: impl Fn(&str) -> bool) -> String {
     if !used(base) {
         return base.to_owned();
     }
@@ -245,7 +252,7 @@ impl Editor {
         Ok(())
     }
 
-    fn commit(&mut self, next: Workflow, selected: usize) -> Result<()> {
+    pub(super) fn commit(&mut self, next: Workflow, selected: usize) -> Result<()> {
         if next == *self.graph() {
             self.escape();
             return Ok(());
@@ -291,6 +298,7 @@ impl Editor {
     pub(super) fn action(&mut self, action: Action, view: View) -> Result<()> {
         use Action::*;
         match action {
+            Control(control) => self.control(control)?,
             Menu => self.actions(),
             Add => {
                 let mut m = edit::Menu::new("Add a node");
@@ -308,6 +316,9 @@ impl Editor {
                 for name in self.graph().definitions.keys() {
                     m.add(' ', format!("Use {name}"), Create(format!("@{name}")));
                 }
+                m.add('b', "Decision · If / model", Create("decision".into()));
+                m.add('J', "Join · active inputs", Create("join".into()));
+                m.add('l', "Loop · bounded", Create("loop".into()));
                 self.menu(m);
             }
             Inputs | Outputs => {
@@ -452,7 +463,14 @@ impl Editor {
             Format => {
                 let current = self.draft.outputs[&self.selected()?.id];
                 let mut m = edit::Menu::new("Format");
+                let control = matches!(
+                    self.selected()?.task,
+                    Task::Primitive(Primitive::Decision(_) | Primitive::Loop { .. })
+                );
                 for ty in DataType::ALL {
+                    if control && ty.is_media() {
+                        continue;
+                    }
                     let label = if ty == DataType::Json {
                         "JSON"
                     } else {
@@ -474,16 +492,19 @@ impl Editor {
                     anyhow::bail!("Detach before editing")
                 };
                 if ty != p.output() {
-                    let output = format!("{}.out", node.id);
+                    let passthrough = matches!(p, Primitive::Decision(_) | Primitive::Loop { .. });
                     ensure!(
-                        !next
-                            .edges
-                            .iter()
-                            .any(|e| e.from == output || (p.is_writer() && e.touches(&node.id))),
+                        !next.edges.iter().any(|e| e
+                            .from
+                            .split_once('.')
+                            .is_some_and(|(id, _)| id == node.id)
+                            || ((passthrough || p.is_writer()) && e.touches(&node.id))),
                         "Disconnect first (x) to change format"
                     );
                 }
                 match p {
+                    Primitive::Decision(Decision::Model { format, .. })
+                    | Primitive::Loop { format, .. } => *format = ty,
                     Primitive::Shell(s) => s.output = ty,
                     Primitive::FileInput(f) => f.format = ty,
                     Primitive::FileOutput(f) => f.format = ty,
@@ -695,6 +716,14 @@ impl Editor {
             }
         } else {
             Task::Primitive(match kind {
+                "decision" => Primitive::Decision(Decision::default()),
+                "join" => Primitive::Join {
+                    inputs: Ports::new(),
+                },
+                "loop" => Primitive::Loop {
+                    format: DataType::Json,
+                    max_iterations: 3,
+                },
                 "text_input" => Primitive::TextInput {
                     value: String::new(),
                 },
@@ -796,6 +825,9 @@ impl Editor {
                 Task::Use{name} if matches!(&self.graph().definitions[name],
                     Definition::Preset(p) if p.destination().is_some_and(|path| self.draft.writers(path)>1)) =>
                     "Path in use · e e Detach and edit",
+                Task::Primitive(Primitive::Decision(_)) => "e e field · e m model",
+                Task::Primitive(Primitive::Loop {..}) => "Wire seed and again",
+                Task::Primitive(Primitive::Join {..}) => "Wire in · e e inputs",
                 Task::Primitive(p) if p.is_writer() => "Wire to in · e to edit",
                 Task::Primitive(p) if !p.is_process() => "e e to edit · tap out to wire",
                 _ => "Placed · tap an output to wire",
@@ -1005,12 +1037,15 @@ impl Editor {
         }
     }
 
-    fn fields(&mut self) -> Result<()> {
+    pub(super) fn fields(&mut self) -> Result<()> {
         use Field::*;
         let node = self.selected()?;
         let mut m = Menu::new(format!("Edit {}", node.id));
         if let Task::Primitive(p) = &node.task {
             match p {
+                Primitive::Decision(_) | Primitive::Loop { .. } | Primitive::Join { .. } => {
+                    control::settings(&mut m, p)
+                }
                 Primitive::TextInput { .. } => m.add('e', "Literal text", Action::Field(Text)),
                 Primitive::JsonInput { .. } => m.add('e', "JSON object", Action::Field(Object)),
                 Primitive::FileInput(_) | Primitive::FileOutput(_) => {
@@ -1023,6 +1058,7 @@ impl Editor {
                 Primitive::Claude(_) | Primitive::Codex(_) | Primitive::Pi(_) => {
                     m.add('e', "Prompt", Action::Field(Instruction));
                     m.add('m', "Model", Action::Field(Model));
+                    control::settings(&mut m, p);
                 }
             }
             if matches!(
@@ -1049,7 +1085,14 @@ impl Editor {
             if p.is_process() || p.is_writer() {
                 m.add('b', "Rollback command", Action::Field(Compensate));
             }
-            if !matches!(p, Primitive::TextInput { .. } | Primitive::JsonInput { .. }) {
+            if !matches!(
+                p,
+                Primitive::TextInput { .. }
+                    | Primitive::JsonInput { .. }
+                    | Primitive::Decision(Decision::If { .. })
+                    | Primitive::Loop { .. }
+                    | Primitive::Join { .. }
+            ) {
                 m.add('t', "Timeout", Action::Field(Timeout));
             }
             if p.is_process() {
@@ -1069,6 +1112,9 @@ impl Editor {
         {
             m.add('e', "Detach and edit this copy", Action::Detach);
         }
+        if self.graph().primitive(&node.task).is_some() {
+            control::step_limit(&mut m, node.max_steps);
+        }
         m.add('n', "Rename node", Action::Field(Id));
         m.add('g', "Make reusable subgraph", Action::Group);
         self.menu(m);
@@ -1077,7 +1123,11 @@ impl Editor {
 
     fn open_field(&mut self, field: Field) -> Result<()> {
         use Field::*;
-        let value = if matches!(field, SaveAs) {
+        let value = if let Setting(setting) = &field {
+            let value = setting.value(self.selected()?)?;
+            self.notice(setting.hint());
+            value
+        } else if matches!(field, SaveAs) {
             String::new()
         } else {
             let node = self.selected()?;
@@ -1124,6 +1174,15 @@ impl Editor {
             let n = value.trim().parse::<usize>().unwrap_or(0);
             ensure!((1..=count).contains(&n), "Choose 1 through {count}");
             return self.action(Action::Select(n - 1), view);
+        }
+        if let Setting(setting) = field {
+            let setting = setting.clone();
+            let mut next = self.graph().clone();
+            let message = setting.apply(&mut next, self.selected, value)?;
+            self.commit(next, self.selected)?;
+            setting.resume(self)?;
+            self.notice(message);
+            return Ok(());
         }
         if let Resolve { step, check } = field {
             let resolution = match value {
