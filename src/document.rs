@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{self, AtFlags, CWD, Mode, OFlags, RenameFlags};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use tempfile::NamedTempFile;
 
@@ -63,7 +65,7 @@ pub struct Document {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self> {
-        let (bytes, _) = read_file(path)
+        let (bytes, _) = read_file(CWD, path)
             .with_context(|| format!("cannot read {}", path.display()))?
             .with_context(|| format!("{} does not exist", path.display()))?;
         let workflow =
@@ -98,6 +100,66 @@ impl Document {
         self.save_with_sync(File::sync_all)
     }
 
+    /// Move the saved revision. Keep any unsaved edits and the original
+    /// comparison bytes. A changed path means publication succeeded, even
+    /// when durability could not be confirmed.
+    pub fn rename_to(&mut self, path: &Path) -> Result<()> {
+        self.change_name(Some(path), File::sync_all)
+    }
+
+    /// Remove the reviewed revision and reset to an unpublished blank draft.
+    /// Check is_published after a sync error before updating the editor.
+    pub fn delete(&mut self) -> Result<()> {
+        self.change_name(None, File::sync_all)
+    }
+
+    fn change_name(
+        &mut self,
+        target: Option<&Path>,
+        sync: impl Fn(&File) -> io::Result<()>,
+    ) -> Result<()> {
+        let original = self
+            .original
+            .as_deref()
+            .context("Save the workflow first")?;
+        let source = open_parent(&self.path)?;
+        let name = filename(&self.path)?;
+        let other = lock_parents(&source, target)?;
+        ensure!(
+            read_file(&source, name)?.is_some_and(|(data, _)| data == original),
+            "File changed or missing. Reload or save a copy"
+        );
+        let warning = if let Some(path) = target {
+            let to = other.as_ref().unwrap_or(&source);
+            let new = filename(path)?;
+            // Some systems treat two links to the same inode as a successful
+            // no-op. Reject occupied names, including aliases, up front.
+            match fs::statat(to, new, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => bail!("Destination already exists"),
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(err) => return Err(io::Error::from(err).into()),
+            }
+            match fs::renameat_with(&source, name, to, new, RenameFlags::NOREPLACE) {
+                Ok(()) => (),
+                Err(rustix::io::Errno::XDEV) => bail!("Different filesystem. Use Duplicate"),
+                Err(err) => return Err(io::Error::from(err).into()),
+            }
+            self.path = path.into();
+            "Renamed but directory sync failed. Durability is uncertain"
+        } else {
+            fs::unlinkat(&source, name, AtFlags::empty()).map_err(io::Error::from)?;
+            self.original = None;
+            self.workflow = Workflow::default();
+            "Deleted but directory sync failed. Durability is uncertain"
+        };
+        // Commit the new name before flushing removal from the old parent.
+        // Never switch the editor back to a name which has already vanished.
+        if let Some(dir) = &other {
+            sync(dir).context(warning)?;
+        }
+        sync(&source).context(warning)
+    }
+
     fn save_with_sync(&mut self, sync: impl Fn(&File) -> io::Result<()>) -> Result<()> {
         self.workflow.draft()?;
         let bytes = encode(&self.workflow)?;
@@ -115,17 +177,67 @@ impl Document {
     }
 }
 
-fn read_file(path: &Path) -> Result<Option<(Vec<u8>, Permissions)>> {
-    // Don't follow a link that rename would replace, or block on a FIFO.
-    let file = match File::options()
+fn filename(path: &Path) -> Result<&Path> {
+    let name = path.file_name().context("Enter a file name")?;
+    // Path::file_name strips a trailing slash and '/.'. Never silently
+    // reinterpret a directory request as a file operation.
+    let raw = path.as_os_str().as_encoded_bytes();
+    ensure!(
+        !raw.ends_with(b"/") && !raw.ends_with(b"/."),
+        "Enter a file name"
+    );
+    Ok(name.as_ref())
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn open_parent(path: &Path) -> Result<File> {
+    if let Some(state) = crate::storage::state_dir().filter(|p| p.is_dir()) {
+        crate::plan::check_outside_state(path, &state)?;
+    }
+    Ok(File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("refusing a symbolic link"),
-        Err(e) => return Err(e.into()),
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent(path))?)
+}
+
+// One lock per distinct directory, even when the paths use different
+// aliases. Opposing moves take the same two locks in the same order.
+fn lock_parents(source: &File, target: Option<&Path>) -> Result<Option<File>> {
+    let Some(target) = target else {
+        source.lock()?;
+        return Ok(None);
+    };
+    let destination = open_parent(target)?;
+    let identity = |f: &File| -> io::Result<_> {
+        let m = f.metadata()?;
+        Ok((m.dev(), m.ino()))
+    };
+    let a = identity(source)?;
+    let b = identity(&destination)?;
+    if b < a {
+        destination.lock()?;
+    }
+    source.lock()?;
+    if a < b {
+        destination.lock()?;
+    }
+    Ok((a != b).then_some(destination))
+}
+
+fn read_file(dir: impl AsFd, path: &Path) -> Result<Option<(Vec<u8>, Permissions)>> {
+    // Don't follow a link that rename would replace, or block on a FIFO.
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = match fs::openat(dir, path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => bail!("refusing a symbolic link"),
+        Err(e) => return Err(io::Error::from(e).into()),
     };
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected a regular file");
@@ -141,21 +253,17 @@ fn replace(
     bytes: &[u8],
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<File> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     // The directory stays put across renames. Writers must take this same advisory
     // lock for the comparison and replacement to be atomic with respect to each other.
-    let dir = File::open(parent)?;
+    let dir = open_parent(path)?;
     dir.lock()?;
-    let current = read_file(path)?;
+    let current = read_file(&dir, filename(path)?)?;
     ensure!(
         current.as_ref().map(|(data, _)| data.as_slice()) == original,
         "save conflict: file changed on disk, reload before saving"
     );
 
-    let mut temp = NamedTempFile::new_in(parent)?;
+    let mut temp = NamedTempFile::new_in(parent(path))?;
     temp.write_all(bytes)?;
     if let Some((_, permissions)) = current {
         temp.as_file().set_permissions(permissions)?;
@@ -330,6 +438,70 @@ fn sync_errors_preserve_the_revision_visible_to_other_writers() -> Result<()> {
         assert!(doc.is_published());
         assert_eq!(Document::open(&path)?.workflow, doc.workflow);
         doc.save()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn name_change_follows_publication_even_if_directory_sync_fails() -> Result<()> {
+    use std::{cell::Cell, fs::TryLockError};
+    let root = tempfile::tempdir()?;
+    let old = root.path().join("old");
+    let to = tempfile::tempdir_in(root.path())?;
+    let new = to.path().join("new");
+    for fail_at in [1, 2] {
+        let mut doc = Document::create(&old, Workflow::default());
+        doc.save()?;
+        doc.workflow.schema = Some("dirty".into());
+        let calls = Cell::new(0);
+        let err = doc
+            .change_name(Some(&new), |dir| {
+                calls.set(calls.get() + 1);
+                let expected = if calls.get() == 1 {
+                    to.path()
+                } else {
+                    root.path()
+                };
+                assert_eq!(dir.metadata()?.ino(), expected.metadata()?.ino());
+                for p in [root.path(), to.path()] {
+                    assert!(matches!(
+                        File::open(p)?.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                }
+                assert!(!old.exists() && new.exists());
+                if calls.get() == fail_at {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                dir.sync_all()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("Renamed"));
+        assert_eq!(calls.get(), fail_at);
+        assert_eq!(doc.path(), new);
+        assert!(doc.is_published());
+        assert_eq!(doc.workflow.schema.as_deref(), Some("dirty"));
+        doc.save()?;
+        assert_eq!(Document::open(&new)?.workflow, doc.workflow);
+        let err = doc
+            .change_name(None, |_| {
+                assert!(!new.exists());
+                assert!(matches!(
+                    File::open(to.path())?.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("Deleted"));
+        assert!(!doc.is_published());
+        assert_eq!(doc.workflow, Workflow::default());
+        std::fs::write(&new, "another writer")?;
+        assert!(doc.delete().is_err());
+        assert!(doc.save().is_err());
+        assert_eq!(std::fs::read(&new)?, b"another writer");
+        std::fs::remove_file(&new)?;
     }
     Ok(())
 }
