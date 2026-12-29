@@ -134,6 +134,12 @@ impl View {
                 vec![("Back", Back), ("Prev", Page(-1)), ("Next", Page(1))]
             }
             Mode::Menu(_) => vec![("Back", Back)],
+            Mode::Edit(edit::Field::Instruction, _) if e.wired_inputs().next().is_some() => vec![
+                (if self.cols < 28 { "Back" } else { "Cancel" }, Back),
+                ("Clear", Clear),
+                ("Vars", Variables),
+                ("Apply", Apply),
+            ],
             Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
             Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
             Mode::Wire { .. } => vec![("Cancel", Back), ("Targets", Targets)],
@@ -320,6 +326,13 @@ impl Editor {
                     "✓ include · ○ input · g save".into()
                 }
                 Mode::Menu(m) => format!("↑↓ select · Enter · {}/{}", m.focus + 1, m.items.len()),
+                Mode::Edit(Field::Instruction, _) if self.wired_inputs().next().is_some() => {
+                    if v.cols < 40 {
+                        "Tab vars  Enter apply".into()
+                    } else {
+                        "Tab vars · Enter apply · ^N new line · ^U clear · Esc cancel".into()
+                    }
+                }
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
                 Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
                 Mode::Inspect | Mode::Help | Mode::Review(_) => "↑↓ scroll · Esc back".into(),
@@ -524,7 +537,7 @@ impl Editor {
             Mode::Edit(f, _) => f.title(),
             Mode::Inspect => "Node details",
             Mode::Review(review) => review.title,
-            Mode::Help => "Weave · keyboard",
+            Mode::Help => "Weave · Help",
             _ => return,
         };
         g.fill(0, 0, v.cols, 1, style(INK, PANEL));

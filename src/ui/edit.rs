@@ -69,6 +69,8 @@ pub(super) enum Action {
     Capture,
     Field(Field),
     Apply,
+    Variables,
+    Insert(String),
     Clear,
     Output,
     Delete,
@@ -133,6 +135,7 @@ pub(super) struct Menu {
     pub title: String,
     pub items: Vec<(char, String, Action)>,
     pub focus: usize,
+    pub instruction: Option<Input>,
 }
 
 impl Menu {
@@ -141,6 +144,7 @@ impl Menu {
             title: title.into(),
             items: vec![],
             focus: 0,
+            instruction: None,
         }
     }
     pub(super) fn add(&mut self, key: char, name: impl Into<String>, act: Action) {
@@ -386,6 +390,16 @@ impl Editor {
                 }
             }
             Field(f) => self.open_field(f)?,
+            Variables => self.variables(),
+            Insert(token) => {
+                self.cancel(view);
+                if let Mode::Edit(edit::Field::Instruction, input) = &mut self.mode {
+                    match self.doc.workflow.nodes[self.selected].task {
+                        Task::Primitive(Primitive::Shell(_)) => input.insert_stream(&token),
+                        _ => input.paste(&token),
+                    }
+                }
+            }
             Clear => {
                 if let Mode::Edit(_, input) = &mut self.mode {
                     input.key(Key::Ctrl('u'), 1);
@@ -523,6 +537,7 @@ impl Editor {
         use Action::*;
         let mut m = edit::Menu::new("Workflow");
         m.add('u', "Runs & recovery", Runs);
+        m.add('?', "Help", Help);
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
@@ -550,7 +565,6 @@ impl Editor {
         }
         m.add('o', "Reload file", Reload);
         m.add('c', "Save a copy", Field(edit::Field::SaveAs));
-        m.add('?', "Keyboard help", Help);
         m.add('q', "Quit", Quit);
         self.menu(m);
     }
@@ -736,17 +750,62 @@ impl Editor {
                 anyhow::bail!("Choose a free package input");
             };
             let name = unique(&src, |key| p.inputs().contains_key(key));
+            if matches!(p, Primitive::Shell(_)) {
+                if p.inputs().is_empty() && p.instruction() == "cat" {
+                    p.edit_instruction(&Primitive::reference(&name));
+                } else if p.inputs().len() == 1
+                    && p.is_template()
+                    && let Some((port, _)) = p.inputs().first_key_value()
+                    && p.instruction() == Primitive::reference(port)
+                {
+                    // Restore the normal JSON join only for the unchanged starter.
+                    p.edit_instruction("cat");
+                }
+            }
             p.inputs_mut()
                 .insert(name.clone(), self.draft.outputs[&src]);
             name
         };
         let edge = Edge::new(&src, &dest.id, &name);
-        let label = format!("{src} → {}", edge.to);
+        let label = match &dest.task {
+            Task::Primitive(p) => {
+                let token = Primitive::reference(&name);
+                let hint = match p {
+                    Primitive::Shell(s) if s.command == "cat" && s.inputs.len() > 1 => "JSON",
+                    Primitive::Shell(s) if s.template && s.command == token => "ready",
+                    _ => "e e · Vars",
+                };
+                format!("{token} · {hint} · {src} → {}", edge.to)
+            }
+            Task::Use { .. } => format!("{src} → {}", edge.to),
+        };
         next.edges.push(edge);
         self.commit(next, b)?;
         self.pick(b, view);
         self.notice(label);
         Ok(())
+    }
+
+    pub(super) fn wired_inputs(&self) -> impl Iterator<Item = &str> {
+        let id = self.selected().ok().map(|node| node.id.as_str());
+        self.graph().edges.iter().filter_map(move |edge| {
+            let (target, port) = edge.to.split_once('.')?;
+            (Some(target) == id).then_some(port)
+        })
+    }
+
+    fn variables(&mut self) {
+        let mut menu = Menu::new("Input variables");
+        for port in self.wired_inputs().collect::<BTreeSet<_>>() {
+            let token = Primitive::reference(port);
+            menu.add(' ', token.clone(), Action::Insert(token));
+        }
+        if !menu.items.is_empty()
+            && let Mode::Edit(Field::Instruction, input) = std::mem::take(&mut self.mode)
+        {
+            menu.instruction = Some(input);
+            self.menu(menu);
+        }
     }
 
     fn fields(&mut self) -> Result<()> {
@@ -926,17 +985,11 @@ impl Editor {
                     }
                 }
             }
-            (Instruction, Task::Primitive(Primitive::Shell(s))) => s.command = value.into(),
+            (Instruction, Task::Primitive(p)) => p.edit_instruction(value),
             (
-                Instruction | Model,
+                Model,
                 Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),
-            ) => {
-                if matches!(field, Instruction) {
-                    a.prompt = value.into();
-                } else {
-                    a.model = (!value.is_empty()).then(|| value.into());
-                }
-            }
+            ) => a.model = (!value.is_empty()).then(|| value.into()),
             _ => anyhow::bail!("This field is not editable"),
         }
         self.commit(next, self.selected)?;

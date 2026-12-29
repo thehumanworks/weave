@@ -174,3 +174,105 @@ fn uncertain_effect_needs_typed_confirmation_even_after_apply() {
     e.event(Event::Key(Key::Esc), v).unwrap();
     assert!(!e.live.running() && !e.dirty());
 }
+
+fn instruction(e: &Editor) -> (&str, bool) {
+    let Task::Primitive(p) = &e.selected().unwrap().task else {
+        panic!()
+    };
+    (p.instruction(), p.is_template())
+}
+
+#[test]
+fn wiring_prefills_only_the_default_and_undo_restores_the_single_input() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"shell","task":{"kind":"shell","command":"ls -la"}},
+        {"id":"other","task":{"kind":"shell","command":"echo other"}},
+        {"id":"sink","task":{"kind":"shell","command":"cat"}}
+    ],"edges":[]}));
+    let v = screen();
+    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    assert_eq!(instruction(&e), ("{{shell.out}}", true));
+    assert!(e.message.contains("{{shell.out}}"));
+    e.wire_hit(1, Hit::Card(2), v).unwrap();
+    assert_eq!(instruction(&e), ("cat", false));
+    assert!(e.message.contains("JSON"));
+    e.action(Action::Undo, v).unwrap();
+    assert_eq!(instruction(&e), ("{{shell.out}}", true));
+
+    // The alias stays local to the receiving port when its source changes.
+    e.action(Action::Cut(0), v).unwrap();
+    e.wire_hit(1, Hit::Input(2, 0), v).unwrap();
+    assert_eq!(instruction(&e), ("{{shell.out}}", true));
+    assert_eq!(e.graph().edges[0].to, "sink.shell");
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.event(Event::Paste(" > test.txt".into()), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    assert_eq!(instruction(&e), ("{{shell.out}} > test.txt", true));
+    for key in [
+        Key::Char('e'),
+        Key::Char('e'),
+        Key::Tab,
+        Key::Down,
+        Key::Enter,
+        Key::Enter,
+    ] {
+        e.event(Event::Key(key), v).unwrap();
+    }
+    assert_eq!(
+        instruction(&e),
+        ("{{shell.out}} {{shell_2.out}} > test.txt", true)
+    );
+}
+
+#[test]
+fn prompt_variables_keep_the_caret_and_only_offer_wired_local_names() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"shell","command":"echo note"}},
+        {"id":"ask","task":{"kind":"codex","prompt":"Review 🧩","inputs":{"local":"text","empty":"text"}}}
+    ],"edges":[]}));
+    let v = View::new(Size {
+        cols: 22,
+        rows: 9,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    e.wire_hit(0, Hit::Input(1, 1), v).unwrap();
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.event(Event::Key(Key::Left), v).unwrap();
+    e.event(Event::Paste("this ".into()), v).unwrap();
+    e.event(Event::Key(Key::Tab), v).unwrap();
+    let Mode::Menu(menu) = &e.mode else { panic!() };
+    assert_eq!(menu.items.len(), 1);
+    assert_eq!(menu.items[0].1, "{{local.out}}");
+    e.event(Event::Key(Key::Esc), v).unwrap();
+    for point in [(12, 7), (4, 2), (20, 8)] {
+        e.mouse(Mouse::Down, point, v).unwrap();
+        e.mouse(Mouse::Up, point, v).unwrap();
+    }
+    assert_eq!(instruction(&e), ("Review this {{local.out}}🧩", true));
+    e.action(Action::Undo, v).unwrap();
+    assert_eq!(instruction(&e), ("Review 🧩", false));
+}
+
+#[test]
+fn unchanged_legacy_tokens_remain_literal_and_manual_edits_enable_templates() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"shell","command":"echo note"}},
+        {"id":"sink","task":{"kind":"shell","command":"{{source.out}}"}}
+    ],"edges":[]}));
+    let v = screen();
+    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(instruction(&e), ("{{source.out}}", false));
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.event(Event::Paste(" | sort".into()), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(instruction(&e), ("{{source.out}} | sort", true));
+    e.action(Action::Field(Field::Instruction), v).unwrap();
+    e.action(Action::Clear, v).unwrap();
+    e.event(Event::Paste("sort".into()), v).unwrap();
+    e.action(Action::Apply, v).unwrap();
+    assert_eq!(instruction(&e), ("sort", false));
+}

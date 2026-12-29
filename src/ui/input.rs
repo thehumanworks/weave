@@ -29,6 +29,32 @@ impl Input {
         self.replace(self.cursor..self.cursor, &text.replace("\r\n", "\n"));
     }
 
+    // Shell inputs always lead the command, even when the caret is in a filter.
+    pub fn insert_stream(&mut self, token: &str) {
+        let mut tail = self.value.as_str();
+        while let Some((_, rest)) = tail
+            .trim_start()
+            .strip_prefix("{{")
+            .and_then(|s| s.split_once(".out}}"))
+        {
+            tail = rest;
+        }
+        let end = self.value.len() - tail.len();
+        if end > 0 {
+            self.replace(end..end, &format!(" {token}"));
+        } else if let Some(rest) = tail.strip_prefix("cat")
+            && (rest.trim().is_empty() || rest.trim_start().starts_with(['>', '|']))
+        {
+            self.replace(0..3, token);
+        } else if tail.trim().is_empty() {
+            self.replace(0..tail.len(), token);
+        } else if tail.trim_start().starts_with(['>', '|']) {
+            self.replace(0..0, &format!("{token} "));
+        } else {
+            self.replace(0..0, &format!("{token} | "));
+        }
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str) {
         self.column = None;
         self.cursor = range.start + text.len();
@@ -189,6 +215,26 @@ impl<'a> Row<'a> {
 mod tests {
     use super::*;
     use Key::*;
+
+    #[test]
+    fn stream_selection_keeps_redirects_and_filter_text() {
+        for (command, expected) in [
+            ("", "{{a.out}}"),
+            ("cat", "{{a.out}}"),
+            ("cat >> log", "{{a.out}} >> log"),
+            ("> log", "{{a.out}} > log"),
+            ("sort > out", "{{a.out}} | sort > out"),
+            ("{{b.out}} | sort", "{{b.out}} {{a.out}} | sort"),
+            (
+                "{{b.out}} {{a.out}} >> file",
+                "{{b.out}} {{a.out}} {{a.out}} >> file",
+            ),
+        ] {
+            let mut input = Input::new(command.into());
+            input.insert_stream("{{a.out}}");
+            assert_eq!(input.value(), expected);
+        }
+    }
 
     #[test]
     fn edits_whole_clusters_even_when_an_insertion_joins_neighbours() {

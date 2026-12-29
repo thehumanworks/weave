@@ -235,10 +235,17 @@ impl Editor {
     }
 
     fn cancel(&mut self, view: View) {
-        let placing = matches!(self.mode, Mode::Place { .. });
+        let previous = std::mem::take(&mut self.mode);
         self.escape();
-        if placing {
-            self.pick(self.selected, view);
+        match previous {
+            Mode::Place { .. } => self.pick(self.selected, view),
+            Mode::Menu(Menu {
+                instruction: Some(input),
+                ..
+            }) => {
+                self.mode = Mode::Edit(Field::Instruction, input);
+            }
+            _ => (),
         }
     }
 
@@ -283,6 +290,9 @@ impl Editor {
         }
         self.notice("");
         match &mut self.mode {
+            Mode::Edit(Field::Instruction, _) if key == Key::Tab => {
+                self.action(Action::Variables, view)?;
+            }
             Mode::Edit(_, input) => match key {
                 Key::Enter | Key::Ctrl('s') => self.action(Action::Apply, view)?,
                 _ => input.key(key, view.field_width()),
