@@ -261,13 +261,14 @@ def boot(folder, stage, token):
             thread.join(timeout=13)
         print("boot", stage, "exit", proc.returncode, stats, flush=True)
         assert not thread.is_alive() and "error" not in stats and stats["flushes"] > 0
-        if stage < 6:
+        if stage < BOOTS:
             assert terminated and proc.returncode == -9 and stats["canary"]
         else:
             assert success and proc.returncode == 0
         return token
 
 
+BOOTS = 8
 print("weave SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
 build()
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="weave-crash-vm-disk-") as tmp:
@@ -290,6 +291,6 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="weave-crash-vm-disk-") as t
         check=True,
     )
     token = "start"
-    for stage in range(1, 7):
+    for stage in range(1, BOOTS + 1):
         token = boot(folder, stage, token)
 print("PASS")

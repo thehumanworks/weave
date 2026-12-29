@@ -1,5 +1,6 @@
 """Guest-only checks. The host kills QEMU after receiving a CUT line."""
 
+from contextlib import closing
 import hashlib
 import json
 import mmap
@@ -74,6 +75,83 @@ def integrity():
     print("SQLite integrity and foreign keys OK")
 
 
+def media_crash():
+    # Neither the original source nor the workflow below will survive a boot.
+    # All durable data must come from the file outputs and saved run.
+    global run
+    source = Path("/tmp/clip")
+    flow = Path("/tmp/movie.json")
+    first, final = Path("export.bin"), Path("copy.bin")
+    payload = bytes(range(256)) * 8193
+    if stage == 6:
+        source.write_bytes(payload)
+        flow.write_text(json.dumps({
+            "version": 1,
+            "nodes": [
+                {"id": "read", "task": {"kind": "file_input", "format": "video", "path": str(source)}},
+                {"id": "export", "task": {"kind": "file_output", "format": "video", "path": str(first)}},
+                {"id": "copy", "task": {"kind": "file_output", "format": "video", "path": str(final)}},
+            ],
+            "edges": [
+                {"from": "read.out", "to": "export.in"},
+                {"from": "export.out", "to": "copy.in"},
+            ],
+        }))
+        # As in tests/recovery.py, force a deferred constraint to reject just
+        # the success acknowledgement after the filesystem publication.
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript("""
+                CREATE TABLE fault(id TEXT REFERENCES runs(run_id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER reject AFTER INSERT ON events
+                WHEN NEW.step='export' AND json_extract(NEW.record,'$.status')='succeeded'
+                BEGIN INSERT INTO fault VALUES ('absent'); END;
+            """)
+            result = cli("run", str(flow), code=2)
+            assert "foreign key" in result["error"].lower()
+            assert first.read_bytes() == payload and not final.exists()
+            # Avoid reopening SQLite before the cut. Another connection
+            # could checkpoint the WAL and flush the underlying volume.
+            run = ""
+            print("media file published, SQLite acknowledgement rejected")
+            cut()
+
+    assert stage in (7, 8)
+    assert not source.exists() and not flow.exists()
+    assert first.read_bytes() == payload
+    (summary,) = cli("runs", str(flow))
+    run = summary["run_id"]
+    assert not previous_run or run == previous_run
+    saved = cli("show", run)
+    assert saved["nodes"]["read"]["status"] == "succeeded"
+    snapshot = saved["nodes"]["read"]["output"]
+    private = db.parent / f"{run}.media"
+    assert (private / snapshot["id"]).read_bytes() == payload
+    print("media export and private snapshot survived", len(payload), "bytes")
+    integrity()
+    if stage == 7:
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript("DROP TRIGGER reject; DROP TABLE fault;")
+        assert saved["nodes"]["export"]["status"] == "unknown"
+        assert saved["nodes"]["copy"]["status"] == "pending"
+        assert not final.exists()
+        assert not cli("retry", run, "--all", code=2)["success"]
+        cli("resolve", run, "export", "--revision", str(saved["revision"]), "--output", str(first))
+        final.write_bytes(b"peer")
+        refused = cli("resume", run, code=1)
+        assert refused["nodes"]["copy"]["status"] == "failed"
+        assert final.read_bytes() == b"peer"
+        final.unlink()
+        assert cli("retry", run, "--from", "copy")["success"]
+        assert final.read_bytes() == payload
+        print("media resolved publication, refused overwrite and retried writer")
+        cut()
+    assert saved["success"] and final.read_bytes() == payload
+    assert [saved["nodes"][key]["attempt"] for key in ("read", "export", "copy")] == [1, 1, 2]
+    cli("forget", run)
+    assert not private.exists() and first.read_bytes() == final.read_bytes() == payload
+    print("media both exports and attempts 1/1/2 verified, private snapshot forgotten")
+
+
 if stage == 1:
     canary.write_bytes(b"BASELINE" * 512)
     graph.write_text(
@@ -133,6 +211,9 @@ if stage == 2:
     interrupt(["run", str(graph)], use_observed, b"42")
 
 assert db.is_file()
+if stage >= 7:
+    media_crash()
+    raise SystemExit(0)
 if stage in (3, 5):
     wal_size = Path(str(db) + "-wal").stat().st_size
     assert wal_size > 32
@@ -195,3 +276,4 @@ if stage == 4:
 assert stage == 6 and saved["status"] == "rolled_back"
 assert all(saved["rollback"][step]["status"] == "succeeded" for step in ("make", "use"))
 print("verified rolled back run and both compensations")
+media_crash()
