@@ -2093,6 +2093,7 @@ dependencies = [
  "proptest",
  "reqwest",
  "rusqlite",
+ "rustix",
  "schemars",
  "secret-service",
  "security-framework",
