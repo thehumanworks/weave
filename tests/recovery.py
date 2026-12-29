@@ -358,7 +358,14 @@ def lost_media_result(decision):
     resolve = ("resolve", run, "save", "--revision", str(saved["revision"]))
     if decision == "--output":
         cli(*resolve, "--output", "missing", code=2)
+        # Neither a stale destination nor a same-size alternative can stand
+        # in for the value known to have reached the native writer.
+        cli(*resolve, "--output", dest, code=2)
+        Path("wrong").write_bytes(payload[:-1] + b"!")
+        cli(*resolve, "--output", "wrong", code=2)
+        assert cli("show", run) == saved
         resolved = cli(*resolve, "--output", proof)
+        assert resolved["nodes"]["save"]["output"] == saved["nodes"]["read"]["output"]
         assert resolved["nodes"]["save"]["output"]["bytes"] == len(payload)
     else:
         resolved = cli(*resolve, "--failed")

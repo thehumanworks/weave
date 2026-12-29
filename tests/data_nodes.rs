@@ -271,3 +271,21 @@ fn invalid_connections_prevent_independent_side_effects() {
         assert!(!dir.join("alarm").exists(), "{task}");
     }
 }
+
+#[test]
+fn a_rolled_back_result_is_not_sent_to_the_next_pipeline_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    flow(
+        dir,
+        json!({"version":1,"on_failure":"rollback","nodes":[
+        {"id":"msg","task":{"kind":"text_input","value":"stale"}},
+        {"id":"save","task":{"kind":"text_output","path":"out","compensate":"cat > undo && rm out"}},
+        {"id":"fail","task":{"kind":"shell","command":"exit 1"}}
+    ],"edges":[{"from":"msg.out","to":"save.in"}]}),
+    );
+    let failed = cli(dir, &["run", "flow.json"], 1);
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(dir.join("undo")).unwrap(), b"stale");
+    assert!(!dir.join("out").exists());
+}

@@ -2,6 +2,7 @@
 //! or a private artifact identifier, never a mutable user-supplied pathname.
 use std::{
     borrow::Cow,
+    fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     sync::{
@@ -137,16 +138,40 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    fn copy(&self, mut input: impl Read, mut output: impl Write) -> Result<()> {
+    fn chunks(
+        &self,
+        mut input: impl Read,
+        mut accept: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        let mut bytes = 0;
         let mut buf = [0; CHUNK];
         loop {
             self.ready()?;
             let count = input.read(&mut buf)?;
             if count == 0 {
-                return self.ready();
+                self.ready()?;
+                return Ok(bytes);
             }
-            output.write_all(&buf[..count])?;
+            self.ready()?;
+            accept(&buf[..count])?;
+            bytes += count as u64;
         }
+    }
+
+    // A rename may change what the path points to. An open descriptor pins
+    // the original file. Reject observed in-place changes instead of treating
+    // a truncation as end-of-file or chasing an indefinitely growing input.
+    fn capture(&self, source: &File, accept: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let before = source.metadata()?;
+        let count = self.chunks(source.take(before.len().saturating_add(1)), accept)?;
+        let after = source.metadata()?;
+        ensure!(
+            count == before.len()
+                && before.len() == after.len()
+                && before.modified()? == after.modified()?,
+            "file changed during read. Retry with a stable file"
+        );
+        Ok(())
     }
 
     pub fn read(&self, path: &Path, format: DataType) -> Result<Value> {
@@ -154,25 +179,76 @@ impl<'a> Transfer<'a> {
         let source = storage::open_input(path)?;
         if format.is_media() {
             let mut snapshot = self.store.create()?;
-            self.copy(source, &mut snapshot)?;
-            Ok(Value::Media(self.store.finish(snapshot, format)?))
+            self.capture(&source, |chunk| Ok(snapshot.write_all(chunk)?))?;
+            let media = self.store.finish(snapshot, format)?;
+            self.ready()?;
+            Ok(Value::Media(media))
         } else {
-            let mut bytes = Vec::new();
-            self.copy(source.take(STDOUT_LIMIT as u64 + 1), &mut bytes)?;
             ensure!(
-                bytes.len() <= STDOUT_LIMIT,
+                source.metadata()?.len() <= STDOUT_LIMIT as u64,
                 "text or JSON file exceeds 1 MiB"
             );
+            let mut bytes = Vec::new();
+            self.capture(&source, |chunk| {
+                ensure!(
+                    bytes.len() + chunk.len() <= STDOUT_LIMIT,
+                    "text or JSON file exceeds 1 MiB"
+                );
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })?;
             Ok(String::from_utf8(bytes)
                 .context("expected a UTF-8 file")?
                 .into())
         }
     }
 
+    /// A writer's result is its committed input. An operator supplies evidence,
+    /// never a replacement value or a second independently stored copy.
+    pub fn confirm(&self, path: &Path, expected: &Value) -> Result<()> {
+        let proof = storage::open_input(path)?;
+        let mut original = expected.reader(self.store)?;
+        let mut buffer = [0; CHUNK];
+        let mismatch = "evidence differs from the expected value";
+        self.capture(&proof, |bytes| {
+            let compare = &mut buffer[..bytes.len()];
+            original.read_exact(compare).context(mismatch)?;
+            ensure!(bytes == compare, mismatch);
+            Ok(())
+        })?;
+        ensure!(original.fill_buf()?.is_empty(), mismatch);
+        Ok(())
+    }
+
     pub fn write(&self, path: &Path, overwrite: bool, value: &Value) -> Result<()> {
         self.ready()?;
         let reader = value.reader(self.store)?;
-        storage::publish(path, overwrite, |file| self.copy(reader, file))
-            .with_context(|| format!("writing {}", path.display()))
+        storage::publish(path, overwrite, |file| {
+            self.chunks(reader, |chunk| Ok(file.write_all(chunk)?))?;
+            Ok(())
+        })
+        .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::FileInput;
+
+    #[test]
+    fn truncating_an_input_cannot_publish_its_prefix() -> Result<()> {
+        let file = tempfile::tempfile()?;
+        file.set_len((3 * CHUNK) as u64)?;
+        let task = Primitive::FileInput(FileInput {
+            path: "x".into(),
+            format: DataType::Video,
+            timeout_ms: None,
+        });
+        let cancel = AtomicBool::new(false);
+        let transfer = Transfer::new(&Store::NoMedia, &task, &cancel);
+        let result = transfer.capture(&file, |_| Ok(file.set_len(10)?));
+        assert!(result.unwrap_err().to_string().contains("changed"));
+        Ok(())
     }
 }

@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     adapter::{self, Invocation},
     engine::{Record, Report, Run, State, Update},
-    model::{OnFailure, Workflow},
+    model::{OnFailure, Primitive, Workflow},
     plan::Plan,
+    value::{Transfer, Value},
 };
 use journal::Journal;
 pub use journal::{forget, history, list, show};
@@ -647,10 +648,28 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
         data.records[i].state = match decision {
             Resolution::Failed => failed(),
             Resolution::Output(path) => {
-                let task = &data.plan.steps[i].task;
-                let output =
-                    crate::value::Transfer::new(&journal.store(), task, &AtomicBool::new(false))
-                        .read(&path, task.output())?;
+                let step = &data.plan.steps[i];
+                let task = &step.task;
+                let store = journal.store();
+                let cancel = AtomicBool::new(false);
+                let transfer = Transfer::new(&store, task, &cancel);
+                let output = if task.is_writer() {
+                    let source = data.records[step.inputs["in"]]
+                        .state
+                        .value()
+                        .context("writer has no committed input")?;
+                    transfer.confirm(&path, source)?;
+                    source.clone()
+                } else if matches!(
+                    task,
+                    Primitive::TextInput { .. } | Primitive::JsonInput { .. }
+                ) {
+                    let literal = Value::from(task.instruction());
+                    transfer.confirm(&path, &literal)?;
+                    literal
+                } else {
+                    transfer.read(&path, task.output())?
+                };
                 adapter::check_output(task, &output)?;
                 State::Succeeded { output }
             }

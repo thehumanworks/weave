@@ -295,6 +295,9 @@ fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
 fn results(report: &Report) -> Result<()> {
     if report.results.is_empty() {
         outputs(&report.nodes, "");
+    } else if !report.success && !io::stdout().is_terminal() {
+        // Do not send a partial or already compensated result down a pipe.
+        return Ok(());
     } else if report.results.len() == 1 && !io::stdout().is_terminal() {
         // Enable byte-exact shell pipelines. Never emit raw controls to a TTY.
         if let Some(text) = report.nodes[&report.results[0]].state.output() {
