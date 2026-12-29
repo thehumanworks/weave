@@ -4,38 +4,92 @@ use weave::pixels::{Card, Wire};
 
 type Point = (i32, i32);
 
-pub fn route(from: Point, to: Point, cards: &[Card]) -> Vec<Point> {
-    let (x, y) = from;
-    let (u, v) = to;
-    let gap = u.saturating_sub(x);
-    if gap == 1 && y == v {
-        return vec![from, to];
+#[derive(Default)]
+pub struct Router {
+    columns: BTreeMap<i32, Vec<Leg>>,
+}
+
+struct Leg {
+    source: Point,
+    top: i32,
+    bottom: i32,
+}
+
+fn verticals(path: &[Point]) -> impl Iterator<Item = (i32, Leg)> + '_ {
+    path.windows(2).filter_map(|pair| {
+        let ((x, y), (u, v)) = (pair[0], pair[1]);
+        (x == u && y != v).then(|| {
+            (
+                x,
+                Leg {
+                    source: path[0],
+                    top: y.min(v),
+                    bottom: y.max(v),
+                },
+            )
+        })
+    })
+}
+
+impl Router {
+    pub fn route(&mut self, from: Point, to: Point, cards: &[Card]) -> Vec<Point> {
+        let path = self.path(from, to, cards);
+        for (x, leg) in verticals(&path) {
+            self.columns.entry(x).or_default().push(leg);
+        }
+        path
     }
-    // A fixed first bend keeps fan-out on a shared trunk. Retry with
-    // shorter stubs if a moved card obstructs either end.
-    let reach = if gap >= 2 { 3.min(gap / 2) } else { 3 };
-    for offset in (1..=reach).rev() {
-        let a = x.saturating_add(offset);
-        let b = u.saturating_sub(offset);
-        if let Some(row) = corridor(from, to, a, b, cards) {
+
+    fn path(&self, from: Point, to: Point, cards: &[Card]) -> Vec<Point> {
+        let (x, y) = from;
+        let (u, v) = to;
+        let gap = u.saturating_sub(x);
+        if gap == 1 && y == v {
+            return vec![from, to];
+        }
+        // Keep fan-out on a common trunk. Try shorter stubs if obstructed
+        // or if a different output would look connected to this one.
+        let reach = if gap >= 2 { 3.min(gap / 2) } else { 3 };
+        let mut fallback = None;
+        for offset in (1..=reach).rev() {
+            let a = x.saturating_add(offset);
+            let b = u.saturating_sub(offset);
+            let Some(row) = corridor(from, to, a, b, cards) else {
+                continue;
+            };
             if y == v && row == y {
                 return vec![from, to];
             }
-            if row == v || row == y || a == b {
+            let path = if row == v || row == y || a == b {
                 let trunk = if row == y { b } else { a };
-                return vec![from, (trunk, y), (trunk, v), to];
+                vec![from, (trunk, y), (trunk, v), to]
+            } else {
+                vec![from, (a, y), (a, row), (b, row), (b, v), to]
+            };
+            let shared = verticals(&path).any(|(col, leg)| {
+                self.columns.get(&col).is_some_and(|others| {
+                    others
+                        .iter()
+                        .any(|o| o.source != from && o.top <= leg.bottom && leg.top <= o.bottom)
+                })
+            });
+            if !shared {
+                return path;
             }
-            return vec![from, (a, y), (a, row), (b, row), (b, v), to];
+            fallback.get_or_insert(path);
         }
+        if let Some(path) = fallback {
+            return path;
+        }
+        // Overlapping cards can leave no clear exit. Keep the wire behind them.
+        let a = x.saturating_add(reach);
+        if gap >= 2 {
+            return vec![from, (a, y), (a, v), to];
+        }
+        let b = u.saturating_sub(reach);
+        let row = y.min(v).saturating_sub(3);
+        vec![from, (a, y), (a, row), (b, row), (b, v), to]
     }
-    // Overlapping cards can leave no clear exit. Keep the wire behind them.
-    let a = x.saturating_add(reach);
-    if gap >= 2 {
-        return vec![from, (a, y), (a, v), to];
-    }
-    let b = u.saturating_sub(reach);
-    let row = y.min(v).saturating_sub(3);
-    vec![from, (a, y), (a, row), (b, row), (b, v), to]
 }
 
 // Each obstacle rules out rows for the horizontal crossing. On a vertical
@@ -155,7 +209,7 @@ mod tests {
             ..Card::default()
         });
         for (from, to) in [((-15, 0), (20, 0)), ((25, 0), (-20, 0))] {
-            let path = route(from, to, &cards);
+            let path = Router::default().route(from, to, &cards);
             assert_eq!((path[0], path[5]), (from, to));
             assert!(path[1].0 > from.0 && path[4].0 < to.0);
             assert_eq!(path[2].1.abs(), 3);
@@ -167,8 +221,9 @@ mod tests {
 
     #[test]
     fn shared_trunk_keeps_junction_and_arrows() {
+        let mut router = Router::default();
         let branches = [0, 4].map(|y| Wire {
-            points: route((0, 2), (6, y), &[]),
+            points: router.route((0, 2), (6, y), &[]),
             color: 42,
         });
         let cells = lines(&branches, 7, 5);

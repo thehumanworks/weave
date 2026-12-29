@@ -167,12 +167,13 @@ impl Editor {
             card(node, node.position.unwrap(), true);
             nodes.push(node);
         }
+        let mut router = routes::Router::default();
         for edge in &self.graph().edges {
             let a = sources[&edge.from];
             let b = targets[&edge.to];
             let selected = self.selected().is_ok_and(|n| edge.touches(&n.id));
             scene.wires.push(Wire {
-                points: routes::route(a, b, &scene.cards),
+                points: router.route(a, b, &scene.cards),
                 color: if selected { MINT } else { MUTED },
             });
         }
@@ -184,7 +185,7 @@ impl Editor {
             let a = sources[&format!("{}.out", self.graph().nodes[from].id)];
             let b = (tip.0 - self.camera.x, tip.1 - self.camera.y);
             scene.wires.push(Wire {
-                points: routes::route(a, b, &scene.cards),
+                points: router.route(a, b, &scene.cards),
                 color: MINT,
             });
         }

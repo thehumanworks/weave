@@ -101,3 +101,19 @@ fn cancelled_taps_do_not_commit_pending_placements_or_wires() {
     e.mouse(Mouse::Up, (20, 10), v).unwrap();
     assert!(e.dirty());
 }
+
+#[test]
+fn two_reviewers_do_not_share_a_vertical_line_into_a_join() {
+    let e = editor(json!({"version":1,"nodes":[
+        {"id":"low","task":{"kind":"shell","command":"true"},"position":{"x":7,"y":8}},
+        {"id":"high","task":{"kind":"shell","command":"true"},"position":{"x":30,"y":1}},
+        {"id":"join","task":{"kind":"shell","command":"cat","inputs":{"a":"text","b":"text"}},"position":{"x":57,"y":3}}
+    ],"edges":[{"from":"low.out","to":"join.a"},{"from":"high.out","to":"join.b"}]}));
+    let (scene, _) = e.scene();
+    let [low, high] = &scene.wires[..] else {
+        panic!()
+    };
+    assert_eq!(low.points.last(), Some(&(57, 5)));
+    assert_eq!(high.points.last(), Some(&(57, 7)));
+    assert_ne!(low.points[1].0, high.points[1].0);
+}
