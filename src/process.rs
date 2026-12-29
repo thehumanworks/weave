@@ -1,6 +1,6 @@
 //! One worker services all three pipes. No reader or writer thread can outlive a run.
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -23,8 +23,8 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub struct Outcome {
-    pub stdout: Result<String, String>,
+pub struct Outcome<T = String> {
+    pub stdout: Result<T, String>,
     pub stderr: String,
 }
 
@@ -33,13 +33,36 @@ pub struct Outcome {
 /// A command must wait for any descendants that inherit its output pipes.
 pub fn run(
     command: &mut Command,
-    input: &[u8],
+    mut input: &[u8],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_chunk: impl FnMut(Stream, &[u8]),
+) -> Outcome {
+    stream(command, &mut input, None, timeout, cancel, on_chunk)
+}
+
+/// Like [`run`], with streamed stdin. If supplied, the binary sink receives all
+/// stdout in place of previews, diagnostics and text capture. Success returns
+/// empty text. Discard the sink on failure as it may contain partial output.
+/// Both endpoints run on the polling worker and must make progress promptly.
+pub fn stream(
+    command: &mut Command,
+    input: &mut dyn BufRead,
+    binary_stdout: Option<&mut dyn Write>,
     timeout: Duration,
     cancel: &AtomicBool,
     on_chunk: impl FnMut(Stream, &[u8]),
 ) -> Outcome {
     let mut tail = VecDeque::new();
-    let stdout = execute(command, input, timeout, cancel, on_chunk, &mut tail);
+    let stdout = execute(
+        command,
+        input,
+        binary_stdout,
+        timeout,
+        cancel,
+        on_chunk,
+        &mut tail,
+    );
     Outcome {
         stdout: stdout.map_err(|error| format!("{error:#}")),
         stderr: diagnostic_tail(tail.make_contiguous(), STDERR_LIMIT),
@@ -89,7 +112,8 @@ impl Drop for Group {
 
 fn execute(
     command: &mut Command,
-    mut input: &[u8],
+    input: &mut dyn BufRead,
+    mut binary_stdout: Option<&mut dyn Write>,
     timeout: Duration,
     cancel: &AtomicBool,
     mut on_chunk: impl FnMut(Stream, &[u8]),
@@ -129,16 +153,29 @@ fn execute(
     let mut streams: [(&mut dyn Read, Stream); 2] = [(out, Stream::Stdout), (err, Stream::Stderr)];
     let mut stdout = Vec::new();
     let mut buf = [0; STDERR_LIMIT];
+    let mut input_complete = false;
     let mut exited = None;
     let mut exit_delay = Duration::from_micros(250);
     loop {
         if exited.is_none() {
             exited = observe_exit(pid)?;
         }
+        // Probe for EOF even if the child exited just after our last write.
+        // Closing stdin on EPIPE leaves any unwritten bytes unconsumed.
+        let pending = child.stdin.as_ref().map(|_| input.fill_buf());
         // Publication requires observing the exit and EOF before the deadline.
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         let left = timeout.saturating_sub(start.elapsed());
         ensure!(!left.is_zero(), "timed out after {timeout:?}");
+        let pending = match pending {
+            Some(Ok(bytes)) => {
+                input_complete = bytes.is_empty();
+                &bytes[..bytes.len().min(buf.len())]
+            }
+            Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Some(Err(e)) => return Err(e).context("reading stdin source"),
+            None => &[],
+        };
         let drained = pipes[1].fd < 0 && pipes[2].fd < 0;
         if let Some((when, ok)) = exited
             && (drained || when.elapsed() >= DRAIN_GRACE)
@@ -155,15 +192,12 @@ fn execute(
                 bail!("{status}");
             }
             ensure!(drained, "descendant kept an output pipe open after exit");
-            ensure!(
-                input.is_empty(),
-                "stdin closed before all input was written"
-            );
+            ensure!(input_complete, "stdin closed before all input was written");
             let value = String::from_utf8(stdout).context("invalid UTF-8 on stdout")?;
             group.reap(false)?;
             return Ok(value);
         }
-        if input.is_empty() || exited.is_some() {
+        if input_complete || exited.is_some() {
             child.stdin.take();
             pipes[0].fd = -1;
         }
@@ -187,9 +221,9 @@ fn execute(
         if pipes[0].revents != 0
             && let Some(writer) = &mut child.stdin
         {
-            match writer.write(input) {
+            match writer.write(pending) {
                 Ok(0) => bail!("no progress writing stdin"),
-                Ok(n) => input = &input[n..],
+                Ok(n) => input.consume(n),
                 Err(e) if retry(&e) => (),
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                     child.stdin.take();
@@ -202,8 +236,12 @@ fn execute(
             if fd.revents == 0 {
                 continue;
             }
+            let sink = binary_stdout.as_mut().filter(|_| *stream == Stream::Stdout);
             let n = match reader.read(&mut buf) {
                 Ok(0) => {
+                    if let Some(sink) = sink {
+                        sink.flush().context("flushing binary stdout")?;
+                    }
                     fd.fd = -1;
                     continue;
                 }
@@ -212,6 +250,10 @@ fn execute(
                 Err(e) => return Err(e).context("reading command output"),
             };
             let bytes = &buf[..n];
+            if let Some(sink) = sink {
+                sink.write_all(bytes).context("writing binary stdout")?;
+                continue;
+            }
             on_chunk(*stream, bytes);
             match stream {
                 Stream::Stdout => {
