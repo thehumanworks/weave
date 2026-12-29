@@ -79,6 +79,7 @@ fn linked_nodes(links: &Links) -> Workflow {
         let id = format!("n{to}");
         let mut shell = Shell {
             command: "cat".into(),
+            template: false,
             compensate: None,
             inputs: Default::default(),
             output: DataType::Json,

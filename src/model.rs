@@ -246,8 +246,12 @@ pub enum Primitive {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Shell {
-    /// Source passed verbatim to /bin/sh -c. Data always travels over stdin.
+    /// Shell command. A stream template starts with {{port.out}}. Data travels over stdin.
     pub command: String,
+    /// Enable leading {{port.out}} stream selection for this command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub template: bool,
     /// Shell command for rollback. Receives this step's successful output on stdin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
@@ -268,6 +272,10 @@ pub struct Shell {
 pub struct Agent {
     /// Instruction sent with the named inputs to a fresh non-interactive session.
     pub prompt: String,
+    /// Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub template: bool,
     /// Shell command for rollback. Receives this step's successful output on stdin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_COMMAND_BYTES))]
@@ -283,6 +291,38 @@ pub struct Agent {
 }
 
 impl Primitive {
+    pub fn is_template(&self) -> bool {
+        match self {
+            Self::Shell(s) => s.template,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.template,
+        }
+    }
+
+    /// The local name is the receiving port, even after a rewire or a rename.
+    pub fn reference(port: &str) -> String {
+        format!("{{{{{port}.out}}}}")
+    }
+
+    /// Editing an instruction is the only implicit opt-in. Simply opening an old
+    /// command containing literal braces must not change how it executes.
+    pub fn edit_instruction(&mut self, value: &str) {
+        if value == self.instruction() {
+            return;
+        }
+        let template = value.contains("{{")
+            && (value.contains(".out") || self.is_template() && !value.contains("}}"));
+        match self {
+            Self::Shell(s) => {
+                s.command = value.to_owned();
+                s.template = template;
+            }
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => {
+                a.prompt = value.to_owned();
+                a.template = template;
+            }
+        }
+    }
+
     pub fn model(&self) -> Option<&str> {
         match self {
             Self::Shell(_) => None,

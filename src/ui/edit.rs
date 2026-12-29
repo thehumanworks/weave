@@ -562,6 +562,7 @@ impl Editor {
             model: None,
             inputs: Ports::new(),
             timeout_ms: None,
+            template: false,
             compensate: None,
         };
         let task = if let Some(name) = kind.strip_prefix('@') {
@@ -589,6 +590,7 @@ impl Editor {
                     inputs: Ports::new(),
                     output: DataType::Text,
                     timeout_ms: None,
+                    template: false,
                     compensate: None,
                 }),
             })
