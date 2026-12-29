@@ -50,6 +50,7 @@ fn pos(x: i32, y: i32) -> Position {
 enum Mode {
     #[default]
     Canvas,
+    Pan,
     Place {
         node: Node,
         moving: bool,
@@ -346,6 +347,10 @@ impl Editor {
                 Key::Char('q') => self.cancel(view),
                 _ => self.pan_key(key),
             },
+            Mode::Pan => match key {
+                Key::Enter | Key::Char('p' | 'q') => self.escape(),
+                _ => self.pan_key(key),
+            },
             Mode::Canvas => {
                 if let Some((dx, dy)) = arrow(key) {
                     let p = self.selected()?.position.unwrap();
@@ -382,20 +387,38 @@ impl Editor {
             Key::Char('j') => (0, 2),
             _ => arrow(key).unwrap_or_default(),
         };
+        self.pan(dx, dy);
+    }
+
+    fn pan(&mut self, dx: i32, dy: i32) {
         self.camera = pos(self.camera.x + dx, self.camera.y + dy);
     }
 
     fn mouse(&mut self, button: Mouse, screen: Point, view: View) -> Result<()> {
         let (x, y) = screen;
         let world = (x + self.camera.x, y - view.y + self.camera.y);
-        if matches!(button, Mouse::ScrollDown | Mouse::ScrollUp) {
-            let down = button == Mouse::ScrollDown;
+        let wheel = match button {
+            Mouse::ScrollUp => Some((0, -1)),
+            Mouse::ScrollDown => Some((0, 1)),
+            Mouse::ScrollLeft => Some((-1, 0)),
+            Mouse::ScrollRight => Some((1, 0)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = wheel {
+            // Scrolling changes the target under a stationary finger.
+            self.grab = None;
             match &mut self.mode {
-                Mode::Menu(m) => m.shift(if down { 1 } else { -1 }),
+                Mode::Menu(m) => m.shift(dy as isize),
                 Mode::Help(_) | Mode::Inspect | Mode::Review(_) => {
-                    self.scroll = self.scroll.saturating_add_signed(if down { 3 } else { -3 })
+                    self.scroll = self.scroll.saturating_add_signed(3 * dy as isize)
                 }
-                _ => self.camera = pos(self.camera.x, self.camera.y + if down { 3 } else { -3 }),
+                Mode::Canvas | Mode::Pan | Mode::Place { .. } | Mode::Wire { .. } => {
+                    if let Mode::Wire { tip, .. } = &mut self.mode {
+                        *tip = None;
+                    }
+                    self.pan(4 * dx, 3 * dy);
+                }
+                _ => (),
             }
             return Ok(());
         }
@@ -446,6 +469,12 @@ impl Editor {
                                 camera: self.camera,
                             });
                         }
+                    }
+                    Mode::Pan => {
+                        self.grab = Some(Grab::Pan {
+                            at: screen,
+                            camera: self.camera,
+                        });
                     }
                     Mode::Canvas => {
                         if let Some(hit) = self.hit(world) {

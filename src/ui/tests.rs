@@ -546,3 +546,48 @@ fn writer_presets_can_be_detached_and_retargeted_before_validation() {
     assert!(!p.overwrite());
     e.graph().validate().unwrap();
 }
+
+#[test]
+fn pan_focus_and_jump_are_view_only_and_bad_numbers_leave_selection_unchanged() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"last","task":{"kind":"shell","command":"true"},"position":{"x":5,"y":20}},
+        {"id":"first","task":{"kind":"shell","command":"true"},"position":{"x":80,"y":-30}}
+    ],"edges":[]}));
+    let v = screen();
+    keys(&mut e, "#2\n");
+    assert_eq!(e.selected, 1);
+    let focused = e.camera;
+    assert_eq!(focused, pos(72, -35));
+    e.mouse(Mouse::ScrollLeft, (0, 2), v).unwrap();
+    e.mouse(Mouse::ScrollDown, (0, 2), v).unwrap();
+    assert_eq!(e.camera, pos(68, -32));
+    keys(&mut e, "F");
+    assert_eq!(e.camera, focused);
+    for value in ["0", "3", "-1", "18446744073709551616"] {
+        keys(&mut e, "#");
+        e.event(Event::Paste(value.into()), v).unwrap();
+        assert!(e.event(Event::Key(Key::Enter), v).is_err());
+        assert_eq!(e.selected, 1);
+        assert_eq!(e.camera, focused);
+        e.cancel(v);
+    }
+    let v = View::new(Size {
+        cols: 22,
+        rows: 9,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    e.action(Action::Pan, v).unwrap();
+    for (x, y) in [(21, 8), (10, 7), (1, 7)] {
+        e.mouse(Mouse::Down, (x, y), v).unwrap();
+        e.mouse(Mouse::Up, (x, y), v).unwrap();
+    }
+    assert_eq!(e.camera, pos(76, -37));
+    assert!(matches!(e.mode, Mode::Canvas));
+    // A wheel gesture while pressing a button cancels the pending tap.
+    e.mouse(Mouse::Down, (1, 7), v).unwrap();
+    e.mouse(Mouse::ScrollRight, (1, 7), v).unwrap();
+    e.mouse(Mouse::Up, (1, 7), v).unwrap();
+    assert!(matches!(e.mode, Mode::Canvas));
+    assert!(!e.dirty() && e.undo.is_empty());
+}

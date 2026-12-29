@@ -105,3 +105,20 @@ fn an_old_escape_still_accepts_queued_bytes_until_input_goes_idle() {
         [Event::Key(Key::PageDown), Event::Key(Key::Esc)]
     );
 }
+
+#[test]
+fn horizontal_and_shift_wheels_leave_ordinary_drag_modifiers_alone() {
+    let mut input = Input::default();
+    input.feed(b"\x1b[<66;1;1M\x1b[<67;1;1M\x1b[<68;1;1M\x1b[<69;1;1M\x1b[<36;1;1M");
+    assert_eq!(
+        input.events,
+        [
+            Mouse::ScrollLeft,
+            Mouse::ScrollRight,
+            Mouse::ScrollLeft,
+            Mouse::ScrollRight,
+            Mouse::Drag
+        ]
+        .map(|m| Event::Mouse(m, 0, 0))
+    );
+}

@@ -27,6 +27,7 @@ pub(super) enum Field {
     Inputs,
     Preset,
     Package(BTreeSet<String>),
+    Jump,
     SaveAs,
 }
 
@@ -54,6 +55,7 @@ impl Field {
             Self::Inputs => "Inputs · JSON name/type map",
             Self::Package(_) => "Name this reusable subgraph",
             Self::Preset => "Name this reusable preset",
+            Self::Jump => "Jump to node number",
             Self::SaveAs => "Save a copy · new path",
         }
     }
@@ -96,6 +98,9 @@ pub(super) enum Action {
     Scroll(isize),
     Page(isize),
     Center,
+    Focus,
+    Pan,
+    PanBy(i32, i32),
     ToggleRenderer,
     Back,
     Save,
@@ -136,6 +141,9 @@ impl Action {
             Key::Char('o') => Reload,
             Key::Char('z') | Key::Ctrl('z') => Undo,
             Key::Char('y') | Key::Ctrl('y') => Redo,
+            Key::Char('F') => Focus,
+            Key::Char('p') => Pan,
+            Key::Char('#') => Field(edit::Field::Jump),
             Key::Char('f') => Center,
             Key::Char('t') => ToggleRenderer,
             Key::Char(' ') => Menu,
@@ -337,7 +345,8 @@ impl Editor {
             }
             Select(i) => {
                 self.escape();
-                self.pick(i, view);
+                self.selected = i;
+                self.focus(view);
             }
             Wire => {
                 self.selected()?;
@@ -439,7 +448,7 @@ impl Editor {
                     input.key(Key::Ctrl('u'), 1);
                 }
             }
-            Apply => self.apply()?,
+            Apply => self.apply(view)?,
             Format => {
                 let current = self.draft.outputs[&self.selected()?.id];
                 let mut m = edit::Menu::new("Format");
@@ -520,6 +529,13 @@ impl Editor {
                 }
             }
             Back => self.cancel(view),
+            Pan => self.mode = Mode::Pan,
+            PanBy(dx, dy) => self.pan(dx, dy),
+            Focus => {
+                self.selected()?;
+                self.escape();
+                self.focus(view);
+            }
             Center => {
                 self.escape();
                 self.fit(view);
@@ -634,6 +650,8 @@ impl Editor {
             m.add('d', "Delete node", Delete);
             m.add('n', "Find a node", Nodes);
             m.add('w', "Wire output", Wire);
+            m.add('#', "Jump by number", Field(edit::Field::Jump));
+            m.add('F', "Focus selected", Focus);
         }
         m.add(
             'b',
@@ -646,6 +664,7 @@ impl Editor {
         m.add('z', "Undo", Undo);
         m.add('y', "Redo", Redo);
         m.add('v', "Validate", Validate);
+        m.add('p', "Pan canvas", Pan);
         m.add('f', "Frame workflow", Center);
         if self.renderer != Renderer::TextOnly {
             m.add('t', "Switch text / Kitty", ToggleRenderer);
@@ -1061,6 +1080,7 @@ impl Editor {
         } else {
             let node = self.selected()?;
             match (&node.task, &field) {
+                (_, Jump) => String::new(),
                 (_, Id) => node.id.clone(),
                 (_, Preset | Package(_)) => {
                     let suffix = if matches!(field, Preset) {
@@ -1091,12 +1111,18 @@ impl Editor {
         Ok(())
     }
 
-    fn apply(&mut self) -> Result<()> {
+    fn apply(&mut self, view: View) -> Result<()> {
         use Field::*;
         let Mode::Edit(field, input) = &self.mode else {
             return Ok(());
         };
         let value = input.value();
+        if matches!(field, Jump) {
+            let count = self.graph().nodes.len();
+            let n = value.trim().parse::<usize>().unwrap_or(0);
+            ensure!((1..=count).contains(&n), "Choose 1 through {count}");
+            return self.action(Action::Select(n - 1), view);
+        }
         if let Resolve { step, check } = field {
             let resolution = match value {
                 "failed" if *check != Check::FailedHook => recovery::Resolution::Failed,

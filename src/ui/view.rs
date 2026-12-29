@@ -132,6 +132,13 @@ impl View {
                     items
                 }
             }
+            Mode::Pan => vec![
+                ("Back", Back),
+                ("←", PanBy(-4, 0)),
+                ("↑", PanBy(0, -2)),
+                ("↓", PanBy(0, 2)),
+                ("→", PanBy(4, 0)),
+            ],
             Mode::Menu(m) if m.items.len() > self.page() => {
                 vec![("Back", Back), ("Prev", Page(-1)), ("Next", Page(1))]
             }
@@ -215,7 +222,7 @@ impl Editor {
         let mut grid = Grid::new(view.cols, view.rows, style(INK, BG));
         let canvas = matches!(
             self.mode,
-            Mode::Canvas | Mode::Place { .. } | Mode::Wire { .. }
+            Mode::Canvas | Mode::Pan | Mode::Place { .. } | Mode::Wire { .. }
         );
 
         let kitty = self.renderer == Renderer::Kitty;
@@ -333,6 +340,7 @@ impl Editor {
                 Mode::Wire { from, .. } => {
                     format!("{} → tap an input", self.graph().nodes[*from].id)
                 }
+                Mode::Pan => "Pan · arrows or drag".into(),
                 Mode::Place { .. } => "Tap canvas or press Enter".into(),
                 Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::Capture))) => {
                     "✓ include · ○ input · g save".into()
@@ -409,7 +417,9 @@ impl Editor {
             }
             return;
         }
-        for (card, node) in scene.cards.iter().zip(nodes) {
+        // The selected card is drawn last. Its number always follows file order.
+        let numbers = self.order().chain([self.graph().nodes.len()]);
+        for ((card, node), index) in scene.cards.iter().zip(nodes).zip(numbers) {
             if card.x >= i32::from(v.w)
                 || card.y >= i32::from(v.h)
                 || card.x + i32::from(card.w) <= 0
@@ -418,6 +428,16 @@ impl Editor {
                 continue;
             }
             self.draw_card(g, v, node, card, graphic);
+            g.text(
+                card.x + 2,
+                card.y + v.y,
+                6,
+                &format!(" #{} ", index + 1),
+                style(
+                    if card.selected { MINT } else { MUTED },
+                    if card.selected { ACTIVE } else { CARD },
+                ),
+            );
         }
     }
 
@@ -550,7 +570,8 @@ impl Editor {
                         _ => *key,
                     };
                     g.text(x + 1, y, 1, &mark.to_string(), bold(MINT, bg));
-                    let available = if matches!(action, Action::Select(_)) {
+                    let available = if let Action::Select(index) = action {
+                        g.text(x, y, 4, &format!("{:>3}", index + 1), bold(MINT, bg));
                         let status = self.live.label(name);
                         g.text(
                             x + i32::from(w) - 11,
