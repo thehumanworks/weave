@@ -200,3 +200,25 @@ fn compact_workflow_near_limit_can_still_roundtrip() -> Result<()> {
     assert_eq!(parse(&bytes)?, graph);
     Ok(())
 }
+
+#[test]
+fn invalid_graph_never_replaces_a_reopenable_draft() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("review.json");
+    let before = include_bytes!("../examples/review.json");
+    fs::write(&path, before)?;
+    let mut doc = Document::open(&path)?;
+    doc.workflow.edges.push(doc.workflow.edges[0].clone());
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(doc.workflow.edges.len(), 5);
+    doc.workflow.edges.pop();
+    // An intentional hole can still be saved, opened, wired and run later.
+    doc.workflow.edges.pop();
+    doc.save()?;
+    assert_eq!(
+        Document::open(&path)?.workflow.draft()?.missing,
+        ["pi.codex"]
+    );
+    Ok(())
+}

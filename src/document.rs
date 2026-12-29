@@ -91,7 +91,10 @@ impl Document {
         &self.path
     }
 
+    /// Only replace the file with a document that the editor can reopen.
+    /// Open inputs are allowed so intermediate sketches can be shared.
     pub fn save(&mut self) -> Result<()> {
+        self.workflow.draft()?;
         let bytes = encode(&self.workflow)?;
         replace(&self.path, self.original.as_deref(), &bytes)
             .with_context(|| format!("cannot save {}", self.path.display()))?;
