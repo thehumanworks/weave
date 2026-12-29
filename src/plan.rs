@@ -71,6 +71,22 @@ impl Plan {
 pub struct Draft {
     pub outputs: BTreeMap<String, DataType>,
     pub missing: Vec<String>,
+    destinations: BTreeMap<PathBuf, usize>,
+}
+
+fn destination_name(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|part| *part != Component::CurDir)
+        .collect()
+}
+
+impl Draft {
+    pub fn writers(&self, path: &str) -> usize {
+        self.destinations
+            .get(&destination_name(Path::new(path)))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -88,13 +104,14 @@ struct Compiler<'a> {
     stack: Vec<String>,
     missing: Vec<String>,
     config_bytes: usize,
-    destinations: BTreeSet<PathBuf>,
+    destinations: BTreeMap<PathBuf, usize>,
 }
 
 impl Workflow {
     pub fn validate(&self) -> Result<Plan> {
         let (compiler, outputs) = self.check()?;
         ensure!(!outputs.is_empty(), "add at least one node");
+        compiler.unique_destinations()?;
         ensure!(
             compiler.missing.is_empty(),
             "unconnected input(s): {}",
@@ -118,6 +135,7 @@ impl Workflow {
                 .map(|(id, source)| (id, source.ty))
                 .collect(),
             missing: compiler.missing,
+            destinations: compiler.destinations,
         })
     }
 
@@ -130,7 +148,7 @@ impl Workflow {
             missing: Vec::new(),
             stack: Vec::new(),
             config_bytes: 0,
-            destinations: BTreeSet::new(),
+            destinations: BTreeMap::new(),
         };
         // A typo in a library should not lie dormant until its first use.
         for (name, def) in &self.definitions {
@@ -141,8 +159,10 @@ impl Workflow {
                 .iter()
                 .map(|(k, &ty)| (k.clone(), Source { step: None, ty }))
                 .collect();
-            compiler()
+            let mut definition = compiler();
+            definition
                 .instantiate(name, def, name, &placeholder, &BTreeSet::new())
+                .and_then(|_| definition.unique_destinations())
                 .with_context(|| format!("definition {name}"))?;
         }
 
@@ -387,6 +407,15 @@ impl Compiler<'_> {
         Ok(outputs[id])
     }
 
+    // Instances of a writer preset can share a path in the editor until
+    // detached. The same in a definition or an executable plan is invalid.
+    fn unique_destinations(&self) -> Result<()> {
+        if let Some((path, _)) = self.destinations.iter().find(|(_, count)| **count > 1) {
+            bail!("multiple writers target {path:?}");
+        }
+        Ok(())
+    }
+
     fn primitive(
         &mut self,
         path: &str,
@@ -405,14 +434,7 @@ impl Compiler<'_> {
                 "expected a nonempty regular file path"
             );
             if p.is_writer() {
-                let dest = file
-                    .components()
-                    .filter(|part| *part != Component::CurDir)
-                    .collect();
-                ensure!(
-                    self.destinations.insert(dest),
-                    "multiple writers target {text:?}"
-                );
+                *self.destinations.entry(destination_name(file)).or_default() += 1;
             }
         }
         if p.is_process() && p.inputs().values().any(|ty| ty.is_media()) {

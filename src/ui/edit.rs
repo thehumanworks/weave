@@ -690,10 +690,7 @@ impl Editor {
                 "json_output" => Primitive::JsonOutput(Default::default()),
                 "file_output" => Primitive::FileOutput(FileOutput {
                     // A previous writer can retain its default path after a rename.
-                    path: unique(&format!("weave-{id}"), |path| {
-                        self.graph().nodes.iter().any(|node|
-                            matches!(&node.task, Task::Primitive(p) if p.destination() == Some(path)))
-                    }),
+                    path: unique(&format!("weave-{id}"), |path| self.draft.writers(path) > 0),
                     format: DataType::Text,
                     overwrite: false,
                     timeout_ms: None,
@@ -775,6 +772,9 @@ impl Editor {
             self.commit(next, index)?;
             self.reveal(view, p, h);
             self.notice(match &self.selected()?.task {
+                Task::Use{name} if matches!(&self.graph().definitions[name],
+                    Definition::Preset(p) if p.destination().is_some_and(|path| self.draft.writers(path)>1)) =>
+                    "Path in use · e e Detach and edit",
                 Task::Primitive(p) if p.is_writer() => "Wire to in · e to edit",
                 Task::Primitive(p) if !p.is_process() => "e e to edit · tap out to wire",
                 _ => "Placed · tap an output to wire",

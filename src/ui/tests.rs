@@ -490,3 +490,37 @@ fn a_broken_starter_must_never_become_shell_source() {
     keys(&mut e, "ee\x15cat > result\n");
     assert_eq!(instruction(&e), ("cat > result", false));
 }
+
+#[test]
+fn writer_presets_can_be_detached_and_retargeted_before_validation() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"a","task":{"kind":"text_input","value":"test"}},
+        {"id":"first","task":{"kind":"text_output","path":"./weave-file_output"}}
+    ],"edges":[{"from":"a.out","to":"first.in"}],"definitions":{
+        "out":{"kind":"file_output","path":"weave-file_output","overwrite":true}
+    }}));
+    let v = screen();
+    keys(&mut e, "aof\n");
+    assert_ne!(instruction(&e).0, "weave-file_output");
+    e.action(Action::Delete, v).unwrap();
+    e.action(Action::Create("@out".into()), v).unwrap();
+    e.action(Action::Place, v).unwrap();
+    assert!(e.message.contains("Detach"));
+    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    let graph = parse(&e.current).unwrap();
+    assert!(graph.draft().is_ok());
+    assert!(
+        graph
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("multiple writers")
+    );
+    keys(&mut e, "eee\x15unique.txt\n");
+    let Task::Primitive(p) = &e.selected().unwrap().task else {
+        panic!()
+    };
+    assert_eq!(p.destination(), Some("unique.txt"));
+    assert!(!p.overwrite());
+    e.graph().validate().unwrap();
+}
