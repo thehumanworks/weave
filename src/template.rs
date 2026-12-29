@@ -23,31 +23,21 @@ pub(crate) fn enabled_on_edit(task: &Primitive, value: &str, inserted: bool) -> 
     // A damaged stream selector must fail validation. Otherwise a typo
     // such as "{{src.out} > dest" would run as a literal redirect and could
     // truncate dest even though the command itself failed.
-    if matches!(task, Primitive::Shell(_)) && (task.is_template() || inserted) {
-        let start = value.trim_start();
-        if start.starts_with(OPEN)
-            || start
-                .split_whitespace()
-                .next()
-                .is_some_and(|t| t.contains(END))
-        {
+    if let Primitive::Shell(shell) = task
+        && let Some(word) = value.split_whitespace().next()
+        && (word.starts_with(OPEN) || word.contains(END))
+    {
+        let changed = shell.command.split_whitespace().next() != Some(word);
+        let redirected = shell.command.trim() == word
+            && value.trim_start()[word.len()..]
+                .trim_start()
+                .starts_with(['>', '|']);
+        if inserted || shell.template || changed || redirected {
             return true;
         }
     }
-    if markers(value).next().is_none() {
-        return false;
-    }
-    if inserted || task.is_template() || markers(value).ne(markers(task.instruction())) {
-        return true;
-    }
-    // Adding a pipe or redirect to a bare starter makes it a stream selector.
-    matches!(task, Primitive::Shell(_))
-        && task.instruction().trim().starts_with(OPEN)
-        && task.instruction().trim().ends_with(END)
-        && value
-            .trim_start()
-            .strip_prefix(task.instruction().trim())
-            .is_some_and(|tail| tail.trim_start().starts_with(['>', '|']))
+    markers(value).next().is_some()
+        && (inserted || task.is_template() || markers(value).ne(markers(task.instruction())))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

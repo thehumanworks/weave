@@ -492,6 +492,28 @@ fn a_broken_starter_must_never_become_shell_source() {
 }
 
 #[test]
+fn typing_a_broken_variable_into_a_custom_command_does_not_arm_a_redirect() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"shell","task":{"kind":"shell","command":"ls -la"}},
+        {"id":"save","task":{"kind":"shell","inputs":{"shell":"text"},"command":"jq -r .shell > test.txt"}}
+    ],"edges":[{"from":"shell.out","to":"save.shell"}]}));
+    keys(&mut e, "\t");
+    for typo in [
+        "{{shell.out} > test.txt",
+        " {{shell.ou}} > test.txt",
+        "{shell.out}} > test.txt",
+    ] {
+        keys(&mut e, "ee\x15");
+        e.event(Event::Paste(typo.into()), screen()).unwrap();
+        assert!(e.event(Event::Key(Key::Enter), screen()).is_err(), "{typo}");
+        assert_eq!(instruction(&e), ("jq -r .shell > test.txt", false));
+        e.cancel(screen());
+    }
+    keys(&mut e, "ee\x15{{shell.out}} > test.txt\n");
+    assert_eq!(instruction(&e), ("{{shell.out}} > test.txt", true));
+}
+
+#[test]
 fn writer_presets_can_be_detached_and_retargeted_before_validation() {
     let mut e = editor(json!({"version":1,"nodes":[
         {"id":"a","task":{"kind":"text_input","value":"test"}},
