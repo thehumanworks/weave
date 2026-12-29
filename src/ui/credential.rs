@@ -13,6 +13,20 @@ pub(super) enum Credential {
 }
 
 impl Editor {
+    // Native-store failures and recovery guidance need a scrollable page on a phone.
+    fn key_feedback(&mut self, outcome: Result<impl Into<String>>) {
+        match outcome {
+            Ok(message) => self.notice(message),
+            Err(err) => self.review(
+                "OpenAI key error",
+                format!(
+                    "{err}\n\nSet OPENAI_API_KEY before launching Weave to use an environment key."
+                ),
+                None,
+            ),
+        }
+    }
+
     pub(super) fn credential(&mut self, op: Credential) -> Result<()> {
         use Action::Credential as Do;
         ensure!(
@@ -26,11 +40,12 @@ impl Editor {
                 menu.add('a', "Add or replace", Do(Credential::Set));
                 menu.add('d', "Remove stored key", Do(Credential::Delete));
                 self.menu(menu);
-                self.notice("Environment first, then OS store");
+                self.notice("Env before OS store");
             }
             Credential::Status => {
-                let source = weave::credentials::status()?;
-                self.notice(format!("Key source · {source}"));
+                self.key_feedback(
+                    weave::credentials::status().map(|source| format!("Key · {source}")),
+                );
             }
             Credential::Set => {
                 self.mode = Mode::Secret(key::Entry::default());
@@ -40,7 +55,7 @@ impl Editor {
                 if let Mode::Secret(entry) = &mut self.mode {
                     let api_key = entry.take()?;
                     self.escape();
-                    self.notice(key::save(api_key)?);
+                    self.key_feedback(key::save(api_key));
                 }
             }
             Credential::Clear => {
@@ -56,7 +71,7 @@ impl Editor {
             }
             Credential::ConfirmDelete => {
                 self.escape();
-                self.notice(key::remove()?);
+                self.key_feedback(key::remove());
             }
         }
         Ok(())

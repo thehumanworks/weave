@@ -45,16 +45,16 @@ pub fn run(op: Operation) -> Result<()> {
 pub fn save(key: ApiKey) -> Result<&'static str> {
     credentials::save_openai_key(key)?;
     Ok(if credentials::openai_env_set() {
-        "Saved. OPENAI_API_KEY still takes precedence"
+        "Saved · env key wins"
     } else {
-        "Saved in the OS credential store"
+        "Saved in OS store"
     })
 }
 
 pub fn remove() -> Result<&'static str> {
     credentials::remove_openai_key()?;
     Ok(if credentials::openai_env_set() {
-        "Removed stored key. OPENAI_API_KEY is still set"
+        "Removed · env key wins"
     } else {
         "Removed stored key"
     })
