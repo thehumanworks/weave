@@ -1,13 +1,14 @@
 //! Actions have one implementation whether dispatched by shortcut, button,
 //! drag or menu. Validate a proposed edit before swapping it into the canvas.
 use super::*;
+use std::collections::BTreeSet;
 use weave::{
     document::{encode, parse},
     model::{Agent, DataType, Definition, Edge, Ports, Primitive, Shell},
     plan::identifier,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Field {
     Instruction,
     Id,
@@ -15,17 +16,19 @@ pub(super) enum Field {
     Timeout,
     Inputs,
     Preset,
+    Package(BTreeSet<String>),
     SaveAs,
 }
 
 impl Field {
-    pub fn title(self) -> &'static str {
+    pub fn title(&self) -> &'static str {
         match self {
             Self::Instruction => "Command or prompt",
             Self::Id => "Node ID",
             Self::Model => "Model · blank uses default",
             Self::Timeout => "Timeout in ms · blank = 300000",
             Self::Inputs => "Inputs · JSON name/type map",
+            Self::Package(_) => "Name this reusable subgraph",
             Self::Preset => "Name this reusable preset",
             Self::SaveAs => "Save a copy · new path",
         }
@@ -47,6 +50,9 @@ pub(super) enum Action {
     Cut(usize),
     Menu,
     Edit,
+    Group,
+    Include(usize, bool),
+    Capture,
     Field(Field),
     Apply,
     Clear,
@@ -80,6 +86,7 @@ impl Action {
             Key::Char('w') => Wire,
             Key::Char('m') => Move,
             Key::Char('e') => Edit,
+            Key::Char('g') => Group,
             Key::Char('d') | Key::Delete => Delete,
             Key::Char('x') => Disconnect,
             Key::Char('s') | Key::Ctrl('s') => Save,
@@ -312,6 +319,35 @@ impl Editor {
                 self.notice(format!("Removed {} · z undo", node.id));
             }
             Edit => self.fields()?,
+            Group => {
+                let output = &self.selected()?.id;
+                let mut menu = edit::Menu::new(format!("Package → {output}.out"));
+                menu.add('g', "Name and save package", Capture);
+                // Keep source nodes outside by default, so their outputs
+                // become named inputs on each future instance.
+                for id in self.graph().ancestors(output) {
+                    let node = self.graph().node(&id).unwrap();
+                    let include = !self.graph().inputs(&node.task).unwrap().is_empty();
+                    menu.add(' ', id, Include(menu.items.len(), include));
+                }
+                self.menu(menu);
+            }
+            Include(index, checked) => {
+                if let Mode::Menu(menu) = &mut self.mode {
+                    menu.items[index].2 = Include(index, !checked);
+                }
+            }
+            Capture => {
+                if let Mode::Menu(menu) = &self.mode {
+                    let members = menu
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item.2, Include(_, true)))
+                        .map(|item| item.1.clone())
+                        .collect();
+                    self.open_field(edit::Field::Package(members))?;
+                }
+            }
             Field(f) => self.open_field(f)?,
             Clear => {
                 if let Mode::Edit(_, input) = &mut self.mode {
@@ -427,6 +463,7 @@ impl Editor {
             m.add('e', "Edit node", Edit);
             m.add('m', "Move node", Move);
             m.add('x', "Disconnect", Disconnect);
+            m.add('g', "Make reusable subgraph", Group);
             m.add('d', "Delete node", Delete);
         }
         m.add('z', "Undo", Undo);
@@ -659,6 +696,7 @@ impl Editor {
             m.add('p', "Make reusable preset", Action::Field(Preset));
         }
         m.add('n', "Rename node", Action::Field(Id));
+        m.add('g', "Make reusable subgraph", Action::Group);
         self.menu(m);
         Ok(())
     }
@@ -669,9 +707,20 @@ impl Editor {
             String::new()
         } else {
             let node = self.selected()?;
-            match (&node.task, field) {
+            match (&node.task, &field) {
                 (_, Id) => node.id.clone(),
-                (_, Preset) => format!("{}_preset", node.id),
+                (_, Preset | Package(_)) => {
+                    let suffix = if matches!(field, Preset) {
+                        "_preset"
+                    } else {
+                        "_flow"
+                    };
+                    let base = format!(
+                        "{}{suffix}",
+                        &node.id[..node.id.len().min(64 - suffix.len())]
+                    );
+                    unique(&base, |n| self.graph().definitions.contains_key(n))
+                }
                 (Task::Primitive(p), Instruction) => p.instruction().to_owned(),
                 (Task::Primitive(p), Inputs) => serde_json::to_string(p.inputs())?,
                 (Task::Primitive(p), Timeout) => p.timeout_ms().to_string(),
@@ -703,6 +752,27 @@ impl Editor {
             self.notice(format!("Saved {}", self.doc.path().display()));
             return Ok(());
         }
+        if matches!(field, Preset | Package(_)) {
+            identifier(value)?;
+            ensure!(
+                !next.definitions.contains_key(value),
+                "Definition already exists"
+            );
+            let node = self.selected()?;
+            let definition = match field {
+                Package(members) => self.graph().package(&node.id, members)?,
+                _ => {
+                    let Task::Primitive(p) = &node.task else {
+                        anyhow::bail!("Choose a primitive")
+                    };
+                    Definition::Preset(p.clone())
+                }
+            };
+            next.definitions.insert(value.into(), definition);
+            self.commit(next, self.selected)?;
+            self.notice("Saved in Add · s to write file");
+            return Ok(());
+        }
         let node = &mut next.nodes[self.selected];
         match (field, &mut node.task) {
             (Id, _) => {
@@ -717,15 +787,6 @@ impl Editor {
                     }
                 }
                 node.id = value.into();
-            }
-            (Preset, Task::Primitive(p)) => {
-                identifier(value)?;
-                ensure!(
-                    !next.definitions.contains_key(value),
-                    "Definition already exists"
-                );
-                next.definitions
-                    .insert(value.into(), Definition::Preset(p.clone()));
             }
             (Inputs, Task::Primitive(p)) => {
                 *p.inputs_mut() = weave::document::parse_ports(value.as_bytes())?;

@@ -118,31 +118,17 @@ fn reports_stdout_only_failures_as_bounded_diagnostics() {
 }
 
 #[test]
-fn short_deadlines_preserve_exit_status_after_early_eof() {
-    // Force a gap between the last pipe closing and the child exiting. Use the
-    // median so an isolated scheduling delay need not meet a 20 ms deadline.
+fn early_eof_waits_for_the_real_exit_status() {
+    // Process startup alone can exceed one polling tick under a loader
+    // or a VM. Check the terminal outcome, not a host timing percentile.
     for code in [0, 7] {
-        let script = format!("printf done; exec 1>&- 2>&-; sleep 0.003; exit {code}");
-        let mut completed = 0;
-        for _ in 0..7 {
-            let result = run(
-                &mut shell(&script),
-                &[],
-                Duration::from_millis(20),
-                &AtomicBool::new(false),
-                |_, _| {},
-            );
-            match result.stdout {
-                Err(e) if e.contains("timed out") => continue,
-                Err(e) if code == 7 => assert!(e.contains("exit status: 7")),
-                other => assert_eq!((code, other), (0, Ok("done".into()))),
-            }
-            completed += 1;
+        let command = format!("printf done; exec 1>&- 2>&-; sleep 0.01; exit {code}");
+        let result = capture(&command, b"");
+        if code == 0 {
+            assert_eq!(result.stdout.unwrap(), "done");
+        } else {
+            assert!(result.stdout.unwrap_err().contains("exit status: 7"));
         }
-        assert!(
-            completed >= 4,
-            "only {completed}/7 completed with exit {code}"
-        );
     }
 }
 

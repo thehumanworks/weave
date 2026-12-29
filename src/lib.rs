@@ -3,6 +3,7 @@ pub mod document;
 pub mod engine;
 pub mod layout;
 pub mod model;
+mod package;
 pub mod pixels;
 pub mod plan;
 pub mod process;

@@ -574,3 +574,6 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
     output.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

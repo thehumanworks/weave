@@ -5,7 +5,7 @@ use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave::{
-    model::Primitive,
+    model::{Definition, Primitive},
     pixels::{Card, Scene},
     process::Stream,
 };
@@ -276,6 +276,9 @@ impl Editor {
                     format!("{} → tap an input", self.graph().nodes[*from].id)
                 }
                 Mode::Place { .. } => "Tap canvas or press Enter".into(),
+                Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::Capture))) => {
+                    "✓ include · ○ input · g save".into()
+                }
                 Mode::Menu(m) => format!("↑↓ select · Enter · {}/{}", m.focus + 1, m.items.len()),
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
                 Mode::Inspect | Mode::Help => "↑↓ scroll · Esc back".into(),
@@ -447,6 +450,7 @@ Tap a card body to create a new input.
 
 Editing
 e   Edit configuration or make preset
+g   Package a subgraph ending here
 d   Delete this node and attached wires
 z / y   Undo / redo
 s   Save    o   Reload from disk
@@ -489,7 +493,12 @@ impl Editor {
                         PANEL
                     };
                     g.fill(x, y, w, 2, style(INK, bg));
-                    g.text(x + 1, y, 1, &key.to_string(), bold(MINT, bg));
+                    let mark = match action {
+                        Action::Include(_, true) => '✓',
+                        Action::Include(_, false) => '○',
+                        _ => *key,
+                    };
+                    g.text(x + 1, y, 1, &mark.to_string(), bold(MINT, bg));
                     let available = if matches!(action, Action::Select(_)) {
                         let status = self.live.label(name);
                         g.text(
@@ -615,25 +624,49 @@ impl Editor {
                 .map_or("unconnected", |e| e.from.as_str());
             blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
         }
-        if let Task::Primitive(p) = &n.task {
-            blocks.push((
-                MUTED,
-                if matches!(p, Primitive::Shell(_)) {
-                    "\nCOMMAND"
-                } else {
-                    "\nPROMPT"
-                }
-                .into(),
-            ));
-            blocks.push((INK, p.instruction().into()));
-            if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
-                && let Some(model) = &a.model
-            {
-                blocks.push((MUTED, format!("Model · {model}").into()));
-            }
-            blocks.push((MUTED, format!("\nTimeout · {} ms", p.timeout_ms()).into()));
-        }
+        self.instructions(&mut blocks, &n.task);
         paragraphs(g, area, bg, scroll, &blocks)
+    }
+
+    fn instructions<'a>(
+        &'a self,
+        blocks: &mut Vec<(u32, std::borrow::Cow<'a, str>)>,
+        task: &'a Task,
+    ) {
+        let p = match task {
+            Task::Primitive(p) => p,
+            Task::Use { name } => match &self.graph().definitions[name] {
+                Definition::Preset(p) => p,
+                Definition::Graph(pkg) => {
+                    blocks.push((SKY, format!("\nPACKAGE · {name}").into()));
+                    for child in &pkg.nodes {
+                        blocks.push((
+                            accent(child),
+                            format!("\n{} / {}", child.id, kind(child)).into(),
+                        ));
+                        self.instructions(blocks, &child.task);
+                    }
+                    blocks.push((SKY, format!("Returns {}", pkg.output).into()));
+                    return;
+                }
+            },
+        };
+        blocks.push((
+            MUTED,
+            if matches!(p, Primitive::Shell(_)) {
+                "\nCOMMAND"
+            } else {
+                "\nPROMPT"
+            }
+            .into(),
+        ));
+        blocks.push((INK, p.instruction().into()));
+        if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
+            && let Some(model) = &a.model
+        {
+            blocks.push((MUTED, format!("Model · {model}").into()));
+        }
+        blocks.push((MUTED, format!("\nTimeout · {} ms", p.timeout_ms()).into()));
     }
 }
 

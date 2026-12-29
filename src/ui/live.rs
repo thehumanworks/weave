@@ -176,3 +176,33 @@ impl Drop for Live {
         }
     }
 }
+
+#[test]
+fn a_failed_package_outranks_a_slow_member() {
+    let mut live = Live::default();
+    live.aliases.insert("pkg".into(), "pkg/end".into());
+    for (name, state) in [
+        ("pkg/a_slow", State::Running),
+        (
+            "pkg/z_failure",
+            State::Failed {
+                error: "failure".into(),
+            },
+        ),
+        (
+            "pkg/end",
+            State::Blocked {
+                error: "z_failure failed".into(),
+            },
+        ),
+    ] {
+        live.records.insert(
+            name.into(),
+            Record {
+                state,
+                ..Record::default()
+            },
+        );
+    }
+    assert_eq!(live.label("pkg"), "failed");
+}

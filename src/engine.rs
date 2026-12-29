@@ -76,6 +76,8 @@ pub struct Record {
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub success: bool,
+    /// Top-level node ID to its publishing step (possibly inside a package).
+    pub outputs: BTreeMap<String, String>,
     pub nodes: BTreeMap<String, Record>,
 }
 
@@ -262,6 +264,7 @@ impl Plan {
         });
         Report {
             success: run.records.iter().all(|r| r.state.output().is_some()),
+            outputs: self.outputs().map(|(k, v)| (k.into(), v.into())).collect(),
             nodes: self
                 .steps
                 .iter()

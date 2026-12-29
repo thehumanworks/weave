@@ -63,7 +63,7 @@ fn main() -> ExitCode {
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"success":false, "error":error, "nodes":{}})
+                    serde_json::json!({"success":false, "error":error, "outputs":{}, "nodes":{}})
                 );
             } else {
                 eprintln!("weave: {}", printable(&error));

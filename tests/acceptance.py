@@ -1,9 +1,9 @@
 """End-to-end editor and CLI acceptance on a real PTY. Run in the Nix shell."""
+
 import argparse
 import fcntl
 import json
 import os
-from pathlib import Path
 import pty
 import select
 import struct
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+from pathlib import Path
 from time import monotonic
 
 import pyte
@@ -29,8 +30,14 @@ class Screen:
         self.stream = pyte.ByteStream(self.screen)
         self.resize(cols, rows)
         self.before = termios.tcgetattr(self.slave)
-        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=self.slave,
-                                     stdout=self.slave, stderr=self.slave)
+        self.proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=self.slave,
+            stdout=self.slave,
+            stderr=self.slave,
+        )
 
     def resize(self, cols, rows):
         size = struct.pack("HHHH", rows, cols, 10 * cols, 20 * rows)
@@ -76,9 +83,15 @@ class Screen:
     def frame(self, deadline=None):
         deadline = deadline or monotonic() + 4
         while END not in self.pending:
-            if (self.proc.poll() is not None or
-                    not select.select([self.master], [], [], max(0, deadline-monotonic()))[0]):
-                raise AssertionError(f"No complete frame. {self.pending[-300:]!r}\n{self.text()}")
+            if (
+                self.proc.poll() is not None
+                or not select.select(
+                    [self.master], [], [], max(0, deadline - monotonic())
+                )[0]
+            ):
+                raise AssertionError(
+                    f"No complete frame. {self.pending[-300:]!r}\n{self.text()}"
+                )
             self.pending += os.read(self.master, 65536)
             if b"\x1b[c" in self.pending:  # A real text terminal reports DA only.
                 _, _, self.pending = self.pending.partition(b"\x1b[c")
@@ -110,7 +123,7 @@ class Screen:
     def pointer(self, x, y, event="down"):
         btn = 32 if event == "drag" else 0
         suffix = "m" if event == "up" else "M"
-        self.send(f"\x1b[<{btn};{x+1};{y+1}{suffix}".encode())
+        self.send(f"\x1b[<{btn};{x + 1};{y + 1}{suffix}".encode())
 
     def tap(self, label, last=False):
         x, y = self.find(label, last=last) if isinstance(label, str) else label
@@ -141,7 +154,7 @@ def sketch_and_extend(path: Path, binary: Path) -> dict:
         diff, claude = original["nodes"]
         assert diff["task"]["command"] == "git diff --staged"
         assert claude["task"]["kind"] == "claude"
-        assert original["edges"] == [{"from":"diff.out", "to":"claude.diff"}]
+        assert original["edges"] == [{"from": "diff.out", "to": "claude.diff"}]
         assert all("position" in n for n in original["nodes"])
 
         # An external writer edits the file while the phone still has it open.
@@ -196,7 +209,8 @@ if name == outcome:
 
 
 def exercise(binary, root):
-    from shutil import which, rmtree
+    from shutil import rmtree, which
+
     tools = root / "bin"
     tools.mkdir()
     (tools / "git").symlink_to(which("git"))
@@ -206,11 +220,19 @@ def exercise(binary, root):
         tool.chmod(0o700)
 
     # PATH excludes any real providers. Only staged content should be sent.
-    env = dict(PATH=f"{tools}:/usr/bin:/bin", HOME=str(root), GIT_CONFIG_NOSYSTEM="1",
-               GIT_CONFIG_GLOBAL="/dev/null", LANG="en_US.UTF-8")
+    env = {
+        "PATH": f"{tools}:/usr/bin:/bin",
+        "HOME": str(root),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "LANG": "en_US.UTF-8",
+    }
+
     def run(*args, check=True):
-        return subprocess.run(args, cwd=root, capture_output=True, check=check,
-                              timeout=18, env=env)
+        return subprocess.run(
+            args, cwd=root, capture_output=True, check=check, timeout=18, env=env
+        )
+
     run("git", "init", "-q")
     sample = root / "staged.txt"
     sample.write_text("α $HOME $(touch BAD)\n")
@@ -233,18 +255,26 @@ def exercise(binary, root):
         success = fail == "ok"
         if ui:
             ui.send(b"r")
-            ui.wait_for("Run complete · 4 succeeded" if success else f"{fail} failed · 1 blocked")
+            ui.wait_for(
+                "Run complete · 4 succeeded"
+                if success
+                else f"{fail} failed · 1 blocked"
+            )
             if not success:
                 ui.send(b"n")
                 ui.send(b"\x1b[F")  # End selects Pi.
                 ui.send(b"\r")
                 ui.send(b"i")
-                assert "blocked" in ui.text() and f"{fail} failed" in ui.text(), ui.text()
+                assert "blocked" in ui.text() and f"{fail} failed" in ui.text(), (
+                    ui.text()
+                )
                 ui.send(b"\x1b")
         else:
             result = run(binary, "run", path, "--json", check=False)
             report = json.loads(result.stdout)
-            assert report["success"] == success and result.returncode == (0 if success else 1), report
+            assert report["success"] == success and result.returncode == (
+                0 if success else 1
+            ), report
             nodes = report["nodes"]
             assert nodes["diff"]["output"] == patch
             if success:
@@ -256,7 +286,9 @@ def exercise(binary, root):
                 assert nodes[fail].get("output") is None
 
         assert not (root / "BAD").exists()
-        assert (observed / "order").read_text().splitlines() == reviewers + (["pi"] if success else [])
+        assert (observed / "order").read_text().splitlines() == reviewers + (
+            ["pi"] if success else []
+        )
         for name in reviewers:
             assert json.loads((observed / name).read_bytes()) == {"diff": patch}
         if success:
@@ -272,9 +304,14 @@ def exercise(binary, root):
             ui.find(node["id"])
         ui.send(b"s")
         saved = json.loads(path.read_text())
-        assert saved["nodes"][:2] == graph["nodes"][:2] and saved["edges"] == graph["edges"]
+        assert (
+            saved["nodes"][:2] == graph["nodes"][:2]
+            and saved["edges"] == graph["edges"]
+        )
         assert all("position" in n for n in saved["nodes"])
-        assert [{k:v for k,v in n.items() if k!="position"} for n in saved["nodes"][2:]] == graph["nodes"][2:]
+        assert [
+            {k: v for k, v in n.items() if k != "position"} for n in saved["nodes"][2:]
+        ] == graph["nodes"][2:]
         scenario("editor-1", "claude", ui=ui)
         scenario("editor-2", "codex", ui=ui)
         scenario("editor-3", "claude", "claude", ui=ui)
@@ -298,7 +335,9 @@ def gestures(binary, root):
         ui.tap("claude · new")
         assert "Review the" in ui.text(), ui.text()
         ui.tap("Save", last=True)
-        assert json.loads(separate.read_text())["edges"] == [{"from":"diff.out","to":"claude.diff"}]
+        assert json.loads(separate.read_text())["edges"] == [
+            {"from": "diff.out", "to": "claude.diff"}
+        ]
 
     path = root / "keys.json"
     with Screen([binary, "edit", path, "--text"], root, cols=32, rows=12) as ui:
@@ -315,8 +354,13 @@ def gestures(binary, root):
         ui.send("\x1b[200~Review '🧩'\nwith care.\x1b[201~".encode())
         ui.send(b"\r")
         ui.send(b"s")
-        assert json.loads(path.read_text())["nodes"][1]["task"]["prompt"] == "Review '🧩'\nwith care."
-    print("PASS 32×12 tap targets, offscreen wiring, keyboard parity, cancellation and Unicode paste")
+        assert (
+            json.loads(path.read_text())["nodes"][1]["task"]["prompt"]
+            == "Review '🧩'\nwith care."
+        )
+    print(
+        "PASS 32×12 tap targets, offscreen wiring, keyboard parity, cancellation and Unicode paste"
+    )
 
     path = root / "drag.json"
     with Screen([binary, "edit", path], root, cols=90, rows=24) as ui:
@@ -327,20 +371,23 @@ def gestures(binary, root):
         ui.send(b"s")
         before = json.loads(path.read_text())
         assert len(before["edges"]) == 1
-        x,y = ui.find("git diff")
-        ui.drag((x+5,y),(x+9,y+1))
+        x, y = ui.find("git diff")
+        ui.drag((x + 5, y), (x + 9, y + 1))
         ui.send(b"s")
         after = json.loads(path.read_text())
-        assert after["nodes"][0]["position"]["x"] == before["nodes"][0]["position"]["x"] + 4
+        assert (
+            after["nodes"][0]["position"]["x"]
+            == before["nodes"][0]["position"]["x"] + 4
+        )
         assert after["edges"] == before["edges"]
         ui.send(b"z")
         ui.send(b"s")
         assert json.loads(path.read_text()) == before
-        x,y = ui.find("git diff")
-        ui.pointer(x+5,y)
-        ui.pointer(x+48,y+3,"drag")
+        x, y = ui.find("git diff")
+        ui.pointer(x + 5, y)
+        ui.pointer(x + 48, y + 3, "drag")
         ui.resize(32, 12)
-        ui.pointer(x+48,y+3,"up")
+        ui.pointer(x + 48, y + 3, "up")
         ui.wait_for("Find")
         ui.send(b"s")
         assert json.loads(path.read_text()) == before
@@ -348,21 +395,24 @@ def gestures(binary, root):
 
     path = root / "watch.json"
     marker = root / "started"
-    task = {"kind":"shell", "command":"touch started && sleep 0.35 && echo diagnosis >&2 && exit 7"}
-    graph = {"version":1,"nodes":[{"id":"watch","task":task}],"edges":[]}
+    task = {
+        "kind": "shell",
+        "command": "touch started && sleep 0.35 && echo diagnosis >&2 && exit 7",
+    }
+    graph = {"version": 1, "nodes": [{"id": "watch", "task": task}], "edges": []}
     path.write_text(json.dumps(graph))
     with Screen([binary, "edit", path], root, cols=20, rows=7) as ui:
         ui.find("Resize")
-        ui.tap((19,6))
+        ui.tap((19, 6))
         ui.send(b"r")
-        ui.resize(40,20)
+        ui.resize(40, 20)
         ui.wait_for("Run")
-        ui.drag(ui.find("Run", last=True), (1,1))
+        ui.drag(ui.find("Run", last=True), (1, 1))
         ui.send(b"n")
         ui.find("ready")
         assert not marker.exists()
         ui.send(b"\x1b")
-        ui.tap("Run",last=True)
+        ui.tap("Run", last=True)
         ui.send(b"n")
         ui.wait_for("failed")
         assert marker.exists()
@@ -370,7 +420,114 @@ def gestures(binary, root):
         ui.send(b"i")
         ui.wait_for("diagnosis")
         ui.send(b"\x1b")
-    print("PASS hidden controls, swipe cancellation, live status in Find and per-node diagnostics")
+    print(
+        "PASS hidden controls, swipe cancellation, live status in Find and per-node diagnostics"
+    )
+
+
+def reuse(binary, root):
+    path = root / "reuse.json"
+    path.write_bytes((ROOT / "examples/local.json").read_bytes())
+    with Screen([binary, "edit", path], root) as ui:
+        ui.send(b"s")
+        before = json.loads(path.read_bytes())
+        for _ in range(3):
+            ui.send(b"\t")
+        ui.tap("Menu")
+        ui.tap("Make reusable subgraph")
+        ui.find("Package → combine")
+        ui.find("✓  count")
+        ui.find("○  start")
+        ui.tap("start")
+        ui.find("✓  start")
+        ui.tap("start")
+        ui.tap("Name and save")
+        ui.tap("Apply")
+        ui.send(b"s")
+        saved = json.loads(path.read_bytes())
+        pkg = saved["definitions"].pop("combine_flow")
+        assert saved == before
+        assert pkg["inputs"] == {"start": "text"} and pkg["output"] == "combine.out"
+        ui.send(b"a")
+        ui.tap("Use combine_flow")
+        ui.send(b"\r")
+        ui.send(b"v")
+        ui.find("unconnected")
+        ui.send(b"\t")
+        ui.send(b"w")
+        ui.tap("combine_flow.start")
+        ui.send(b"i")
+        ui.find("PACKAGE · combine_flow")
+        ui.find("tr '[:lower:]'")
+        ui.send(b"\x1b")
+        ui.send(b"s")
+    result = subprocess.run(
+        [binary, "run", path, "--json"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+    report = json.loads(result.stdout)
+    sink = report["outputs"]["combine_flow"]
+    assert sink == "combine_flow/combine"
+    assert report["nodes"][sink]["output"] == report["nodes"]["combine"]["output"]
+    print(
+        "PASS touch packaging, original positions preserved, nested inspection and reused shell outputs"
+    )
+
+
+def delayed_observer(binary, root):
+    # Suspend only our own Weave process while its child closes and exits.
+    # Even if a child did finish, publication needs an observed timely exit.
+    import signal
+    import time
+
+    path = root / "deadline.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "nodes": [
+                    {
+                        "id": "slow",
+                        "task": {
+                            "kind": "shell",
+                            "timeout_ms": 350,
+                            "command": "printf plausible; exec 1>&- 2>&-; sleep 0.05; touch closed; sleep 0.45",
+                        },
+                    },
+                    {
+                        "id": "sink",
+                        "task": {
+                            "kind": "shell",
+                            "inputs": {"value": "text"},
+                            "command": "touch consumed",
+                        },
+                    },
+                ],
+                "edges": [{"from": "slow.out", "to": "sink.value"}],
+            }
+        )
+    )
+    proc = subprocess.Popen(
+        [binary, "run", path, "--json"], cwd=root, stdout=subprocess.PIPE
+    )
+    try:
+        deadline = monotonic() + 5
+        while not (root / "closed").exists():
+            assert proc.poll() is None and monotonic() < deadline
+            time.sleep(0.003)
+        proc.send_signal(signal.SIGSTOP)
+        time.sleep(0.6)
+    finally:
+        proc.send_signal(signal.SIGCONT)
+        raw, _ = proc.communicate(timeout=5)
+    report = json.loads(raw)
+    assert "timed out" in report["nodes"]["slow"]["error"], report
+    assert report["nodes"]["sink"]["status"] == "blocked"
+    assert not (root / "consumed").exists()
+    print("PASS an exit first observed after the deadline cannot publish a result")
 
 
 if __name__ == "__main__":
@@ -383,3 +540,5 @@ if __name__ == "__main__":
         root = Path(directory)
         exercise(binary, root)
         gestures(binary, root)
+        reuse(binary, root)
+        delayed_observer(binary, root)
