@@ -83,6 +83,9 @@ impl Editor {
         } else {
             dir
         })?;
+        // Follow a typed directory before computing its parent, including
+        // "link/.." paths where popping a lexical component would go astray.
+        let dir = dir.canonicalize().unwrap_or(dir);
         let mut menu = Menu::new(format!("Open · {}", label(&dir)));
         menu.add('p', "Enter path", field(PathField::Open));
         menu.add('r', "Recent", Action::File(File::Recent));
@@ -202,6 +205,10 @@ impl Editor {
                 format!("{base}-{i}.json")
             };
             let path = self.doc.path().with_file_name(name);
+            // Save & continue might publish the source before creating New.
+            if path == self.doc.path() {
+                continue;
+            }
             match path.symlink_metadata() {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return Ok(path.to_str().unwrap_or_default().to_owned());
@@ -248,10 +255,14 @@ impl Editor {
     }
 
     fn switch(&mut self, to: Destination, view: View) -> Result<()> {
-        let (mut next, verb) = match &to {
+        let (mut next, verb, result) = match &to {
             Destination::New(path) => {
-                let doc = Document::create(path, Workflow::default());
-                (Self::load(doc, self.jobs)?, "Created")
+                let mut next = Self::load(Document::create(path, Workflow::default()), self.jobs)?;
+                let result = next.doc.save();
+                if !next.doc.is_published() {
+                    return result;
+                }
+                (next, "Created", result)
             }
             Destination::Open(path) | Destination::Recent(path) => {
                 let loaded = Document::open(path).and_then(|doc| Self::load(doc, self.jobs));
@@ -265,7 +276,7 @@ impl Editor {
                     );
                     self.menu(menu);
                 }
-                (loaded?, "Opened")
+                (loaded?, "Opened", Ok(()))
             }
             Destination::Reload => {
                 let mut fresh = Self::load(Document::open(self.doc.path())?, self.jobs)?;
@@ -280,17 +291,8 @@ impl Editor {
                             .position(|other| n.id == other.id)
                     })
                     .unwrap_or(0);
-                (fresh, "Reloaded")
+                (fresh, "Reloaded", Ok(()))
             }
-        };
-        let result = if matches!(to, Destination::New(_)) {
-            let result = next.doc.save();
-            if !next.doc.is_published() {
-                return result;
-            }
-            result
-        } else {
-            Ok(())
         };
         next.renderer = self.renderer;
         next.fit(view);
@@ -304,9 +306,11 @@ impl Editor {
         let path = self.doc.path().to_owned();
         let mut fresh = Self::load(Document::create(&path, Workflow::default()), self.jobs)?;
         fresh.renderer = self.renderer;
-        self.files();
         let result = self.doc.delete();
         if self.doc.is_published() {
+            // Leave the confirmation even on failure. Retrying must require
+            // reviewing the current revision and making a new decision.
+            self.files();
             return result;
         }
         *self = fresh;
@@ -317,7 +321,15 @@ impl Editor {
     }
 
     pub(super) fn save_workflow(&mut self) -> Result<()> {
-        self.doc.save()?;
+        // Preserve the publication/flush distinction for I/O errors. The
+        // event loop normally shows just the innermost cause.
+        self.doc.save().map_err(|err| {
+            if err.is::<io::Error>() {
+                anyhow::anyhow!("{err:#}")
+            } else {
+                err
+            }
+        })?;
         self.saved = self.current.clone();
         self.escape();
         self.published("Saved", None, Ok(()));

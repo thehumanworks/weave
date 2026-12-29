@@ -170,6 +170,26 @@ def keyboard(binary, root, env):
     )
 
 
+def unavailable(binary, root, env):
+    # A broken state directory must not undo a visible filesystem change.
+    Path(env["WEAVE_STATE_DIR"]).write_text("unavailable")
+    path = root / "workflow.json"
+    with Screen([binary, "edit", "--text", path], root, env) as ui:
+        keys(ui, "as\rbn\rs")
+        ui.find("Recent unavailable")
+        assert len(json.loads(path.read_bytes())["nodes"]) == 1
+        new = root / "workflow-2.json"
+        assert json.loads(new.read_bytes())["nodes"] == []
+        keys(ui, "bm\r")
+        moved = root / "renamed.json"
+        assert moved.exists() and not new.exists()
+        keys(ui, "bdy")
+        ui.find("Recent unavailable")
+        assert not moved.exists()
+        ui.send(b"\x1b")
+    print("PASS unpublished Save and New, cache failure after rename and delete")
+
+
 def active(binary, root, env):
     path = root / "running"
     path.write_text(
@@ -230,6 +250,18 @@ def history(binary, root, env):
     assert result.read_text() == "data"
     result.unlink()
     with Screen([binary, "edit", old], root, env) as ui:
+        archive = root / "archive"
+        keys(ui, "bm")
+        enter_path(ui, archive)
+        keys(ui, "ua\rf")
+        ui.find("Fresh run")
+        # A new alias created during review must invalidate Apply.
+        result.hardlink_to(archive)
+        keys(ui, "y")
+        ui.find("overwrite the workflow")
+        assert len(cli("runs", old)) == 1
+        result.unlink()
+        ui.send(b"\x1b")
         keys(ui, "bm")
         enter_path(ui, result)
         before = result.read_bytes()
@@ -259,7 +291,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weave", type=Path, default=ROOT / "target/debug/weave")
     binary = parser.parse_args().weave.resolve(strict=True)
-    for test in (phone, keyboard, history, active):
+    for test in (phone, keyboard, history, active, unavailable):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             test(

@@ -280,12 +280,7 @@ impl Editor {
     fn header(&self, g: &mut Grid, v: View, graphic: bool) {
         g.fill(0, 0, v.cols, v.y as u16, style(INK, PANEL));
         let wide = v.cols >= 64;
-        let filename = self
-            .doc
-            .path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let filename = browser::label(Path::new(self.doc.path().file_name().unwrap_or_default()));
         let modified = if self.dirty() { "* " } else { "" };
         let label = if wide { "◆ WEAVE" } else { "◆" };
         g.text(1, 0, 8, label, bold(MINT, PANEL));
