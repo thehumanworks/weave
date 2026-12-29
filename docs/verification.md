@@ -157,3 +157,15 @@ The [0.2 measurements](benchmarks/0.2/) remain available. For 0.1, [standard](be
 ## Limits
 
 No physical handset, cellular connection or model quality assessment was involved. The simulator and OpenSSH checks were separate. A terminal that never forwards taps needs keyboard input. Dense layouts can obscure wires. The inspector and wiring menus show endpoint names. A writer ignoring advisory locks can race a save. Commands inherit user permissions. A process that leaves its group can escape cleanup. A failed or interrupted command may have changed the outside world. See [the execution contract](workflows.md) and [recovery guide](recovery.md) before repeating it.
+
+## Conditional execution, repetition and file management
+
+The [control-flow design](control-flow.md) separates safety from progress. Run
+`./formal/check --traces` to see why each deliberate mutation fails.
+The new checks are compositional. They share assumptions about atomic commits
+and immutable data. None models all operating system and provider behaviors.
+
+- [Selection and joins](../formal/branch/README.md) check ranking, branch activation, completion order and selective repair.
+- [Iterations](../formal/iteration/README.md) check round and attempt provenance, persisted choices, limits, owner loss and recovery.
+- [Repeated compensation](../formal/iteration_undo/README.md) checks the order of hooks and the consequences of uncertain effects.
+- [Workflow files](../formal/browser/README.md) checks conflicts, draft loss and the conditions required for rename recovery.
