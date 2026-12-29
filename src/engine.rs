@@ -145,7 +145,7 @@ enum Source {
 
 enum Readiness {
     Ready,
-    Skip,
+    Skip(String),
     Wait,
     Block(usize),
 }
@@ -216,7 +216,28 @@ impl<'a> Run<'a> {
             .chain(step.inputs.values().map(|b| (b, !join)))
         {
             match self.resolve(binding) {
-                Source::Inactive if required => return Readiness::Skip,
+                Source::Inactive if required => {
+                    // For a loop exit report the last real choice, ignoring
+                    // the suffix of inactive occurrences in the static plan.
+                    let cause = binding
+                        .0
+                        .iter()
+                        .rev()
+                        .find(|c| self.records[c.index].decision.is_some())
+                        .unwrap_or(&binding.0[0]);
+                    let source = &self.plan.steps[cause.index].id;
+                    let reason = match (&cause.arm, &self.records[cause.index].decision) {
+                        (Some(arm), Some(trace)) => {
+                            let why = trace
+                                .reasons
+                                .get(arm)
+                                .map_or("not selected", String::as_str);
+                            format!("{source}.{arm} · {why}")
+                        }
+                        _ => format!("{source} skipped"),
+                    };
+                    return Readiness::Skip(reason);
+                }
                 Source::Inactive => (),
                 Source::Active(_) => active_join_input |= !required,
                 Source::Failed(p) => {
@@ -235,7 +256,7 @@ impl<'a> Run<'a> {
         } else if wait {
             Readiness::Wait
         } else if join && !active_join_input {
-            Readiness::Skip
+            Readiness::Skip("Join has no active inputs".into())
         } else {
             Readiness::Ready
         }
@@ -404,9 +425,7 @@ impl<'a> Run<'a> {
                 continue;
             }
             self.records[i].state = match self.readiness(i) {
-                Readiness::Skip => State::Skipped {
-                    reason: "no active route".into(),
-                },
+                Readiness::Skip(reason) => State::Skipped { reason },
                 Readiness::Block(p) => State::Blocked {
                     error: format!(
                         "{} {}",
@@ -431,7 +450,7 @@ impl<'a> Run<'a> {
                 .all(|r| !matches!(r.state, State::Pending | State::Running | State::Unknown)),
             "finish interrupted work with resume before retrying"
         );
-        let mut exhausted = false;
+        let mut exhausted = None;
         let mut reopen = vec![false; self.records.len()];
         let mut changed = Vec::new();
         for (i, step) in self.plan.steps.iter().enumerate() {
@@ -443,9 +462,12 @@ impl<'a> Run<'a> {
                         };
                         matches(&step.id) || matches(&step.logical_id())
                     });
-                    let limited = selected && self.exhausted(i).is_some();
-                    exhausted |= limited;
-                    selected && !limited
+                    if selected && let Some(limit) = self.exhausted(i) {
+                        exhausted.get_or_insert((i, limit));
+                        false
+                    } else {
+                        selected
+                    }
                 }
                 State::Blocked { .. } => step.dependencies.iter().any(|&p| reopen[p]),
                 _ => false,
@@ -458,10 +480,14 @@ impl<'a> Run<'a> {
                 changed.push(i);
             }
         }
-        ensure!(
-            !changed.is_empty() || !exhausted,
-            "max_steps reached for this selection"
-        );
+        if changed.is_empty()
+            && let Some((i, limit)) = exhausted
+        {
+            anyhow::bail!(
+                "{} reached max_steps {limit}. A fresh run resets the budget",
+                self.plan.steps[i].id
+            );
+        }
         ensure!(
             !changed.is_empty(),
             "no failed or cancelled step in this selection"

@@ -207,6 +207,7 @@ def check_rounds(saved, repaired=None):
     for name in ("cycle", "generate", "left", "right", "join", "decide"):
         assert nodes[f"{name}/@4"]["status"] == "skipped"
         assert nodes[f"{name}/@4"]["attempt"] == 0
+    assert "decide/@3.false" in nodes["cycle/@4"]["reason"]
     assert nodes["publish"]["output"] == Path(f"{run}.published").read_text() == joined
 
 
@@ -374,6 +375,8 @@ def routed(saved, scores, expected):
             assert path.read_text() == MESSAGE * nodes[name]["attempt"]
         else:
             assert nodes[name]["status"] == "skipped" and not path.exists()
+            assert "route." + name in nodes[name]["reason"]
+            assert trace["reasons"][name] in nodes[name]["reason"]
     if expected:
         text = Path("published").read_text()
         assert nodes["bundle"]["output"] == text

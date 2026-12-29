@@ -4,6 +4,7 @@ mod files;
 mod flow;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
@@ -52,12 +53,16 @@ pub(crate) struct Step {
 impl Step {
     /// Iterations share one launch budget, distinct from other instances of
     /// the same preset. User identifiers cannot contain the '@' marker.
-    pub(crate) fn logical_id(&self) -> String {
-        self.id
-            .split('/')
-            .filter(|part| !part.starts_with('@'))
-            .collect::<Vec<_>>()
-            .join("/")
+    pub(crate) fn logical_id(&self) -> Cow<'_, str> {
+        // Regions cannot nest. Only an occurrence of a package needs
+        // allocation to reattach the path of a step inside the package.
+        let Some((base, occurrence)) = self.id.split_once("/@") else {
+            return Cow::Borrowed(&self.id);
+        };
+        match occurrence.split_once('/') {
+            None => Cow::Borrowed(base),
+            Some((_, inner)) => Cow::Owned(format!("{base}/{inner}")),
+        }
     }
 
     pub(crate) fn needs_undo(&self) -> bool {
