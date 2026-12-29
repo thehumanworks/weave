@@ -65,4 +65,6 @@ The first Claude rejection always uses the local fixture. The next Claude
 call, Codex review and Pi synthesis use the configured services. Add
 `--local-repair` to allow a labelled local reply on a further retry when
 Claude or Pi is unavailable. Review every new file for private diagnostics
-before sharing. Replace the set together and update the provenance table.
+before sharing. The editor regression expects these six outcomes. Keep a
+capture with different outcomes separate or update the assertions, captions
+and provenance table together.
