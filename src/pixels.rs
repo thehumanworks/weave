@@ -3,7 +3,10 @@
 use std::io::Write;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, write::ZlibEncoder};
+use sirocco::{
+    Format,
+    deflate::{Encoder, Flush, Level},
+};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Point, Stroke, Transform,
 };
@@ -104,10 +107,7 @@ impl Pixels {
 
         // The opaque background makes tiny-skia's premultiplied RGBA valid
         // straight RGBA too. Avoid a full-image conversion and a second copy.
-        // Level 3 keeps sparse canvases small over SSH during drags.
-        let mut deflate = ZlibEncoder::new(Vec::new(), Compression::new(3));
-        deflate.write_all(bitmap.data()).unwrap();
-        let bytes = deflate.finish().unwrap();
+        let mut deflate = Encoder::new(Format::Zlib, Level::new(5));
         write!(
             out,
             "\x1b[{};{}H\x1b_Ga=T,t=d,f=32,o=z,i={},p=1,q=1,C=1,z=-1,s={},v={},c={cols},r={rows},",
@@ -120,18 +120,20 @@ impl Pixels {
         .unwrap();
         // Each full chunk is 4096 base64 bytes with no padding. Only the
         // first APC carries the image and placement metadata.
-        let mut buf = [0; 4096];
-        let chunks = bytes.chunks(3072);
-        let count = chunks.len();
-        for (index, chunk) in chunks.enumerate() {
-            if index != 0 {
-                out.extend_from_slice(b"\x1b_G");
-            }
-            let more = index + 1 < count;
-            out.extend_from_slice(if more { b"m=1;" } else { b"m=0;" });
-            let n = STANDARD.encode_slice(chunk, &mut buf).unwrap();
-            out.extend_from_slice(&buf[..n]);
+        let mut compressed = [0; 3072];
+        let mut encoded = [0; 4096];
+        loop {
+            // Retain the original input for the encoder's window. It
+            // tracks consumed bytes across calls until the trailer fits.
+            let chunk = deflate.compress(bitmap.data(), &mut compressed, Flush::Finish);
+            out.extend_from_slice(if chunk.done { b"m=0;" } else { b"m=1;" });
+            let n = STANDARD.encode_slice(chunk.output, &mut encoded).unwrap();
+            out.extend_from_slice(&encoded[..n]);
             out.extend_from_slice(b"\x1b\\");
+            if chunk.done {
+                break;
+            }
+            out.extend_from_slice(b"\x1b_G");
         }
         self.last = Some((scene.clone(), size, canvas));
         true

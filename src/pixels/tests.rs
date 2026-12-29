@@ -1,7 +1,3 @@
-use std::io::Read;
-
-use flate2::read::ZlibDecoder;
-
 use super::*;
 
 const SIZE: Size = Size {
@@ -68,8 +64,7 @@ fn decode_kitty_frame_and_check_cell_alignment() {
         assert!(last || !data.contains('='));
         STANDARD.decode_vec(data, &mut bytes).unwrap();
     }
-    let mut rgba = Vec::new();
-    ZlibDecoder::new(&bytes[..]).read_to_end(&mut rgba).unwrap();
+    let rgba = sirocco::decompress(Format::Zlib, &bytes, 960 * 640 * 4).unwrap();
     assert_eq!(rgba.len(), 960 * 640 * 4);
     let pixel = |x: usize, y: usize| {
         let i = (y * 960 + x) * 4;

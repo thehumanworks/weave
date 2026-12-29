@@ -93,11 +93,17 @@ class Screen:
                     f"No complete frame. {self.pending[-300:]!r}\n{self.text()}"
                 )
             self.pending += os.read(self.master, 65536)
-            if b"\x1b[c" in self.pending:  # A real text terminal reports DA only.
-                _, _, self.pending = self.pending.partition(b"\x1b[c")
-                os.write(self.master, b"\x1b[?62;22c")
+            if b"\x1b[c" in self.pending:
+                query, _, self.pending = self.pending.partition(b"\x1b[c")
+                os.write(self.master, self.reply(query))
         frame, _, self.pending = self.pending.partition(END)
-        self.stream.feed(frame.replace(b"\x1b[?2026h", b""))
+        self.stream.feed(self.decode(frame.replace(b"\x1b[?2026h", b"")))
+
+    def reply(self, query):
+        return b"\x1b[?62;22c"
+
+    def decode(self, frame):
+        return frame
 
     def text(self):
         return "\n".join(self.screen.display)

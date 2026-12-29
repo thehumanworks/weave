@@ -70,7 +70,9 @@ def usage(pid):
 
 
 class Terminal:
-    def __init__(self, fd, kitty):
+    def __init__(self, fd, kitty, diamond):
+        self.label_col = 13 if diamond else 42
+        self.handle = self.label_col + 8
         self.fd = fd
         self.kitty = kitty
         self.pending = b""
@@ -118,14 +120,26 @@ class Terminal:
             # even when the grid diff starts several cells before it.
             text = re.sub(rb"\x1b\[[0-9;]*m", b"", APC.sub(b"", frame))
             for row, col, run in CUP.findall(text.decode()):
-                if row == "14" and "stream" in run and int(col) + run.index("stream") == 42 + dx:
+                if (
+                    row == "14"
+                    and "stream" in run
+                    and int(col) + run.index("stream") == self.label_col + dx
+                ):
                     if self.kitty:
-                        if not images or b"a=T" not in images[0] or b"m=0;" not in images[-1]:
-                            raise RuntimeError("missing complete Kitty image for movement")
+                        if (
+                            not images
+                            or b"a=T" not in images[0]
+                            or b"m=0;" not in images[-1]
+                        ):
+                            raise RuntimeError(
+                                "missing complete Kitty image for movement"
+                            )
                     elif images:
                         raise RuntimeError("unexpected image in text mode")
                     return self.arrival
-        raise TimeoutError(f"missing card frame for offset {dx}, last text {text[-500:]!r}")
+        raise TimeoutError(
+            f"missing card frame for offset {dx}, last text {text[-500:]!r}"
+        )
 
     def drain(self, until):
         while self.read_until(END, until) is not None:
@@ -141,7 +155,7 @@ def measure(term, pid, case, samples, ticks):
                 raise TimeoutError("streaming shell did not start")
             term.drain(monotonic() + 0.02)
     if case != "idle":
-        os.write(term.fd, b"\x1b[<0;50;14M")
+        os.write(term.fd, f"\x1b[<0;{term.handle};14M".encode())
         term.expect(END)
 
     initial = ticks.stat().st_size if case == "stream" else 0
@@ -152,7 +166,7 @@ def measure(term, pid, case, samples, ticks):
     for i in range(samples):
         if case != "idle":
             dx = 11 - abs(i % 20 - 10)  # 1 … 11 … 2, always finish off the origin
-            move = f"\x1b[<32;{50 + dx};14M".encode()
+            move = f"\x1b[<32;{term.handle + dx};14M".encode()
             sent = monotonic()
             os.write(term.fd, move)
             latencies.append((term.card(dx) - sent) * 1000)
@@ -183,7 +197,7 @@ def measure(term, pid, case, samples, ticks):
             result[f"p{p}_ms"] = round(latencies[math.ceil(p * samples / 100) - 1], 3)
         # Save and quit. A pan could also move the label, but cannot move the
         # node in the persisted document.
-        os.write(term.fd, f"\x1b[<0;{50 + dx};14mqs".encode())
+        os.write(term.fd, f"\x1b[<0;{term.handle + dx};14mqs".encode())
         expected = {"x": dx, "y": 0}
     else:
         os.write(term.fd, b"q")
@@ -192,25 +206,57 @@ def measure(term, pid, case, samples, ticks):
     return result, expected
 
 
-def trial(binary, kitty, case, samples):
+def trial(binary, kitty, case, samples, diamond=False, scale=1):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "bench.json"
         path.with_name("producer.py").write_text(PRODUCER)
         task = {
             "kind": "shell",
-            "command": "exec " + shlex.join([sys.executable, "-I", "-S", "producer.py"]),
+            "command": "exec "
+            + shlex.join([sys.executable, "-I", "-S", "producer.py"]),
         }
         node = {"id": "stream", "task": task, "position": {"x": 0, "y": 0}}
-        path.write_text(json.dumps({"version": 1, "nodes": [node], "edges": []}))
+        nodes, edges = [node], []
+        if diamond:
+            for name, y in [("review_a", -6), ("review_b", 6)]:
+                nodes.append(
+                    {
+                        "id": name,
+                        "position": {"x": 31, "y": y},
+                        "task": {
+                            "kind": "shell",
+                            "command": "wc -c",
+                            "inputs": {"data": "text"},
+                        },
+                    }
+                )
+                edges.append({"from": "stream.out", "to": name + ".data"})
+                edges.append({"from": name + ".out", "to": "join." + name})
+            nodes.append(
+                {
+                    "id": "join",
+                    "position": {"x": 58, "y": -1},
+                    "task": {
+                        "kind": "shell",
+                        "command": "cat",
+                        "inputs": {"review_a": "text", "review_b": "text"},
+                    },
+                }
+            )
+        path.write_text(json.dumps({"version": 1, "nodes": nodes, "edges": edges}))
         master, slave = pty.openpty()
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 1000, 600))
+            fcntl.ioctl(
+                slave,
+                termios.TIOCSWINSZ,
+                struct.pack("HHHH", 30, 100, 1000 * scale, 600 * scale),
+            )
             args = [binary, "edit", *([] if kitty else ["--text"]), path.name]
             with subprocess.Popen(
                 args, cwd=directory, stdin=slave, stdout=slave, stderr=slave
             ) as proc:
                 try:
-                    term = Terminal(master, kitty)
+                    term = Terminal(master, kitty, diamond)
                     term.open()
                     result, expected = measure(
                         term, proc.pid, case, samples, path.with_name("ticks")
@@ -236,13 +282,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/weave"))
     parser.add_argument("--samples", type=int, default=120)
+    parser.add_argument(
+        "--diamond", action="store_true", help="exercise a four-node fork and join"
+    )
+    parser.add_argument(
+        "--scale",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="pixel pitch, 10×20 or 20×40",
+    )
     args = parser.parse_args()
     if not 10 <= args.samples <= 600:
         parser.error("use 10 to 600 samples")
     binary = args.binary.resolve(strict=True)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     results = [
-        trial(binary, kitty, case, args.samples)
+        trial(binary, kitty, case, args.samples, args.diamond, args.scale)
         for kitty in (False, True)
         for case in ("idle", "drag", "stream")
     ]
@@ -257,7 +313,8 @@ if __name__ == "__main__":
                 "samples": args.samples,
                 "target_hz": HZ,
                 "grid": "100x30",
-                "pixels": "1000x600",
+                "pixels": f"{1000 * args.scale}x{600 * args.scale}",
+                "fixture": "diamond" if args.diamond else "single",
                 "results": results,
             },
             indent=2,
