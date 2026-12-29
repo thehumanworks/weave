@@ -100,3 +100,82 @@ fn stored_statuses_round_trip_through_the_report_contract() {
         assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);
     }
 }
+
+#[test]
+fn repeated_compensation_matches_tlc_after_every_interruption() {
+    // The TLC projection omits the loop headers and local decisions. Compile
+    // real occurrences so qualified IDs and topology are part of the check.
+    let mut plan = parse(br#"{
+        "version":1,
+        "nodes":[
+            {"id":"seed","task":{"kind":"shell","command":"printf false","output":"json"}},
+            {"id":"round","task":{"kind":"loop","format":"json","max_iterations":2}},
+            {"id":"generate","task":{"kind":"shell","inputs":{"in":"json"},"command":"cat","output":"json"}},
+            {"id":"choose","task":{"kind":"decision","mode":"if"}},
+            {"id":"publish","task":{"kind":"shell","inputs":{"in":"json"},"command":"cat"}}
+        ],
+        "edges":[
+            {"from":"seed.out","to":"round.seed"},
+            {"from":"round.out","to":"generate.in"},
+            {"from":"generate.out","to":"choose.in"},
+            {"from":"choose.false","to":"round.again"},
+            {"from":"choose.true","to":"publish.in"}
+        ]
+    }"#).unwrap().validate().unwrap();
+    let slots = ["seed", "generate/@1", "generate/@2", "publish"]
+        .map(|name| plan.steps.iter().position(|step| step.id == name).unwrap());
+    let fixtures = include_str!("../../formal/iteration_undo/orders.tsv");
+    assert_eq!(fixtures.lines().count(), 72);
+    for row in fixtures.lines() {
+        let [outcomes, hooks, names]: [&str; 3] =
+            row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let mut records = vec![Record::default(); plan.len()];
+        for (j, i) in slots.into_iter().enumerate() {
+            *plan.steps[i].task.compensate_mut().unwrap() =
+                (hooks.as_bytes()[j] == b'1').then(|| ":".to_owned());
+            records[i].state = match outcomes.as_bytes()[j] {
+                b'S' => State::Succeeded {
+                    output: "true".into(),
+                },
+                b'K' => State::Skipped {
+                    reason: "unselected".into(),
+                },
+                b'B' => State::Blocked {
+                    error: "dependency".into(),
+                },
+                b'F' => State::Failed {
+                    error: "failed".into(),
+                },
+                _ => panic!("bad fixture {row}"),
+            };
+        }
+        let expected: Vec<_> = names.split(',').filter(|s| *s != "-").collect();
+        let mut done = BTreeMap::new();
+        let pending = |done: &BTreeMap<_, _>| {
+            undo_order(&plan, &records, done)
+                .into_iter()
+                .map(|i| plan.steps[i].id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pending(&done), expected, "{row}");
+        for (j, &name) in expected.iter().enumerate() {
+            for state in [
+                State::Unknown,
+                State::Failed {
+                    error: "verify effect".into(),
+                },
+            ] {
+                done.insert(
+                    name.to_owned(),
+                    Record {
+                        state,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(pending(&done), expected[j..], "{row}");
+            }
+            done.get_mut(name).unwrap().state = State::Succeeded { output: "".into() };
+            assert_eq!(pending(&done), expected[j + 1..], "{row}");
+        }
+    }
+}
