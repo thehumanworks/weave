@@ -284,7 +284,10 @@ def iteration_limit():
     assert final["status"] == "limited" and final["decision"]["selected"] == ["false"]
     assert saved["nodes"]["publish"]["status"] == "blocked"
     assert not Path(f"{run}.published").exists()
-    cli("retry", run, code=2)
+    guidance = subprocess.run([EXE, "show", run], env=ENV, timeout=10,
+                              capture_output=True, check=True).stderr
+    assert b"Preview with weave retry" not in guidance and b"limit" in guidance
+    assert "max_iterations" in cli("retry", run, code=2)["error"]
     assert cli("show", run) == saved
 
 

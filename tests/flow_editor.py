@@ -80,6 +80,9 @@ def inspect_saved(name, status, selection, cast=None):
         ui.tap("Menu", last=True)
         choose(ui, "Runs")
         choose(ui, status)
+        if selection == "max_iterations":
+            ui.find("Limit")
+            assert "Retry failed" not in "\n".join(ui.screen.display)
         choose(ui, "Inspect results")
         ui.find(selection)
         ui.elapsed += 2.5

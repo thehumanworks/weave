@@ -451,7 +451,13 @@ fn guidance(saved: &Saved) {
     }
     let next = match saved.info.status {
         Status::Interrupted => "resume",
-        Status::Cancelled | Status::Failed => "retry",
+        Status::Cancelled | Status::Failed if saved.can_retry(None) => "retry",
+        Status::Cancelled | Status::Failed => {
+            eprintln!(
+                "Execution limit reached. Inspect the step limits, then edit the workflow and start a new run."
+            );
+            return;
+        }
         Status::RollbackFailed | Status::RollbackInterrupted => "rollback",
         _ => return,
     };

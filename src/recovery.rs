@@ -98,11 +98,19 @@ pub struct Saved {
     #[serde(skip)]
     pub plan: Plan,
     can_rollback: bool,
+    #[serde(skip)]
+    retryable: Vec<usize>,
 }
 
 impl Saved {
     pub fn can_rollback(&self) -> bool {
         self.can_rollback
+    }
+
+    pub fn can_retry(&self, from: Option<&str>) -> bool {
+        self.retryable
+            .iter()
+            .any(|&i| self.plan.steps[i].in_scope(from))
     }
 
     pub fn failed_hook(&self) -> Option<&str> {
@@ -234,6 +242,16 @@ impl Snapshot {
 
     fn saved(mut self, info: Summary) -> Saved {
         let can_rollback = self.can_rollback(info.status);
+        let retryable =
+            if matches!(info.status, Status::Failed | Status::Cancelled) && !self.unknown() {
+                self.with_run(1, |run| {
+                    run.retry_targets()
+                        .filter_map(|(i, limit)| limit.is_none().then_some(i))
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
         if info.status.rollback() {
             for i in self.undo_order() {
                 self.rollback
@@ -258,12 +276,13 @@ impl Snapshot {
             workflow: self.workflow,
             plan: self.plan,
             can_rollback,
+            retryable,
         }
     }
 
     // Borrow the validated topology while moving potentially large retained
     // outputs into the scheduler. A failed transition discards this view.
-    fn change<T>(&mut self, jobs: usize, f: impl FnOnce(&mut Run<'_>) -> Result<T>) -> Result<T> {
+    fn with_run<T>(&mut self, jobs: usize, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
         let mut run = Run::restore(&self.plan, jobs, std::mem::take(&mut self.records));
         let result = f(&mut run);
         self.records = run.records;
@@ -361,7 +380,7 @@ fn prepare(info: &Summary, data: &mut Snapshot, action: &Action) -> Result<Vec<u
                 !status.rollback(),
                 "rollback has started. Use retry --all for a new run"
             );
-            return data.change(1, |run| run.retry(from.as_deref()));
+            return data.with_run(1, |run| run.retry(from.as_deref()));
         }
         Action::Resume => {
             ensure!(
@@ -377,7 +396,7 @@ fn prepare(info: &Summary, data: &mut Snapshot, action: &Action) -> Result<Vec<u
             // An operator can abandon unstarted work after a crash. Never
             // force a new forward effect just to undo a completed one.
             if status == Status::Interrupted {
-                return data.change(1, |run| Ok(run.settle(0, true)));
+                return data.with_run(1, |run| Ok(run.settle(0, true)));
             }
         }
     }
@@ -538,7 +557,7 @@ fn drive(
     }
     let stopped = || format!("run {id} stopped. Inspect its saved state");
     if !journal.info.status.rollback() {
-        data.change(jobs, |run| {
+        data.with_run(jobs, |run| {
             let plan = run.plan;
             let mut new_failure = false;
             run.drive(
@@ -682,7 +701,7 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
             matches!(data.records[i].state, State::Unknown),
             "only unknown attempts can be resolved"
         );
-        let changed = data.change(1, |run| {
+        let changed = data.with_run(1, |run| {
             let mut trace = None;
             run.records[i].state = match decision {
                 Resolution::Failed => failed(),

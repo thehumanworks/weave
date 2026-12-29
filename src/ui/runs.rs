@@ -96,6 +96,13 @@ impl Editor {
         }
 
         let can_rollback = saved.can_rollback();
+        let can_retry = saved.can_retry(None);
+        let selected = self
+            .selected()
+            .ok()
+            .map(|n| &n.id)
+            .filter(|id| saved.can_retry(Some(id)))
+            .cloned();
         let failed_hook = saved.failed_hook().map(str::to_owned);
         self.live.load(saved);
         let mut menu = Menu::new(format!(
@@ -113,25 +120,22 @@ impl Editor {
         {
             menu.add('x', "Resolve unknown", Action::Unknown);
         } else if !matches!(status, Status::Running | Status::RollingBack) {
-            if matches!(status, Status::Failed | Status::Cancelled) {
+            if can_retry {
                 let label = if status == Status::Cancelled {
                     "Retry cancelled"
                 } else {
                     "Retry failed"
                 };
                 menu.add('t', label, Action::Plan(Op::Retry(None)));
-                let node = self.selected()?.id.clone();
-                if self
-                    .live
-                    .members(&node)
-                    .any(|(_, r)| matches!(r.state, State::Failed { .. } | State::Cancelled))
-                {
+                if let Some(node) = selected {
                     menu.add(
                         's',
                         format!("Retry selected · {node}"),
                         Action::Plan(Op::Retry(Some(node))),
                     );
                 }
+            } else if matches!(status, Status::Failed | Status::Cancelled) {
+                menu.title = "Limit reached · edit cap and run again".into();
             }
             if status == Status::Interrupted {
                 menu.add('m', "Resume pending", Action::Plan(Op::Resume));

@@ -65,6 +65,14 @@ impl Step {
         }
     }
 
+    pub(crate) fn in_scope(&self, from: Option<&str>) -> bool {
+        from.is_none_or(|name| {
+            let matches =
+                |id: &str| id == name || id.strip_prefix(name).is_some_and(|s| s.starts_with('/'));
+            matches(&self.id) || matches(&self.logical_id())
+        })
+    }
+
     pub(crate) fn needs_undo(&self) -> bool {
         self.task.is_process()
             || self.task.destination().is_some()

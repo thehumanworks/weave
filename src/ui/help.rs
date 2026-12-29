@@ -226,7 +226,7 @@ const FLOW: &[(u32, &str)] = &[
     ),
     (
         INK,
-        "Only If or a model with Top K 1 can feed again. Other inputs from outside the loop stay fixed. Leave through the deciding node. Keep file writers after the exit. Nested loops are unsupported.",
+        "Only If or a model with Top K 1 can feed again. Other inputs from outside the loop stay fixed. The closing Decision waits for every step of the round to succeed or skip. Leave through that Decision. Put file writers after the exit. Nested loops are unsupported.",
     ),
     (MINT, "\nLimits and retry"),
     (

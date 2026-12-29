@@ -26,7 +26,7 @@ The graph, original working directory and earlier outputs are pinned. Environmen
 
 Inspect **u** in the editor or `weave show ID --history`. A re-opened file keeps its original node IDs. Each occurrence has its own history such as `generate/@1`, `generate/@2`. A node inside a repeated package might be `bundle/@2/review`. Try `weave retry ID --from generate/@2 --dry-run` or select Generate and choose Retry selected for the logical node. A repair retains successful earlier rounds and parallel siblings. The latest attempt counter of each occurrence survives crashes. `max_steps` sums starts across all occurrences of that logical step. Only a fresh run resets it.
 
-An excluded branch has no value or effect. A selected feedback arm at the last permitted round retains its evidence and reports `limited`. Replaying the same final answer cannot give it another round. Start the edited workflow to raise a limit. Each successful hooked occurrence rolls back once in reverse plan order, with that occurrence's output on stdin. An unconfirmed undo always requires reconciliation.
+An excluded branch has no value or effect. A selected feedback arm at the last permitted round retains its evidence and reports `limited`. Replaying the same final answer cannot give it another round. Start the edited workflow to raise a limit. The editor hides Retry for exhausted steps and the CLI stops suggesting it when nothing is eligible. Each successful hooked occurrence rolls back once in reverse plan order, with that occurrence's output on stdin. An unconfirmed undo always requires reconciliation.
 
 [Decision selection, budgets and credentials](routing.md)
 

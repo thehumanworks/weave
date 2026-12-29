@@ -451,6 +451,16 @@ impl<'a> Run<'a> {
         changed
     }
 
+    // Use the same candidates for recovery menus and actual retry. Preserve
+    // the exhausted limit so an explicit CLI request can explain the refusal.
+    pub(crate) fn retry_targets(&self) -> impl Iterator<Item = (usize, Option<u32>)> {
+        self.records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r.state, State::Failed { .. } | State::Cancelled))
+            .map(|(i, _)| (i, self.exhausted(i)))
+    }
+
     /// Reopen a failed frontier and its blocked descendants, including control
     /// dependencies introduced by packages. Committed successes never change.
     pub fn retry(&mut self, from: Option<&str>) -> Result<Vec<usize>> {
@@ -462,26 +472,20 @@ impl<'a> Run<'a> {
         );
         let mut exhausted = None;
         let mut reopen = vec![false; self.records.len()];
+        for (i, limit) in self.retry_targets() {
+            if self.plan.steps[i].in_scope(from) {
+                if let Some(limit) = limit {
+                    exhausted.get_or_insert((i, limit));
+                } else {
+                    reopen[i] = true;
+                }
+            }
+        }
         let mut changed = Vec::new();
         for (i, step) in self.plan.steps.iter().enumerate() {
-            reopen[i] = match self.records[i].state {
-                State::Failed { .. } | State::Cancelled => {
-                    let selected = from.is_none_or(|name| {
-                        let matches = |id: &str| {
-                            id == name || id.strip_prefix(name).is_some_and(|s| s.starts_with('/'))
-                        };
-                        matches(&step.id) || matches(&step.logical_id())
-                    });
-                    if selected && let Some(limit) = self.exhausted(i) {
-                        exhausted.get_or_insert((i, limit));
-                        false
-                    } else {
-                        selected
-                    }
-                }
-                State::Blocked { .. } => step.dependencies.iter().any(|&p| reopen[p]),
-                _ => false,
-            };
+            if matches!(self.records[i].state, State::Blocked { .. }) {
+                reopen[i] = step.dependencies.iter().any(|&p| reopen[p]);
+            }
             if reopen[i] {
                 self.records[i] = Record {
                     attempt: self.records[i].attempt,
@@ -497,6 +501,19 @@ impl<'a> Run<'a> {
                 "{} reached max_steps {limit}. A fresh run resets the budget",
                 self.plan.steps[i].id
             );
+        }
+        if changed.is_empty()
+            && let Some(error) = self
+                .plan
+                .steps
+                .iter()
+                .zip(&self.records)
+                .find_map(|(s, r)| match &r.state {
+                    State::Limited { error } if s.in_scope(from) => Some(error),
+                    _ => None,
+                })
+        {
+            anyhow::bail!("{error}. Review the limit and start a new run");
         }
         ensure!(
             !changed.is_empty(),

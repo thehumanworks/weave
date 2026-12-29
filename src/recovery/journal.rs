@@ -199,7 +199,7 @@ fn snapshot(conn: &Connection, info: &Summary) -> Result<Snapshot> {
         records,
         rollback,
     };
-    snapshot.change(1, |run| run.check_evidence())?;
+    snapshot.with_run(1, |run| run.check_evidence())?;
     Ok(snapshot)
 }
 
