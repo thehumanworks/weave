@@ -97,7 +97,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let cancel = interrupt_flag()?;
             let jobs = workers.jobs.into();
             if ephemeral {
-                let report = workflow.validate()?.run(jobs, &cancel, observe(json))?;
+                let report =
+                    workflow
+                        .validate()?
+                        .run_at(Some(&file), jobs, &cancel, observe(json))?;
                 if json {
                     write_json(&report)?;
                 } else {
@@ -194,6 +197,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Validate { file } => {
             let doc = Document::open(&file)?;
             let plan = doc.workflow.validate()?;
+            plan.check_at(Some(&file))?;
             println!(
                 "Valid · {} nodes · {} steps",
                 doc.workflow.nodes.len(),

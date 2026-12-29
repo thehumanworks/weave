@@ -15,6 +15,23 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 
 use crate::model::DataType;
 
+// Validation and ephemeral runs must know which paths are private even before
+// any state directory exists. Only Local::open requires a configured directory.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    let var = |name| {
+        std::env::var_os(name)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    var("WEAVE_STATE_DIR")
+        .or_else(|| {
+            var("XDG_STATE_HOME")
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("weave"))
+        })
+        .or_else(|| var("HOME").map(|p| p.join(".local/state/weave")))
+}
+
 pub(crate) fn open_input(path: &Path) -> Result<File> {
     // Check the actual descriptor. A FIFO must never block waiting for a writer.
     let file = File::options()

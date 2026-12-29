@@ -533,6 +533,7 @@ impl Editor {
             }
             Validate => {
                 let plan = self.graph().validate()?;
+                plan.check_at(Some(self.doc.path()))?;
                 self.escape();
                 self.notice(format!("Valid · {} steps", plan.len()));
             }

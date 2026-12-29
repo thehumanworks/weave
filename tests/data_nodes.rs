@@ -328,3 +328,46 @@ fn damaged_media_prevents_retry_before_new_effects_but_not_a_fresh_run() {
     report(dir, &["forget", id], 0);
     assert!(!media.exists());
 }
+
+#[test]
+fn file_aliases_are_rejected_before_processes_or_new_journal_intents() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("child")).unwrap();
+    symlink(dir.join("child"), dir.join("alias")).unwrap();
+    for path in ["alias/../flow.json", "alias/../state/weave.sqlite3"] {
+        flow(
+            dir,
+            json!({"version":1,"nodes":[
+            {"id":"first","task":{"kind":"shell","command":"touch sentinel; printf output"}},
+            {"id":"dest","task":{"kind":"text_output","path":path,"overwrite":true}}
+        ],"edges":[{"from":"first.out","to":"dest.in"}]}),
+        );
+        let original = fs::read(dir.join("flow.json")).unwrap();
+        cli(dir, &["validate", "flow.json"], 2);
+        report(dir, &["run", "flow.json", "--ephemeral"], 2);
+        report(dir, &["run", "flow.json"], 2);
+        assert!(!dir.join("sentinel").exists());
+        assert_eq!(original, fs::read(dir.join("flow.json")).unwrap());
+        assert_eq!(report(dir, &["runs"], 0), json!([]));
+    }
+    // A valid destination can become an alias after a run. The old snapshot
+    // must still be viewable and retry must leave its revision unchanged.
+    flow(
+        dir,
+        json!({"version":1,"nodes":[
+        {"id":"first","task":{"kind":"shell","command":"echo x >> sentinel"}},
+        {"id":"dest","task":{"kind":"text_output","path":"alias/flow.json","overwrite":true}}
+    ],"edges":[{"from":"first.out","to":"dest.in"}]}),
+    );
+    let run = report(dir, &["run", "flow.json"], 0);
+    let id = run["run_id"].as_str().unwrap();
+    fs::remove_file(dir.join("alias")).unwrap();
+    symlink(dir, dir.join("alias")).unwrap();
+    report(dir, &["retry", id, "--from", "first"], 2);
+    report(dir, &["retry", id, "--all"], 2);
+    let after = report(dir, &["show", id], 0);
+    assert_eq!(run["revision"], after["revision"]);
+    assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"x\n");
+}

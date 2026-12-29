@@ -236,6 +236,10 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub fn check_evidence(&self, path: &Path) -> Result<()> {
+        crate::plan::check_outside_state(path, &self.db.dir)
+    }
+
     pub fn store(&self) -> crate::storage::Store {
         crate::storage::Store::for_run(&self.db.dir, &self.info.run_id)
     }
@@ -244,6 +248,7 @@ impl Journal {
         let bytes = document::encode(&data.workflow)?;
         let (cwd, identity) = working_directory()?;
         let source = source(file)?;
+        data.plan.check_at(Some(&source))?;
         let mut db = Local::open(SCHEMA)?;
         let id: String = db
             .conn

@@ -1,5 +1,4 @@
 //! The SQLite connection owns database locks. Separate flock handles own runs.
-use std::env;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -20,20 +19,7 @@ pub(super) struct Local {
 
 impl Local {
     pub fn open(schema: &str) -> Result<Self> {
-        let var = |name| {
-            env::var_os(name)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        };
-        let dir = if let Some(dir) = var("WEAVE_STATE_DIR") {
-            dir
-        } else if let Some(root) = var("XDG_STATE_HOME").filter(|p| p.is_absolute()) {
-            root.join("weave")
-        } else {
-            var("HOME")
-                .context("set WEAVE_STATE_DIR or HOME")?
-                .join(".local/state/weave")
-        };
+        let dir = crate::storage::state_dir().context("set WEAVE_STATE_DIR or HOME")?;
         Self::open_in(&dir, schema)
     }
 

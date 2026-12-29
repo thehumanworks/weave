@@ -389,6 +389,18 @@ impl Plan {
         cancel: &AtomicBool,
         observe: impl Fn(Update<'_>) + Sync,
     ) -> Result<Report> {
+        self.run_at(None, jobs, cancel, observe)
+    }
+
+    /// Protect the source of an ephemeral run when a workflow path is known.
+    pub fn run_at(
+        &self,
+        file: Option<&std::path::Path>,
+        jobs: usize,
+        cancel: &AtomicBool,
+        observe: impl Fn(Update<'_>) + Sync,
+    ) -> Result<Report> {
+        self.check_at(file)?;
         ensure!(
             self.on_failure == OnFailure::Keep,
             "ephemeral execution cannot perform automatic rollback. Use a saved run or set on_failure to keep"

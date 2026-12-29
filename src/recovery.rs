@@ -346,6 +346,9 @@ fn prepare(info: &Summary, data: &mut Snapshot, action: &Action) -> Result<Vec<u
         !data.unknown(),
         "outcome unknown. Verify that orphaned processes have stopped, then use weave resolve"
     );
+    if !matches!(action, Action::Rollback) {
+        data.plan.check_at(Some(&info.source))?;
+    }
     match action {
         Action::Fresh => {
             data.records.fill(Record::default());
@@ -431,27 +434,18 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 kind: step.task.kind(),
                 template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
-                instruction: if step.task.is_writer()
-                    || matches!(step.task, crate::model::Primitive::FileInput(_))
-                {
-                    let action = if !step.task.is_writer() {
-                        "read"
-                    } else if step.task.overwrite() {
-                        "replace"
-                    } else if step.task.destination().is_some() {
-                        "create"
-                    } else {
-                        "result"
-                    };
-                    format!(
-                        "{action} {} {}",
-                        step.task.output().name(),
-                        step.task.instruction()
-                    )
-                    .trim_end()
-                    .to_string()
-                } else {
-                    step.task.instruction().to_owned()
+                instruction: match &step.task {
+                    Primitive::FileInput(input) => {
+                        format!("read {} {:?}", input.format.name(), input.path)
+                    }
+                    t if t.is_writer() => match t.destination() {
+                        Some(path) => {
+                            let op = if t.overwrite() { "replace" } else { "create" };
+                            format!("{op} {} {path:?}", t.output().name())
+                        }
+                        None => format!("result {}", t.output().name()),
+                    },
+                    t => t.instruction().to_owned(),
                 },
             }
         };
@@ -676,6 +670,7 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
         data.records[i].state = match decision {
             Resolution::Failed => failed(),
             Resolution::Output(path) => {
+                journal.check_evidence(&path)?;
                 let step = &data.plan.steps[i];
                 let task = &step.task;
                 let store = journal.store();
