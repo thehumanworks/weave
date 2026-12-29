@@ -19,6 +19,12 @@ pub enum DataType {
     Json,
 }
 
+impl DataType {
+    fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+}
+
 // A type is a JSON string. Derived unit-enum readers also accept objects,
 // which would silently rewrite invalid declarations when the UI saves.
 impl<'de> Deserialize<'de> for DataType {
@@ -249,7 +255,8 @@ pub struct Shell {
     pub compensate: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: Ports,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DataType::is_text")]
+    #[schemars(extend("default" = DataType::default()))]
     pub output: DataType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400000))]

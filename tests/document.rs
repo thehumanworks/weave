@@ -268,3 +268,16 @@ fn layout_cli_fills_only_absent_positions_then_leaves_the_file_untouched() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn a_maximum_sized_compact_file_may_omit_shell_output() -> Result<()> {
+    let raw = r#"{"version":1,"nodes":[{"id":"x","task":{"kind":"shell","command":"echo hello"}}],"edges":[],"$schema":""}"#;
+    let input = raw.replace(
+        r#""$schema":"""#,
+        &format!(r#""$schema":"{}""#, "x".repeat(8 * 1024 * 1024 - raw.len())),
+    );
+    let workflow = parse(input.as_bytes())?;
+    workflow.validate()?;
+    assert_eq!(parse(&encode(&workflow)?)?, workflow);
+    Ok(())
+}

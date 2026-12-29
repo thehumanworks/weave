@@ -5,8 +5,7 @@
       "id": "diff",
       "task": {
         "kind": "shell",
-        "command": "git diff --staged",
-        "output": "text"
+        "command": "git diff --staged"
       },
       "position": {
         "x": 3,
