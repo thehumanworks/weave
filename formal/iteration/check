@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--update|--traces) ;;
+    *) echo "usage: ./formal/iteration/check [--update|--traces]" >&2; exit 2 ;;
+esac
+
+if ! command -v tlc >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/iteration/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Iteration.tla ./*.cfg "$work/"
+(
+    cd "$work"
+    run_model() {
+        name=$1 expected=$2 message=$3
+        code=0
+        tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Iteration >"$name.log" 2>&1 || code=$?
+        if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+            cat "$name.log" >&2
+            exit 1
+        fi
+        printf 'Iteration %s  ' "$name"
+        if [ "$expected" = 0 ]; then
+            grep '^[0-9]* states generated' "$name.log"
+        else
+            printf 'Expected counterexample found. %s\n' "$message"
+        fi
+    }
+    run_model Single 0 'No error has been found.'
+    run_model Check 0 'No error has been found.'
+    run_model Progress 0 'No error has been found.'
+    run_model Stale 12 'Invariant FreshInputs is violated.'
+    run_model Local 12 'Invariant WithinBudget is violated.'
+    run_model Refund 12 'Invariant WithinBudget is violated.'
+    run_model Overflow 12 'Invariant WithinLoop is violated.'
+    run_model Replay 13 'Action property NoReplay is violated.'
+    run_model Unknown 13 'Action property NoReplay is violated.'
+    run_model Abandoned 13 'Temporal properties were violated.'
+    if [ "$*" = --traces ]; then
+        cat Stale.log Local.log Refund.log Overflow.log Replay.log Unknown.log Abandoned.log
+    fi
+
+    awk -F '"' 'BEGIN {OFS="\t"} NF != 13 {exit 1} {print $2,$4,$6,$8,$10,$12}' Single.out Check.out Progress.out > rows
+    sort -u rows > transitions.tsv
+    awk 'seen[$1,$2,$3]++ {exit 1} END {if (NR != 18) exit 1}' transitions.tsv
+)
+if [ "$*" = --update ]; then
+    cp "$work/transitions.tsv" transitions.tsv
+else
+    diff -u transitions.tsv "$work/transitions.tsv"
+fi
