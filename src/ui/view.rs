@@ -792,13 +792,46 @@ impl Editor {
             blocks.push((VIOLET, "\nROLLBACK COMMAND".into()));
             blocks.push((INK, command.into()));
         }
-        if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
-            && let Some(model) = &a.model
-        {
+        if let Some(model) = p.model() {
             blocks.push((MUTED, format!("Model · {model}").into()));
         }
         blocks.push((MUTED, format!("\nTimeout · {} ms", p.timeout_ms()).into()));
     }
+}
+
+// Prefer a space when a word would straddle a row. Long names, paths and
+// command text still wrap at grapheme boundaries. Keep all bytes in order.
+fn paragraph_row(line: &str, width: u16) -> (&str, &str) {
+    let mut left = usize::from(width);
+    let mut space = 0;
+    let mut word = false;
+    for (i, g) in line.grapheme_indices(true) {
+        let Some(rest) = left.checked_sub(g.width().max(1)) else {
+            if g == " " {
+                return line.split_at(i + 1);
+            }
+            return line.split_at(if space > 0 { space } else { i });
+        };
+        left = rest;
+        if g != " " {
+            word = true;
+        } else if word {
+            space = i + 1;
+        }
+    }
+    (line, "")
+}
+
+#[test]
+fn wrap_narrow_reviews_without_splitting_words_or_clusters() {
+    let line = "May repeat effects. Uses saved results.";
+    assert_eq!(
+        paragraph_row(line, 34),
+        ("May repeat effects. Uses saved ", "results.")
+    );
+    assert_eq!(paragraph_row("from review", 4), ("from ", "review"));
+    assert_eq!(paragraph_row("  longname", 6), ("  long", "name"));
+    assert_eq!(paragraph_row("界e\u{301}界", 3), ("界e\u{301}", "界"));
 }
 
 fn paragraphs(
@@ -816,19 +849,11 @@ fn paragraphs(
         for line in text.lines() {
             let mut remaining = line;
             loop {
-                let mut cells = 0;
-                let mut end = 0;
-                for ch in remaining.graphemes(true) {
-                    cells += ch.width().max(1);
-                    if cells > w as usize {
-                        break;
-                    }
-                    end += ch.len();
-                }
-                if end == 0 && !remaining.is_empty() {
+                let (row, tail) = paragraph_row(remaining, w);
+                if row.is_empty() && !tail.is_empty() {
                     break;
                 }
-                rows.push_back((*fg, &remaining[..end]));
+                rows.push_back((*fg, row));
                 count += 1;
                 if rows.len() > h as usize {
                     rows.pop_front();
@@ -836,7 +861,7 @@ fn paragraphs(
                 if count >= scroll.saturating_add(h as usize) {
                     break 'block;
                 }
-                remaining = &remaining[end..];
+                remaining = tail;
                 if remaining.is_empty() {
                     break;
                 }

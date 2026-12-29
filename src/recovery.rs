@@ -138,6 +138,30 @@ pub enum Resolution {
     Undone,
 }
 
+/// Node IDs are arbitrary. Show the actual tool before approving a retry.
+#[derive(Debug, Serialize)]
+pub struct PreviewCommand {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub instruction: String,
+}
+
+impl PreviewCommand {
+    pub fn heading(&self, step: &str) -> String {
+        let mut heading = step.to_owned();
+        if self.kind != step {
+            heading.push_str(" · ");
+            heading.push_str(self.kind);
+        }
+        if let Some(model) = &self.model {
+            heading.push_str(" · ");
+            heading.push_str(model);
+        }
+        heading
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Preview {
     pub run_id: String,
@@ -146,7 +170,7 @@ pub struct Preview {
     pub kept: Vec<String>,
     pub blocked: Vec<String>,
     pub uncompensated: Vec<String>,
-    pub commands: BTreeMap<String, String>,
+    pub commands: BTreeMap<String, PreviewCommand>,
     pub skipped: Vec<String>,
     pub retained_failures: Vec<String>,
     pub retrying_undo: Option<String>,
@@ -359,11 +383,19 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
     for i in selected {
         let step = &data.plan.steps[i];
         let command = if undo {
-            step.task.compensate().expect("hook selected")
+            PreviewCommand {
+                kind: "shell",
+                model: None,
+                instruction: step.task.compensate().expect("hook selected").to_owned(),
+            }
         } else {
-            step.task.instruction()
+            PreviewCommand {
+                kind: step.task.kind(),
+                model: step.task.model().map(str::to_owned),
+                instruction: step.task.instruction().to_owned(),
+            }
         };
-        result.commands.insert(step.id.clone(), command.to_owned());
+        result.commands.insert(step.id.clone(), command);
         result.execute.push(step.id.clone());
     }
     for (step, record) in data.plan.steps.iter().zip(&data.records) {

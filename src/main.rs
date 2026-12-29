@@ -462,7 +462,11 @@ fn describe(preview: &Preview, action: &Action) {
     }
     for step in &preview.execute {
         if let Some(command) = preview.commands.get(step) {
-            println!("── {}\n{}", printable(step), printable(command));
+            println!(
+                "── {}\n{}",
+                printable(&command.heading(step)),
+                printable(&command.instruction)
+            );
         }
     }
     if !matches!(action, Action::Rollback) && preview.on_failure == OnFailure::Rollback {

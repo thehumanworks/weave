@@ -283,6 +283,13 @@ pub struct Agent {
 }
 
 impl Primitive {
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Shell(_) => None,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.model.as_deref(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Shell(_) => "shell",

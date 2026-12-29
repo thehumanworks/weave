@@ -188,7 +188,8 @@ impl Editor {
         }
         writeln!(body, "Run {} · revision {}", plan.run_id, plan.revision)?;
         for step in &plan.execute {
-            writeln!(body, "\n{step}\n{}", plan.commands[step])?;
+            let command = &plan.commands[step];
+            writeln!(body, "\n{}\n{}", command.heading(step), command.instruction)?;
         }
         if !plan.undo_if_failed.is_empty() {
             body.push_str("\nPossible undo commands for successful steps\n");

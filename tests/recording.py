@@ -187,6 +187,9 @@ def exercise(args, root):
         assert previous["nodes"][step]["status"] == "failed"
         if args.record and not args.local_repair and (step == "pi" or previous["nodes"][step]["attempt"] > 1):
             raise SystemExit("Provider failed. Private tapes saved. No more calls.")
+        preview = json.loads(run(weave, "retry", run_id, "--from", step, "--dry-run", "--json"))
+        assert preview["commands"][step]["kind"] == step
+        assert preview["commands"][step]["model"] == MODELS[step]
         result = json.loads(run(weave, "retry", run_id, "--from", step, "--json", code=(0, 1)))
         assert result["run_id"] == run_id
         for name, record in previous["nodes"].items():

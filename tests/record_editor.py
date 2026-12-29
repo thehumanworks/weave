@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from acceptance import Screen
-from recording import install_review, PATCH, HERE
+from recording import install_review, PATCH, HERE, MODELS
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--weave", type=Path, default=Path("target/debug/weave"))
@@ -131,6 +131,7 @@ def record(root):
                 else "Retry Claude with the saved diff. Keep Codex’s review.",
             )
             ui.find("Run 1 · 3 kept" if name == "pi" else "Run 2 · 2 kept")
+            ui.find(MODELS[name])
             ui.press("y", 0, "Apply the retry plan.")
 
         retry("claude", 2.35)

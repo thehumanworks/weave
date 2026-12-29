@@ -107,7 +107,11 @@ fn scoped_retry_uses_saved_diff_and_commands_but_fresh_run_reads_new_index() {
     let preview = p.cli(&["retry", id, "--from", "codex", "--dry-run"], 0);
     assert_eq!(preview["execute"], json!(["codex", "join"]));
     assert_eq!(preview["kept"], json!(["diff", "claude"]));
-    assert_eq!(preview["commands"]["codex"], review);
+    // A node named codex can be an arbitrary shell command.
+    assert_eq!(
+        preview["commands"]["codex"],
+        json!({"kind":"shell", "instruction": review})
+    );
     assert_eq!(p.cli(&["show", id], 0), failed);
     let rev = preview["revision"].to_string();
     let repaired = p.cli(&["retry", id, "--from", "codex", "--revision", &rev], 0);
