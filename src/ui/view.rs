@@ -310,15 +310,21 @@ impl Editor {
     }
 
     fn draw_scene(&self, g: &mut Grid, v: View, scene: &Scene, nodes: Vec<&Node>, graphic: bool) {
-        if !graphic {
-            for y in (0..v.h).step_by(2) {
-                for x in (0..v.w).step_by(4) {
-                    g.text(x.into(), i32::from(y) + v.y, 1, "·", style(0x293648, BG));
-                }
+        // Keep the backdrop in the text grid. Only the rectangle spanned
+        // by cards and connectors needs transmitting as pixels.
+        for y in (0..v.h).step_by(2) {
+            for x in (0..v.w).step_by(4) {
+                g.text(x.into(), i32::from(y) + v.y, 1, "·", style(0x293648, BG));
             }
-            for (x, y, ch, color) in routes::lines(&scene.wires, v.w, v.h) {
-                g.text(x, y + v.y, 1, &ch.to_string(), style(color, BG));
-            }
+        }
+        for (x, y, ch, color) in routes::lines(&scene.wires, v.w, v.h) {
+            let mut buf = [0; 4];
+            let label = if graphic {
+                " "
+            } else {
+                ch.encode_utf8(&mut buf)
+            };
+            g.text(x, y + v.y, 1, label, style(color, BG));
         }
         if nodes.is_empty() {
             let mid = v.y + i32::from(v.h) / 2;

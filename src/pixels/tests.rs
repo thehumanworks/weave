@@ -13,7 +13,7 @@ const SIZE: Size = Size {
 
 #[test]
 fn decode_kitty_frame_and_check_cell_alignment() {
-    let scene = Scene {
+    let mut scene = Scene {
         cards: vec![Card {
             x: 2,
             y: 2,
@@ -28,6 +28,14 @@ fn decode_kitty_frame_and_check_cell_alignment() {
             color: 0xcc8844,
         }],
     };
+    // Keep this fixture large enough for continuation packets.
+    scene.cards.extend([(0, 0), (94, 30)].map(|(x, y)| Card {
+        x,
+        y,
+        w: 2,
+        h: 2,
+        ..Card::default()
+    }));
     let mut out = Vec::new();
     assert!(Pixels::default().paint(&mut out, &scene, SIZE, (1, 3, 96, 32)));
     let frame = std::str::from_utf8(&out).unwrap();
@@ -68,7 +76,7 @@ fn decode_kitty_frame_and_check_cell_alignment() {
         &rgba[i..i + 4]
     };
     assert_eq!(pixel(0, 0), &[16, 21, 30, 255]); // background
-    assert_ne!(pixel(10, 10), pixel(0, 0)); // dot
+    assert_eq!(pixel(120, 10), pixel(0, 0)); // clear canvas
     assert_eq!(pixel(75, 90), &[28, 48, 54, 255]); // selected face
     assert_eq!(pixel(25, 90), &[99, 230, 196, 255]); // mint border
     assert_eq!(pixel(215, 90), pixel(0, 0)); // port hole
@@ -118,4 +126,34 @@ fn reuse_only_the_current_placement_and_delete_only_our_image() {
         };
         assert!(render(&scene, size, (0, 0, size.cols, size.rows)).is_none());
     }
+}
+
+#[test]
+fn crop_includes_every_card_and_cable_at_the_right_cell() {
+    let mut scene = Scene {
+        cards: vec![Card {
+            x: 20,
+            y: 5,
+            w: 22,
+            h: 5,
+            selected: true,
+            ..Card::default()
+        }],
+        wires: vec![],
+    };
+    assert_eq!(scene.bounds(70, 40), Some((20, 5, 22, 5)));
+    let mut out = vec![];
+    assert!(Pixels::default().paint(&mut out, &scene, SIZE, (3, 2, 70, 25)));
+    let data = String::from_utf8(out).unwrap();
+    assert!(data.starts_with("\x1b[8;24H"));
+    assert!(data.contains("s=220,v=100,c=22,r=5,"));
+    scene.wires.push(Wire {
+        points: vec![(i32::MIN, 6), (i32::MAX, 6)],
+        color: 0xff0000,
+    });
+    assert_eq!(scene.bounds(70, 40), Some((0, 5, 70, 5)));
+    let clipped = render(&scene, SIZE, scene.bounds(70, 25).unwrap()).unwrap();
+    assert_eq!(clipped.pixel(30, 30).unwrap().red(), 255);
+    assert_eq!(clipped.pixel(250, 50).unwrap().green(), 48);
+    assert!(Scene::default().bounds(70, 25).is_none());
 }

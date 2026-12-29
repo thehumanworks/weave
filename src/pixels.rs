@@ -35,6 +35,33 @@ pub struct Wire {
     pub color: u32,
 }
 
+impl Scene {
+    // Include every bend, including off-screen endpoints of a crossing.
+    // A cell contains the complete outer stroke and its shadow.
+    fn bounds(&self, cols: u16, rows: u16) -> Option<Canvas> {
+        let cards = self.cards.iter().flat_map(|c| {
+            [
+                (c.x, c.y),
+                (
+                    c.x.saturating_add(i32::from(c.w) - 1),
+                    c.y.saturating_add(i32::from(c.h) - 1),
+                ),
+            ]
+        });
+        let wires = self.wires.iter().flat_map(|w| w.points.iter().copied());
+        let (mut left, mut top, mut right, mut bottom) = (i32::from(cols), i32::from(rows), 0, 0);
+        for (x, y) in cards.chain(wires) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x.saturating_add(1));
+            bottom = bottom.max(y.saturating_add(1));
+        }
+        let (x, y) = (left.max(0), top.max(0));
+        let (width, height) = (right.min(cols.into()) - x, bottom.min(rows.into()) - y);
+        (width > 0 && height > 0).then_some((x as u16, y as u16, width as u16, height as u16))
+    }
+}
+
 pub fn image_id() -> u32 {
     0x5700_0000 | (std::process::id() & 0x00ff_ffff)
 }
@@ -54,7 +81,23 @@ impl Pixels {
         {
             return true;
         }
-        let Some(bitmap) = render(scene, size, canvas) else {
+        let (x, y, w, h) = canvas;
+        if w == 0
+            || h == 0
+            || x as u32 + w as u32 > size.cols.into()
+            || y as u32 + h as u32 > size.rows.into()
+            || size.pixel_width < size.cols
+            || size.pixel_height < size.rows
+        {
+            self.clear(out);
+            return false;
+        }
+        let Some((dx, dy, cols, rows)) = scene.bounds(w, h) else {
+            self.clear(out);
+            return true;
+        };
+        let (x, y) = (x + dx, y + dy);
+        let Some(bitmap) = render(scene, size, (dx, dy, cols, rows)) else {
             self.clear(out);
             return false;
         };
@@ -65,7 +108,6 @@ impl Pixels {
         let mut deflate = ZlibEncoder::new(Vec::new(), Compression::new(3));
         deflate.write_all(bitmap.data()).unwrap();
         let bytes = deflate.finish().unwrap();
-        let (x, y, cols, rows) = canvas;
         write!(
             out,
             "\x1b[{};{}H\x1b_Ga=T,t=d,f=32,o=z,i={},p=1,q=1,C=1,z=-1,s={},v={},c={cols},r={rows},",
@@ -108,6 +150,7 @@ struct Surface {
     bitmap: Pixmap,
     cell: Point,
     unit: f32,
+    origin: (u16, u16),
 }
 
 fn render(scene: &Scene, size: Size, (x, y, cols, rows): Canvas) -> Option<Pixmap> {
@@ -134,8 +177,9 @@ fn render(scene: &Scene, size: Size, (x, y, cols, rows): Canvas) -> Option<Pixma
         bitmap: Pixmap::new(width, height)?,
         cell,
         unit: cell.x.min(cell.y).min(64.),
+        origin: (x, y),
     };
-    surface.background();
+    surface.bitmap.fill(color(BACKGROUND));
     for wire in &scene.wires {
         surface.wire(wire);
     }
@@ -156,29 +200,15 @@ fn paint(rgb: u32) -> Paint<'static> {
 }
 
 impl Surface {
-    fn background(&mut self) {
-        self.bitmap.fill(color(BACKGROUND));
-        let dot = color(0x293648).premultiply().to_color_u8();
-        let step = (self.unit * 2.).round().max(8.) as usize;
-        let side = (self.unit * 0.14).round().max(1.) as usize;
-        let width = self.bitmap.width() as usize;
-        let pixels = self.bitmap.pixels_mut();
-        for y in (step / 2..pixels.len() / width).step_by(step) {
-            for x in (step / 2..width).step_by(step) {
-                for row in y..(y + side).min(pixels.len() / width) {
-                    pixels[row * width + x..row * width + (x + side).min(width)].fill(dot);
-                }
-            }
-        }
-    }
-
     fn center(&self, (x, y): (i32, i32)) -> Point {
         // Clamp beyond the widest bend. Orthogonal segments crossing the
         // viewport survive even when *both* ends are very far off screen.
         let pad = 4. * self.unit;
         Point::from_xy(
-            ((x as f32 + 0.5) * self.cell.x).clamp(-pad, self.bitmap.width() as f32 + pad),
-            ((y as f32 + 0.5) * self.cell.y).clamp(-pad, self.bitmap.height() as f32 + pad),
+            ((x as f32 + 0.5 - self.origin.0 as f32) * self.cell.x)
+                .clamp(-pad, self.bitmap.width() as f32 + pad),
+            ((y as f32 + 0.5 - self.origin.1 as f32) * self.cell.y)
+                .clamp(-pad, self.bitmap.height() as f32 + pad),
         )
     }
 
