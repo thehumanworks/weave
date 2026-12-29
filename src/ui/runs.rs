@@ -82,7 +82,7 @@ impl Editor {
             browser::label(&saved.info.source),
             browser::label(&saved.info.cwd)
         );
-        let mismatch = if self.graph().validate().ok().as_ref() != Some(&saved.plan) {
+        let mismatch = if !saved.matches_workflow(self.graph()) {
             Some("Workflow changed")
         } else if saved.info.check_directory().is_err() {
             Some("Directory changed")
@@ -96,6 +96,7 @@ impl Editor {
         }
 
         let can_rollback = saved.can_rollback();
+        let valid_inputs = saved.plan.check_inputs().is_ok();
         let can_retry = saved.can_retry(None);
         let selected = self
             .selected()
@@ -120,7 +121,9 @@ impl Editor {
         {
             menu.add('x', "Resolve unknown", Action::Unknown);
         } else if !matches!(status, Status::Running | Status::RollingBack) {
-            if can_retry {
+            if !valid_inputs {
+                menu.title = "Invalid inputs · inspect or undo".into();
+            } else if can_retry {
                 let label = if status == Status::Cancelled {
                     "Retry cancelled"
                 } else {
@@ -137,7 +140,7 @@ impl Editor {
             } else if matches!(status, Status::Failed | Status::Cancelled) {
                 menu.title = "Limit reached · edit cap and run again".into();
             }
-            if status == Status::Interrupted {
+            if valid_inputs && status == Status::Interrupted {
                 menu.add('m', "Resume pending", Action::Plan(Op::Resume));
             }
             if let Some(step) = failed_hook {
@@ -150,7 +153,9 @@ impl Editor {
             if can_rollback {
                 menu.add('b', "Rollback", Action::Plan(Op::Rollback));
             }
-            menu.add('f', "Fresh run", Action::Plan(Op::Fresh));
+            if valid_inputs {
+                menu.add('f', "Fresh run", Action::Plan(Op::Fresh));
+            }
         }
         menu.add('p', "Source & run ID", Action::RunSource(details));
         self.menu(menu);

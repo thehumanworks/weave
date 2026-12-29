@@ -7,12 +7,13 @@ import os
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -274,6 +275,32 @@ else printf '{"ok":true,"repeat":false}'; fi"""
     if credits == 1:
         assert saved["nodes"]["slow/@2"]["status"] == "limited"
         assert saved["nodes"]["close/@2"]["status"] == "blocked"
+
+
+def older_condition():
+    # A development build checked literal If fields only at execution.
+    # Save a real failed run with dynamic JSON, then replace the producer in
+    # its isolated snapshot with the same literal bytes to emulate that build.
+    workflow([
+        shell("src", """printf '{"x":1}'""", output="json"),
+        node("check", "decision", mode="if", pointer="/missing"),
+        shell("side", "echo x >> side; printf ok", compensate="echo done >> undo"),
+    ], [("src.out", "check.in")])
+    original = cli(*RUN, code=1)
+    run = original["run_id"]
+    graph = json.loads(FILE.read_bytes())
+    graph["nodes"][0] = node("src", "json_input", value={"x": 1})
+    FILE.write_text(json.dumps(graph))
+    with closing(sqlite3.connect(Path(ENV["WEAVE_STATE_DIR"]) / "weave.sqlite3")) as db:
+        db.execute("UPDATE runs SET snapshot=? WHERE run_id=?", (FILE.read_bytes(), run))
+        db.commit()
+    assert cli("show", run)["nodes"] == original["nodes"]
+    assert cli("show", run, "--workflow") == graph
+    for action in (RUN, ("retry", run, "--all"), ("retry", run), ("resume", run)):
+        assert "If pointer" in cli(*action, code=2)["error"]
+    assert cli("rollback", run, "--dry-run")["execute"] == ["side"]
+    assert cli("rollback", run)["status"] == "rolled_back"
+    assert Path("side").read_text() == "x\n" and Path("undo").read_text() == "done\n"
 
 
 def iteration_limit():
@@ -574,7 +601,7 @@ if __name__ == "__main__":
         sys.exit("Python assertions must be enabled")
     cases(args.weave.resolve(strict=True), [
         (exclusion, "source"), (exclusion, "extra"),
-        (repeat_and_undo,), (iteration_limit,), (attempt_limit,),
+        (repeat_and_undo,), (iteration_limit,), (attempt_limit,), (older_condition,),
         (round_barrier, 1, True), (round_barrier, 2, True), (round_barrier, 2, False),
         (interrupted_round, 3), (interrupted_round, 4),
     ])

@@ -1,4 +1,4 @@
-//! Validation is compilation. Only a complete check can produce an executable Plan.
+//! Validation compiles the topology and checks the forward input contracts.
 //! Packages become ordinary steps with qualified names and explicit dependencies.
 mod files;
 mod flow;
@@ -19,6 +19,9 @@ const MAX_STEPS: usize = 256;
 /// Immutable, topologically ordered and independent of the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
+    // A saved topology can still be inspected and compensated if a stricter
+    // input rule now prevents starting work. Never serialize this verdict.
+    input_error: Option<String>,
     pub(crate) on_failure: OnFailure,
     pub(crate) steps: Vec<Step>,
     pub(crate) outputs: BTreeMap<String, usize>,
@@ -81,6 +84,13 @@ impl Step {
 }
 
 impl Plan {
+    pub fn check_inputs(&self) -> Result<()> {
+        if let Some(reason) = &self.input_error {
+            bail!("{reason}");
+        }
+        Ok(())
+    }
+
     /// Pure data nodes never leave an external effect to compensate.
     pub fn passive_steps(&self) -> impl Iterator<Item = &str> {
         self.steps
@@ -164,15 +174,22 @@ struct Compiler<'a> {
 
 impl Workflow {
     pub fn validate(&self) -> Result<Plan> {
+        let plan = self.compile_plan()?;
+        plan.check_inputs()?;
+        Ok(plan)
+    }
+
+    pub(crate) fn compile_plan(&self) -> Result<Plan> {
         let (compiler, outputs) = self.check()?;
         ensure!(!outputs.is_empty(), "add at least one node");
-        compiler.check_complete()?;
+        compiler.unique_destinations()?;
         ensure!(
             compiler.missing.is_empty(),
             "unconnected input(s): {}",
             compiler.missing.join(", ")
         );
         Ok(Plan {
+            input_error: compiler.check_inputs().err().map(|e| format!("{e:#}")),
             on_failure: self.on_failure,
             steps: compiler.steps,
             outputs: outputs
@@ -221,7 +238,8 @@ impl Workflow {
             let mut definition = compiler();
             definition
                 .instantiate(name, def, name, &placeholder, &BTreeSet::new(), None)
-                .and_then(|_| definition.check_complete())
+                .and_then(|_| definition.unique_destinations())
+                .and_then(|_| definition.check_inputs())
                 .with_context(|| format!("definition {name}"))?;
         }
 
@@ -369,11 +387,15 @@ impl Compiler<'_> {
     }
 
     // Definitions and executable plans must satisfy these additional checks.
-    fn check_complete(&self) -> Result<()> {
+    fn unique_destinations(&self) -> Result<()> {
         // Writer presets can share a path in the editor until detached.
         if let Some((path, _)) = self.destinations.iter().find(|(_, count)| **count > 1) {
             bail!("multiple writers target {path:?}");
         }
+        Ok(())
+    }
+
+    fn check_inputs(&self) -> Result<()> {
         // A draft can wire a new If before its pointer is edited. Check
         // syntax during editing and the input contract before execution.
         for step in &self.steps {

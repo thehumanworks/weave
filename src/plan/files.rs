@@ -101,6 +101,7 @@ pub(crate) fn check_outside_state(path: &Path, state_dir: &Path) -> Result<()> {
 impl Plan {
     /// Bind the file checks to the same state location used by the journal.
     pub fn check_at(&self, workflow: Option<&Path>) -> Result<()> {
+        self.check_inputs()?;
         self.check_files(workflow, crate::storage::state_dir().as_deref())
     }
 

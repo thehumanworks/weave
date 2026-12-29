@@ -115,6 +115,8 @@ The editor now records an independent private Recent list, including paths to op
 
 Rust callers must handle `Skipped`, `Limited` and `Record::decision`, and supply the new optional fields on constructed nodes and agents. A skipped occurrence satisfies run completion but has no value. Check `state.value()` before using a result.
 
+Pre-release 0.4 accepted some If configurations that now fail preflight. If the topology and evidence are sound, Weave can still display the run, export the document and compensate successful work. It refuses new forward work against an invalid input contract. Correct the field and start a new run. A development snapshot whose recorded execution violates a safety rule can still be read with `weave show ID --history`, but cannot be resumed.
+
 ### Upgrading from 0.2
 
 Version 1 documents and the SQLite schema stay compatible. Existing braces

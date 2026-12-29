@@ -103,14 +103,20 @@ pub struct Saved {
 }
 
 impl Saved {
+    pub fn matches_workflow(&self, workflow: &Workflow) -> bool {
+        workflow.compile_plan().as_ref().ok() == Some(&self.plan)
+    }
+
     pub fn can_rollback(&self) -> bool {
         self.can_rollback
     }
 
     pub fn can_retry(&self, from: Option<&str>) -> bool {
-        self.retryable
-            .iter()
-            .any(|&i| self.plan.steps[i].in_scope(from))
+        self.plan.check_inputs().is_ok()
+            && self
+                .retryable
+                .iter()
+                .any(|&i| self.plan.steps[i].in_scope(from))
     }
 
     pub fn failed_hook(&self) -> Option<&str> {

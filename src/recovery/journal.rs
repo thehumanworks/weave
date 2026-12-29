@@ -155,7 +155,7 @@ fn snapshot(conn: &Connection, info: &Summary) -> Result<Snapshot> {
         |r| r.get(0),
     )?;
     let workflow = document::parse(&bytes)?;
-    let plan = workflow.validate()?;
+    let plan = workflow.compile_plan()?;
     // This index lookup reads only the newest record for each (phase,step).
     let mut stmt=conn.prepare(
         "SELECT e.phase,e.step,e.record FROM events e JOIN (

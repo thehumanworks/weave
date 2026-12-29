@@ -449,6 +449,14 @@ fn guidance(saved: &Saved) {
             printable(step)
         );
     }
+    if matches!(
+        saved.info.status,
+        Status::Interrupted | Status::Cancelled | Status::Failed
+    ) && let Err(error) = saved.plan.check_inputs()
+    {
+        eprintln!("Cannot start more steps. {}", printable(&error.to_string()));
+        return;
+    }
     let next = match saved.info.status {
         Status::Interrupted => "resume",
         Status::Cancelled | Status::Failed if saved.can_retry(None) => "retry",
