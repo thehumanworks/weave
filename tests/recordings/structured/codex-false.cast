@@ -1,0 +1,4 @@
+{"version": 2, "width": 100, "height": 30, "source": "loopback-200", "argv": ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--color", "never", "--skip-git-repo-check", "--no-read-memories", "--no-subagents", "--web-search", "disabled", "--output-schema", "<schema>", "-"], "exit": 0, "request": {"text": {"format": {"type": "json_schema", "strict": true, "schema": {"type": "object", "properties": {"approved": {"type": "boolean"}, "summary": {"type": "string"}}, "required": ["approved", "summary"], "additionalProperties": false}}}}}
+[0, "i", "Approve the release only if every check passed. Summarize the evidence.\n\nInputs (JSON):\n{\"checks\":\"41 passed, 1 failed\"}"]
+[0.057, "o", "{\"approved\":false,\"summary\":\"One check failed.\"}\n"]
+[0.057, "m", ""]

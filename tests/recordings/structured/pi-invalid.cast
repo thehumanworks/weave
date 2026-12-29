@@ -1,0 +1,4 @@
+{"version": 2, "width": 100, "height": 30, "source": "loopback-200", "argv": ["pi", "--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--offline"], "exit": 0, "request": {"prompt_schema": {"type": "object", "properties": {"approved": {"type": "boolean"}, "summary": {"type": "string"}}, "required": ["approved", "summary"], "additionalProperties": false}}}
+[0, "i", "Approve the release only if every check passed. Summarize the evidence.\n\nInputs (JSON):\n{\"checks\":\"41 passed, 1 failed\"}\n\nReturn only one JSON object matching this JSON Schema. No Markdown or commentary.\n{\"type\":\"object\",\"properties\":{\"approved\":{\"type\":\"boolean\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"approved\",\"summary\"],\"additionalProperties\":false}"]
+[0.312, "o", "{\"approved\":\"false\",\"summary\":\"One check failed.\"}\n"]
+[0.312, "m", ""]
