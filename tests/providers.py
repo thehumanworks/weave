@@ -29,7 +29,7 @@ ENDPOINTS = {"/v1/messages": "claude", "/v1/responses": "codex", "/v1/chat/compl
 ANSWERS = {"claude": "Claude says “α” $(false)", "codex": "Codex says 'β'\nline two", "pi": "Merged ✓"}
 
 
-def events(tool, model, limited, text):
+def events(tool, model, text, *, limited=False, structured=False):
     """One assistant turn in Anthropic Messages, Responses or Chat Completions SSE."""
     if tool == "claude":
         yield {
@@ -43,12 +43,18 @@ def events(tool, model, limited, text):
                 "usage": {"input_tokens": 1, "output_tokens": 0},
             },
         }
-        yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
-        yield {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+        if structured:
+            block = {"type": "tool_use", "id": "toolu_1", "name": "StructuredOutput", "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": text}
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": text}
+        yield {"type": "content_block_start", "index": 0, "content_block": block}
+        yield {"type": "content_block_delta", "index": 0, "delta": delta}
         yield {"type": "content_block_stop", "index": 0}
         yield {
             "type": "message_delta",
-            "delta": {"stop_reason": "end_turn"},
+            "delta": {"stop_reason": "tool_use" if structured else "end_turn"},
             "usage": {"output_tokens": 1},
         }
         yield {"type": "message_stop"}
@@ -90,6 +96,9 @@ class Provider(BaseHTTPRequestHandler):
         if not tool:
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.reply(tool, body)
+
+    def reply(self, tool, body):
         messages = body["input" if tool == "codex" else "messages"]
         user = next(m for m in reversed(messages) if m.get("role") == "user")
         self.server.seen[tool].append(user["content"][-1]["text"])
@@ -115,10 +124,13 @@ class Provider(BaseHTTPRequestHandler):
                 b'{"type":"error","error":{"type":"invalid_request_error","message":"fixture rejection"}}'
             )
             return
+        self.stream(tool, body, self.server.answers[tool], limited=self.server.limited)
+
+    def stream(self, tool, body, text, **kwargs):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for event in events(tool, body["model"], self.server.limited, self.server.answers[tool]):
+        for event in events(tool, body["model"], text, **kwargs):
             if "type" in event:
                 self.wfile.write(f"event: {event['type']}\n".encode())
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
@@ -167,7 +179,7 @@ stream_max_retries = 0
     return env
 
 
-def fixture(home, binaries, port):
+def isolated_clis(home, binaries, port):
     env = isolated_env(home, port)
     for name in ANSWERS:
         launcher = home / "bin" / name
@@ -181,6 +193,7 @@ done
 printf '%s\\0' "$@" >> "$HOME/{name}.argv"
 rc=0
 tee "$HOME/{name}.stdin" | {cmd} "$@" | tee "$HOME/{name}.stdout" || rc=$?
+echo "$rc" > "$HOME/{name}.exit"
 echo {name} >> "$HOME/completed"
 exit "$rc"
 """)
@@ -216,6 +229,11 @@ exit "$rc"
             timeout=45,
         )
 
+    return run, sandbox, env
+
+
+def fixture(home, binaries, port):
+    run, sandbox, env = isolated_clis(home, binaries, port)
     run("git", "init", "-q")
     file = home / "work/change.txt"
     file.write_text("staged “τ” $(touch BAD) --help\n")
@@ -406,6 +424,17 @@ def editor(server, home, weave, patch, sandbox, env):
     assert json.loads(path.read_text()) == graph
 
 
+def native_binaries(parser, args):
+    binaries = {}
+    for name in ("weave", *ANSWERS):
+        command = getattr(args, name)
+        path = shutil.which(command)
+        if not path or Path(path).resolve().name == "mise":
+            parser.error(f"pass --{name} /path/to/installed/{name} (direct executable required)")
+        binaries[name] = Path(path).resolve()
+    return binaries
+
+
 def main():
     if sys.platform != "darwin" or not __debug__:
         sys.exit("Requires macOS sandbox-exec and Python assertions enabled.")
@@ -414,14 +443,8 @@ def main():
     parser.add_argument("--weave", default=ROOT / "target/debug/weave")
     for tool in ANSWERS:
         parser.add_argument("--" + tool, default=tool)
-    binaries = {}
     args = parser.parse_args()
-    for name in ("weave", *ANSWERS):
-        command = getattr(args, name)
-        path = shutil.which(command)
-        if not path or Path(path).resolve().name == "mise":
-            parser.error(f"pass --{name} /path/to/installed/{name} (direct executable required)")
-        binaries[name] = Path(path).resolve()
+    binaries = native_binaries(parser, args)
     with (
         tempfile.TemporaryDirectory(dir="/private/tmp") as folder,
         ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server,
