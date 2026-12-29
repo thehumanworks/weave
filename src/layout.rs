@@ -227,6 +227,7 @@ mod tests {
 
     fn node(id: &str, inputs: usize) -> Node {
         Node {
+            max_steps: None,
             id: id.into(),
             task: Task::Primitive(Primitive::Shell(Shell {
                 command: "cat".into(),

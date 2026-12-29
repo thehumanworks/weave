@@ -189,3 +189,62 @@ impl Decision {
         Ok(())
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{document, model::Primitive};
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    #[test]
+    fn syntax_is_checked_before_an_if_can_run() {
+        for (pointer, ok) in [
+            ("", true),
+            ("/approved", true),
+            ("/a~1b/~0", true),
+            ("a", false),
+            ("/~", false),
+            ("/~z", false),
+        ] {
+            assert_eq!(
+                Decision::If {
+                    pointer: pointer.into()
+                }
+                .validate()
+                .is_ok(),
+                ok
+            );
+        }
+        for raw in ["-1", "1.0001", "1e1000", "true", "null", "\"0.5\""] {
+            assert!(serde_json::from_str::<Probability>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn round_trip_agents_preserves_examples_and_rejects_duplicate_keys() {
+        let graph = r#"{"version":1,"nodes":[{"id":"gen","task":{"kind":"pi","prompt":"ok","output_example":{"approved":true,"data":[{"n":12345678901234567890123}]} } } ],"edges":[]}"#;
+        let first = document::parse(graph.as_bytes()).unwrap();
+        let text = document::encode(&first).unwrap();
+        assert!(
+            str::from_utf8(&text)
+                .unwrap()
+                .contains("12345678901234567890123")
+        );
+        assert_eq!(document::parse(&text).unwrap(), first);
+        assert!(document::parse(graph.replace("\"n\":", "\"n\":1,\"n\":").as_bytes()).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn threshold_round_trips(p in 0.0f64..=1.0) {
+            let raw = json!({"kind":"decision","mode":"model","format":"json",
+                "arms":[{"id":"b","name":"Publish","description":"Can we publish?","threshold":p},
+                        {"id":"a","name":"Collect","description":"Can we collect?","threshold":0.1}],
+                "top_k":1,"fallback":"b"});
+            let task:Primitive=serde_json::from_str(&raw.to_string()).unwrap();
+            let Primitive::Decision(Decision::Model{ref arms,..})=task else {unreachable!()};
+            prop_assert_eq!(arms[0].threshold.get(),p);
+            prop_assert_eq!(serde_json::from_slice::<Primitive>(&serde_json::to_vec(&task).unwrap()).unwrap(),task);
+        }
+    }
+}

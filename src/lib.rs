@@ -1,4 +1,5 @@
 mod adapter;
+pub mod credentials;
 pub mod document;
 pub mod engine;
 pub mod layout;

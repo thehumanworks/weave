@@ -678,6 +678,7 @@ impl Editor {
     fn create(&mut self, kind: &str, view: View) -> Result<()> {
         ensure!(!self.live.running(), "Stop the run before adding nodes");
         let agent = |prompt: &str| Agent {
+            output_example: None,
             prompt: prompt.into(),
             model: None,
             inputs: Ports::new(),
@@ -741,6 +742,7 @@ impl Editor {
         };
         let mut next = self.graph().clone();
         next.nodes.push(Node {
+            max_steps: None,
             id,
             task,
             position: None,
