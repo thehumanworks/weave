@@ -5,8 +5,15 @@ cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --locked
 weave="${CARGO_TARGET_DIR:-target}/debug/weave"
+# Test-only HTTP service with no production transport or real key. Restore
+# the default build before using the regular CLI in any end-to-end check.
+fixtures=$(mktemp -d "${TMPDIR:-/tmp}/weave-check.XXXXXXXX")
+trap 'rm -rf "$fixtures"' EXIT
+transport="$fixtures/local-weave"
+cargo build --locked --features test-transport
+cp "$weave" "$transport"
+cargo build --locked
 "$weave" schema | diff -u schema/workflow-v1.json -
 python3 -B - "$weave" <<'PY'
 import json
@@ -31,6 +38,18 @@ for path in sorted(Path("examples").glob("*.json")):
     validator.validate(json.loads(path.read_bytes()))
     weave("validate", path)
     print("PASS schema and preflight of", path)
+
+decision = json.loads(Path("examples/decision.json").read_text())["nodes"][1]["task"]
+for invalid in [
+    dict(decision, api_key="never_in_graph"),
+    dict(decision, top_k=0),
+    dict(decision, pointer="/approved"),
+    dict(kind="decision", mode="if", arms=decision["arms"]),
+    dict(kind="loop", max_iterations=0),
+    dict(kind="loop", max_iterations=2, format="video"),
+]:
+    assert not validator.is_valid({"version": 1, "nodes": [{"id": "a", "task": invalid}], "edges":[]})
+print("PASS closed control schemas")
 
 with tempfile.TemporaryDirectory() as state:
     os.environ["WEAVE_STATE_DIR"] = state
@@ -58,6 +77,9 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "docs/images/review.png").write_bytes(source)
     assert json.loads(example("files"))["success"]
     assert (root / "weave-review-copy.png").read_bytes() == source
+    loop = json.loads(example("loop"))
+    assert loop["success"] and loop["nodes"]["round/@4"]["status"] == "skipped"
+    assert json.loads(loop["nodes"]["publish"]["output"]) == {"draft": 3, "approved": True}
     listing = json.loads(example("listing"))
     assert (root / "test.txt").read_bytes() == listing["nodes"]["shell"]["output"].encode()
 print("PASS data, media and listing examples")
@@ -84,6 +106,12 @@ with tempfile.TemporaryDirectory() as state:
 print("PASS example repair, rollback and deletion")
 PY
 python3 -B tests/acceptance.py --weave "$weave"
+python3 -B tests/key_ui.py --weave "$weave"
+python3 -B tests/browser_ui.py --weave "$weave"
+python3 -B tests/navigation.py --weave "$weave"
+python3 -B tests/flow_cli.py --weave "$weave" --transport "$transport"
+python3 -B tests/flow_editor.py --weave "$weave" --transport "$transport"
+python3 -B tests/structured_providers.py --weave "$weave" --editor
 python3 -B tests/recording.py --weave "$weave"
 python3 -B tests/record_editor.py --weave "$weave"
 python3 -B tests/record_editor.py --weave "$weave" --listing
