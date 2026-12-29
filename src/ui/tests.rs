@@ -126,12 +126,6 @@ fn policy_and_hook_survive_edits_history_and_reuse() {
         {"id":"ask","task":{"kind":"claude","prompt":"check"}}
     ],"edges":[]}));
     let v = screen();
-    let keys = |e: &mut Editor, text: &str| {
-        for c in text.chars() {
-            let key = if c == '\n' { Key::Enter } else { Key::Char(c) };
-            e.event(Event::Key(key), v).unwrap();
-        }
-    };
     keys(&mut e, "ebundo\n beemore\nep\n");
     assert_eq!(e.graph().on_failure, OnFailure::Rollback);
     assert_eq!(e.graph().definitions["ask_preset"].inputs().len(), 0);
@@ -283,4 +277,162 @@ fn unchanged_legacy_tokens_remain_literal_and_manual_edits_enable_templates() {
     e.event(Event::Paste("sort".into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
     assert_eq!(instruction(&e), ("sort", false));
+}
+
+fn keys(e: &mut Editor, text: &str) {
+    for ch in text.chars() {
+        let key = match ch {
+            '\n' => Key::Enter,
+            '\t' => Key::Tab,
+            '\x15' => Key::Ctrl('u'),
+            _ => Key::Char(ch),
+        };
+        e.event(Event::Key(key), screen()).unwrap();
+    }
+}
+
+#[test]
+fn native_inputs_preserve_literal_bytes_and_reject_invalid_objects_in_place() {
+    let mut e = editor(json!({"version":1,"nodes":[],"edges":[]}));
+    let text = "  {{never.out}}\r\n\n\t🌈  ";
+    keys(&mut e, "ait\nee");
+    e.event(Event::Paste(text.into()), screen()).unwrap();
+    keys(&mut e, "\n");
+    assert_eq!(instruction(&e), (text, false));
+    keys(&mut e, "aij\nee");
+    for bad in ["[]", r#"{"key":1,"key":2}"#] {
+        keys(&mut e, "\x15");
+        e.event(Event::Paste(bad.into()), screen()).unwrap();
+        assert!(e.event(Event::Key(Key::Enter), screen()).is_err());
+        assert!(matches!(&e.mode, Mode::Edit(Field::Object, input) if input.value() == bad));
+        assert_eq!(instruction(&e), ("{}", false));
+    }
+    let object = r#"{"value":[123456789012345678901234567890],"kind":"{{a.out}}"}"#;
+    keys(&mut e, "\x15");
+    e.event(Event::Paste(object.into()), screen()).unwrap();
+    keys(&mut e, "\nzy");
+    assert_eq!(instruction(&e), (object, false));
+    assert_eq!(parse(&e.current).unwrap(), *e.graph());
+    assert!(e.targets(1).is_err());
+    assert!(e.wire_hit(1, Hit::Card(0), screen()).is_err());
+    for node in &e.graph().nodes {
+        let p = node.position.unwrap();
+        assert!(matches!(e.hit((p.x, p.y + 2)), Some(Hit::Card(_))));
+    }
+    assert!(e.scene().0.cards.iter().all(|c| c.ports.len() == 1));
+    e.mode = Mode::Wire { from: 1, tip: None };
+    let source = e.graph().nodes[0].position.unwrap();
+    assert_eq!(e.hit((source.x, source.y + 2)), None);
+}
+
+#[test]
+fn output_path_changes_clear_overwrite_permission() {
+    let mut e = editor(json!({"version":1,"nodes":[],"edges":[]}));
+    for kind in ["aot", "aoj", "aof"] {
+        keys(&mut e, kind);
+        keys(&mut e, "\n");
+        if kind != "aof" {
+            assert!(e.action(Action::Overwrite, screen()).is_err());
+        }
+        keys(&mut e, "ee\x15first\newe");
+        let Mode::Menu(menu) = &e.mode else { panic!() };
+        assert!(!menu.items.iter().any(|(k, _, _)| *k == 'i'));
+        assert!(
+            menu.items
+                .iter()
+                .any(|(_, name, _)| name == "Overwrite · on")
+        );
+        keys(&mut e, "e\x15second\n");
+        let Task::Primitive(p) = &e.selected().unwrap().task else {
+            panic!()
+        };
+        assert_eq!(p.destination(), Some("second"));
+        assert!(!p.overwrite());
+        assert_eq!(p.inputs()["in"], p.output());
+        keys(&mut e, "ewee\x15");
+        if kind == "aof" {
+            assert!(e.event(Event::Key(Key::Enter), screen()).is_err());
+            e.cancel(screen());
+        } else {
+            keys(&mut e, "\n");
+            assert!(e.action(Action::Overwrite, screen()).is_err());
+            assert_eq!(instruction(&e), ("", false));
+        }
+    }
+    keys(&mut e, "ebcleanup\net\x15123\n");
+    let Task::Primitive(p) = &e.selected().unwrap().task else {
+        panic!()
+    };
+    assert_eq!(p.compensate(), Some("cleanup"));
+    assert_eq!(p.timeout_ms(), 123);
+    assert!(p.overwrite());
+    keys(&mut e, "aof\n");
+    let path = instruction(&e).0.to_owned();
+    keys(&mut e, "en\x15renamed\naof\n");
+    assert_ne!(instruction(&e).0, path);
+}
+
+#[test]
+fn media_wiring_respects_types_and_selects_streams_for_default_shell() {
+    use weave::model::DataType;
+    let mut e = editor(json!({"version":1,"nodes":[],"edges":[]}));
+    keys(&mut e, "aif\nefvaif\nefiaof\nac\n");
+    assert!(e.targets(0).is_err());
+    for index in [1, 2, 3] {
+        assert!(e.wire_hit(0, Hit::Card(index), screen()).is_err());
+    }
+    keys(&mut e, "as\n");
+    e.targets(0).unwrap();
+    let Mode::Menu(menu) = &e.mode else { panic!() };
+    assert_eq!(menu.items.len(), 1);
+    keys(&mut e, "\n");
+    assert_eq!(e.draft.outputs["shell"], DataType::Video);
+    e.wire_hit(1, Hit::Card(4), screen()).unwrap();
+    assert_eq!(
+        instruction(&e),
+        ("{{file_input.out}} {{file_input_2.out}}", true)
+    );
+    keys(&mut e, "ee | cat\n");
+    e.wire_hit(1, Hit::Card(4), screen()).unwrap();
+    assert!(e.message.starts_with("unselected e e → Vars"));
+    e.pick(2, screen());
+    keys(&mut e, "efv");
+    e.wire_hit(4, Hit::Card(2), screen()).unwrap();
+    assert_eq!(e.graph().edges.last().unwrap().to, "file_output.in");
+    assert!(e.wire_hit(0, Hit::Card(2), screen()).is_err());
+    assert!(
+        e.action(Action::SetFormat(DataType::Image), screen())
+            .is_err()
+    );
+    assert!(e.graph().validate().is_ok());
+    keys(&mut e, "as\neoe");
+    assert_eq!(e.draft.outputs["shell_2"], DataType::Json);
+    keys(&mut e, "oefa");
+    assert_eq!(e.draft.outputs["shell_2"], DataType::Audio);
+}
+
+#[test]
+fn phone_palette_drag_and_port_taps_wire_a_single_fixed_input() {
+    let mut e = editor(json!({"version":1,"nodes":[],"edges":[]}));
+    let v = screen();
+    e.fit(v);
+    let tap = |e: &mut Editor, point| {
+        e.mouse(Mouse::Down, point, v).unwrap();
+        e.mouse(Mouse::Up, point, v).unwrap();
+    };
+    for (row, point) in [(12, (16, 4)), (14, (16, 12))] {
+        tap(&mut e, (2, 18)); // Add
+        tap(&mut e, (8, row)); // Inputs or Outputs
+        e.mouse(Mouse::Down, (8, 4), v).unwrap(); // JSON
+        e.mouse(Mouse::Drag, point, v).unwrap();
+        e.mouse(Mouse::Up, point, v).unwrap();
+    }
+    tap(&mut e, (26, 4));
+    tap(&mut e, (5, 12));
+    assert_eq!(
+        e.graph().edges,
+        [weave::model::Edge::new("json_input", "json_output", "in")]
+    );
+    assert!(e.graph().validate().is_ok());
+    assert!(e.targets(0).is_err());
 }

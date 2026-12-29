@@ -399,7 +399,7 @@ impl Editor {
                     0,
                     mid + 2,
                     v.w,
-                    "Add a shell, Claude, Codex or Pi",
+                    "Add an input, output, shell or agent",
                     style(MUTED, BG),
                 );
             }
@@ -461,7 +461,12 @@ impl Editor {
             );
         }
         let inputs = self.graph().inputs(&node.task).unwrap();
-        if inputs.is_empty() && c.ports.len() > 1 {
+        if let Task::Primitive(p) = &node.task
+            && !p.is_process()
+        {
+            let offset = if p.is_writer() { 6 } else { 2 };
+            g.text(x + offset, y + 2, 8, p.output().name(), style(c.accent, bg));
+        } else if inputs.is_empty() && c.ports.len() > 1 {
             g.text(x + 2, y + 2, 9, "+ in", style(MUTED, bg));
         }
         for ((name, _), &(_, py)) in inputs.iter().zip(&c.ports[1..]) {
@@ -484,6 +489,12 @@ impl Editor {
         let desc = if label == "ready" {
             match &node.task {
                 Task::Use { name } => Cow::Owned(format!("use {name}")),
+                Task::Primitive(p) if p.is_result() && p.destination().is_none() => {
+                    Cow::Borrowed("Result only")
+                }
+                Task::Primitive(Primitive::TextInput { value }) if value.is_empty() => {
+                    Cow::Borrowed("(empty text)")
+                }
                 Task::Primitive(p) => Cow::Borrowed(p.instruction()),
             }
         } else {
@@ -833,7 +844,7 @@ impl Editor {
                 .find(|e| e.to == end)
                 .map_or("unconnected", |e| e.from.as_str());
             blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
-            if matches!(n.task, Task::Primitive(_)) && value != "unconnected" {
+            if matches!(&n.task, Task::Primitive(p) if p.is_process()) && value != "unconnected" {
                 blocks.push((SKY, Primitive::reference(port).into()));
             }
         }
@@ -867,21 +878,35 @@ impl Editor {
                 }
             },
         };
-        blocks.push((
-            MUTED,
-            if matches!(p, Primitive::Shell(_)) {
-                "\nCOMMAND"
-            } else {
-                "\nPROMPT"
-            }
-            .into(),
-        ));
-        blocks.push((INK, p.instruction().into()));
+        let heading = match p {
+            Primitive::Shell(_) => "\nCOMMAND",
+            Primitive::TextInput { .. } => "\nLITERAL TEXT",
+            Primitive::JsonInput { .. } => "\nJSON OBJECT",
+            Primitive::FileInput(_) => "\nREAD FILE",
+            _ if p.is_writer() && p.destination().is_some() => "\nWRITE FILE",
+            _ if p.is_result() => "\nRESULT ONLY",
+            _ => "\nPROMPT",
+        };
+        blocks.push((MUTED, heading.into()));
+        if !p.instruction().is_empty() {
+            blocks.push((INK, p.instruction().into()));
+        }
         let contract = match p {
             Primitive::Shell(s) if s.template => "stdin · selected streams",
             Primitive::Shell(s) if s.inputs.len() > 1 => "stdin · named JSON object",
             Primitive::Shell(s) if s.inputs.is_empty() => "stdin · empty",
             Primitive::Shell(_) => "stdin · raw output",
+            Primitive::TextInput { .. } | Primitive::JsonInput { .. } => {
+                blocks.push((
+                    SKY,
+                    format!("{} bytes · literal", p.instruction().len()).into(),
+                ));
+                return;
+            }
+            Primitive::FileInput(_) => p.output().name(),
+            _ if p.is_writer() && p.overwrite() => "Overwrite · on",
+            _ if p.destination().is_some() => "Overwrite · off",
+            _ if p.is_result() => "Forward in to out",
             _ if p.is_template() => "Prompt · inline variables",
             _ if p.inputs().is_empty() => "Prompt only",
             _ => "Prompt + named JSON object",

@@ -28,7 +28,11 @@ impl Input {
     }
 
     pub fn paste(&mut self, text: &str) {
-        self.replace(self.cursor..self.cursor, &text.replace("\r\n", "\n"));
+        self.insert(&text.replace("\r\n", "\n"));
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        self.replace(self.cursor..self.cursor, text);
     }
 
     // Shell inputs always lead the command, even when the caret is in a filter.

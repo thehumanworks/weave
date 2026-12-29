@@ -77,19 +77,23 @@ impl Editor {
     }
 
     pub fn hit(&self, (x, y): Point) -> Option<Hit> {
-        self.order().rev().find_map(|i| {
+        for i in self.order().rev() {
             let node = &self.graph().nodes[i];
             let p = node.position.unwrap();
             let (col, row) = (x - p.x, y - p.y);
             let width = i32::from(CARD_WIDTH);
             let h = i32::from(card_height(self.graph(), node));
             if !(0..width).contains(&col) || !(0..h).contains(&row) {
-                return None;
+                continue;
             }
             if col >= width - 5 && row.abs_diff(h / 2) <= 1 {
                 return Some(Hit::Output(i));
             }
             let inputs = self.graph().inputs(&node.task)?;
+            if inputs.is_empty() && !matches!(&node.task, Task::Primitive(p) if p.is_process()) {
+                // It still covers cards beneath it, even when wiring.
+                return (!matches!(self.mode, Mode::Wire { .. })).then_some(Hit::Card(i));
+            }
             let slot = ((row - 1).max(0) as usize / 2).min(inputs.len().saturating_sub(1));
             let distance = row.abs_diff(port_row(slot));
             let label = inputs
@@ -99,8 +103,9 @@ impl Editor {
             if col < 4 && distance <= 1 || distance == 0 && col < 2 + label as i32 {
                 return Some(Hit::Input(i, slot));
             }
-            Some(Hit::Card(i))
-        })
+            return Some(Hit::Card(i));
+        }
+        None
     }
 
     pub fn scene(&self) -> (Scene, Vec<&Node>) {
@@ -119,7 +124,7 @@ impl Editor {
                 targets.insert(format!("{}.{name}", node.id), pt);
                 sockets.push(pt);
             }
-            if sockets.len() == 1 && matches!(node.task, Task::Primitive(_)) {
+            if sockets.len() == 1 && matches!(&node.task, Task::Primitive(p) if p.is_process()) {
                 sockets.push((x, y + 2));
             }
             scene.cards.push(Card {

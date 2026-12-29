@@ -268,8 +268,12 @@ impl Editor {
             return self.mouse(button, (x.into(), y.into()), view);
         }
         if let Event::Paste(text) = event {
-            if let Mode::Edit(_, input) = &mut self.mode {
-                input.paste(&text);
+            match &mut self.mode {
+                Mode::Edit(Field::Text | Field::FilePath | Field::ResultPath, input) => {
+                    input.insert(&text)
+                }
+                Mode::Edit(_, input) => input.paste(&text),
+                _ => (),
             }
             return Ok(());
         }
