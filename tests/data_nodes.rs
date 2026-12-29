@@ -373,6 +373,33 @@ fn file_aliases_are_rejected_before_processes_or_new_journal_intents() {
 }
 
 #[test]
+fn workflow_moved_after_preflight_is_protected_at_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let other = br#"{"version":1,"nodes":[],"edges":[]}"#;
+    fs::write(dir.join("other"), other).unwrap();
+    fs::write(dir.join("result"), b"old data").unwrap();
+    flow(
+        dir,
+        json!({"version":1,"nodes":[
+        {"id":"move","task":{"kind":"shell","command":"mv other result && printf data"}},
+        {"id":"write","task":{"kind":"text_output","path":"result","overwrite":true}}
+    ],"edges":[{"from":"move.out","to":"write.in"}]}),
+    );
+    let run = report(dir, &["run", "flow.json"], 1);
+    assert_eq!(run["nodes"]["move"]["status"], "succeeded");
+    assert!(
+        run["nodes"]["write"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("overwrite the workflow")
+    );
+    assert_eq!(fs::read(dir.join("result")).unwrap(), other);
+    // No access to the browser index is needed to recognise a document.
+    cli(dir, &["validate", "flow.json"], 2);
+}
+
+#[test]
 fn piped_results_without_a_final_newline_report_write_failure() {
     use std::io;
     use std::process::Stdio;

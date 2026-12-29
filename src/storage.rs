@@ -107,7 +107,7 @@ pub(crate) fn publish(
     path: &Path,
     overwrite: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
-    before_commit: impl FnOnce() -> Result<()>,
+    before_commit: impl FnOnce(&File) -> Result<()>,
 ) -> Result<()> {
     publish_with_sync(path, overwrite, write, before_commit, File::sync_all)
 }
@@ -116,7 +116,7 @@ fn publish_with_sync(
     path: &Path,
     overwrite: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
-    before_commit: impl FnOnce() -> Result<()>,
+    before_commit: impl FnOnce(&File) -> Result<()>,
     sync: impl Fn(&File) -> io::Result<()>,
 ) -> Result<()> {
     let parent = path
@@ -138,7 +138,7 @@ fn publish_with_sync(
     // truncate an inode held by another reader. Use exclusive creation for
     // absent destinations even when replacement is allowed.
     let replace = overwrite && destination_exists(path)?;
-    before_commit()?;
+    before_commit(&dir)?;
     let result = if replace {
         staged.persist(path)
     } else {
@@ -384,7 +384,7 @@ mod tests {
                     staged.wait();
                     Ok(())
                 },
-                || Ok(()),
+                |_| Ok(()),
             )
         };
         let (left, right) = thread::scope(|s| {
@@ -408,7 +408,7 @@ mod tests {
         let path = dir.path().join("out");
         fs::write(&path, b"old")?;
         let mut reader = open_input(&path)?;
-        assert!(publish(&path, false, |_| panic!(), || panic!()).is_err());
+        assert!(publish(&path, false, |_| panic!(), |_| panic!()).is_err());
         assert!(
             publish(
                 &path,
@@ -417,7 +417,7 @@ mod tests {
                     f.write_all(b"partial")?;
                     anyhow::bail!("cancelled")
                 },
-                || panic!()
+                |_| panic!()
             )
             .is_err()
         );
@@ -429,7 +429,7 @@ mod tests {
                 f.write_all(b"new")?;
                 Ok(())
             },
-            || Ok(()),
+            |_| Ok(()),
             |f| {
                 if f.metadata()?.is_dir() {
                     Err(io::Error::other("sync failed"))
@@ -458,7 +458,7 @@ mod tests {
             &path,
             true,
             |f| Ok(f.write_all(b"new")?),
-            || {
+            |_| {
                 ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
                 Ok(())
             },
@@ -491,7 +491,7 @@ mod tests {
                     symlink(&target, &link)?;
                     Ok(())
                 },
-                || Ok(())
+                |_| Ok(())
             )
             .is_err()
         );
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         for item in [dir.path(), &link, &fifo] {
             assert!(open_input(item).is_err());
-            assert!(publish(item, true, |_| panic!(), || panic!()).is_err());
+            assert!(publish(item, true, |_| panic!(), |_| panic!()).is_err());
         }
         assert!(link.is_symlink());
         assert_eq!(fs::read(target)?, b"keep");

@@ -267,6 +267,15 @@ def history(binary, root, env):
         keys(ui, "bm")
         enter_path(ui, result)
         before = result.read_bytes()
+        # CLI recovery knows the original path only. Losing Recent or closing
+        # the editor must not let an old writer replace the renamed workflow.
+        retry = subprocess.run(
+            [binary, "retry", run_id, "--all", "--json"],
+            cwd=root, env=env, capture_output=True, timeout=10,
+        )
+        assert result.read_bytes() == before, "retry overwrote the renamed workflow"
+        assert retry.returncode == 2 and "overwrite the workflow" in json.loads(retry.stdout)["error"]
+        assert len(cli("runs", old)) == 1
         keys(ui, "ua")
         ui.find(old.name)
         keys(ui, "\rf")

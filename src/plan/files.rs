@@ -104,9 +104,8 @@ impl Plan {
         self.check_files(workflow, crate::storage::state_dir().as_deref())
     }
 
-    /// Check native file references in the execution working directory, without
-    /// opening data files. Recheck before every run. A later filesystem change
-    /// or arbitrary command can still introduce new aliases.
+    /// Recheck native paths in the execution working directory before each run.
+    /// Only replacement targets small enough to be workflows need a content check.
     pub fn check_files(&self, workflow: Option<&Path>, state_dir: Option<&Path>) -> Result<()> {
         let files = self
             .steps
@@ -136,6 +135,9 @@ impl Plan {
                 "node {} would overwrite the workflow at {path:?}",
                 step.id
             );
+            if step.task.overwrite() {
+                crate::document::guard_output(path).with_context(|| format!("node {}", step.id))?;
+            }
             for (j, there) in &seen {
                 if !here.aliases(there) {
                     continue;

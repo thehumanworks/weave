@@ -77,6 +77,14 @@ revision checks. Check native outputs against the open document as well
 as the original source. A renamed workflow could now occupy a former
 output path. CLI history by ID remains available with either file absent.
 
+A fresh run of an old snapshot could otherwise overwrite its renamed
+workflow after the editor closes. Before a native overwrite, inspect any
+existing regular file within the 8 MiB workflow bound. Reject a parseable
+workflow regardless of its name, directory, history and Recent entry.
+Repeat this check under the same directory lock as Save and Rename after
+staging and before replacing the file. Unreadable candidates fail closed.
+Shell commands can still overwrite files independently of this safeguard.
+
 ## Checks
 
 Race stale Save, Rename and Delete against another writer. Try an occupied

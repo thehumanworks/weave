@@ -4,7 +4,7 @@ A useful counterexample is a 200 MiB video copied through a shell. Its output di
 
 ## Decisions
 
-Keep the workflow declarative. Store inline text and JSON objects in the task, and store literal paths and port types for file tasks. Loading, validating, laying out or previewing the workflow never opens its data files. Run paths are relative to the recorded working directory. Text and JSON fit the existing bounded values in SQLite. A binary stream can exceed memory, the SQLite single-value limit or both. Keep media in private immutable files alongside the run journal and commit only their descriptors in the existing result transaction. No additional service, base64 conversion or media decoder is needed. A media type describes the bytes the author promises, without decoding or verifying a codec.
+Keep the workflow declarative. Store inline text and JSON objects in the task, and store literal paths and port types for file tasks. Loading and layout never open data files. Validation and preview can read a proposed overwrite destination up to the workflow size limit to guard against replacing a moved workflow. Input contents are read only at execution. Run paths are relative to the recorded working directory. Text and JSON fit the existing bounded values in SQLite. A binary stream can exceed memory, the SQLite single-value limit or both. Keep media in private immutable files alongside the run journal and commit only their descriptors in the existing result transaction. No additional service, base64 conversion or media decoder is needed. A media type describes the bytes the author promises, without decoding or verifying a codec.
 
 | Invariant | Counterexample | Enforcement | Check |
 |---|---|---|---|

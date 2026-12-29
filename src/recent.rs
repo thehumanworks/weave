@@ -147,6 +147,6 @@ fn update(new: Option<PathBuf>, old: Option<&Path>) -> Result<()> {
         &path,
         replace,
         |file| Ok(file.write_all(&bytes)?),
-        || Ok(()),
+        |_| Ok(()),
     )
 }

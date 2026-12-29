@@ -233,7 +233,24 @@ impl<'a> Transfer<'a> {
                 self.chunks(reader, |chunk| Ok(file.write_all(chunk)?))?;
                 Ok(())
             },
-            || self.ready(),
+            |dir| {
+                if overwrite {
+                    // Wait without holding a lock during the copy. Keep the
+                    // lock across the final check, rename and directory sync.
+                    loop {
+                        match dir.try_lock() {
+                            Ok(()) => break,
+                            Err(std::fs::TryLockError::WouldBlock) => {
+                                self.ready()?;
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+                        }
+                    }
+                    crate::document::guard_output(path)?;
+                }
+                self.ready()
+            },
         )
         .with_context(|| format!("writing {}", path.display()))
     }

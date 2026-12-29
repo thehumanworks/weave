@@ -40,6 +40,27 @@ pub fn parse(bytes: &[u8]) -> Result<Workflow> {
     Ok(workflow)
 }
 
+/// Saved runs retain the original source path. A document may since have
+/// moved to a writer's destination, even without a Recent entry or extension.
+/// Check at preflight and again under the document writer lock at publication.
+pub(crate) fn guard_output(path: &Path) -> Result<()> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.is_file()
+        && meta.len() <= MAX_BYTES as u64
+        && let Some((bytes, _)) = read_file(CWD, path)?
+    {
+        ensure!(
+            parse(&bytes).is_err(),
+            "would overwrite the workflow at {path:?}"
+        );
+    }
+    Ok(())
+}
+
 pub fn encode(workflow: &Workflow) -> Result<Vec<u8>> {
     workflow.check_version()?;
     let mut bytes = serde_json::to_vec_pretty(workflow)?;
