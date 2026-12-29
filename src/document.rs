@@ -21,9 +21,12 @@ fn check_size(bytes: &[u8]) -> Result<()> {
 
 pub fn parse(bytes: &[u8]) -> Result<Workflow> {
     check_size(bytes)?;
-    // Serde checks duplicate struct fields, but a map silently keeps the last value.
-    // Check the input before building maps, retaining line numbers for typed errors.
-    serde_json::from_slice::<UniqueKeys>(bytes)?;
+    // Check JSON structure before Serde can collapse duplicate map keys or accept
+    // positional structs. Keep the original input for line numbers in typed errors.
+    ensure!(
+        matches!(serde_json::from_slice::<Shape>(bytes)?, Shape::Object),
+        "expected a workflow object"
+    );
     let workflow: Workflow = serde_json::from_slice(bytes)?;
     workflow.check_version()?;
     Ok(workflow)
@@ -131,15 +134,20 @@ fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-struct UniqueKeys;
+enum Shape {
+    Object,
+    Array,
+    Null,
+    Scalar,
+}
 
-impl<'de> Deserialize<'de> for UniqueKeys {
+impl<'de> Deserialize<'de> for Shape {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Self)
+        deserializer.deserialize_any(Self::Scalar)
     }
 }
 
-impl<'de> Visitor<'de> for UniqueKeys {
+impl<'de> Visitor<'de> for Shape {
     type Value = Self;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -148,22 +156,39 @@ impl<'de> Visitor<'de> for UniqueKeys {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
         let mut keys = HashSet::new();
+        let mut lone_null = false;
         while let Some(key) = map.next_key::<String>()? {
+            let list = matches!(key.as_str(), "nodes" | "edges");
             if let Some(key) = keys.replace(key) {
                 return Err(M::Error::custom(format!("duplicate key {key:?}")));
             }
-            map.next_value::<Self>()?;
+            let value = map.next_value::<Self>()?;
+            if matches!(value, Self::Array) && !list {
+                return Err(M::Error::custom("only nodes and edges take arrays"));
+            }
+            lone_null = keys.len() == 1 && matches!(value, Self::Null);
         }
-        Ok(self)
+        // No workflow record consists of a lone null field. Serde would otherwise
+        // accept a unit enum such as {"text":null} in place of the string "text".
+        if lone_null {
+            return Err(M::Error::custom(
+                "an object cannot contain only a null field. Write data types as strings",
+            ));
+        }
+        Ok(Self::Object)
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
-        while seq.next_element::<Self>()?.is_some() {}
-        Ok(self)
+        while let Some(item) = seq.next_element::<Self>()? {
+            if !matches!(item, Self::Object) {
+                return Err(S::Error::custom("nodes and edges must contain objects"));
+            }
+        }
+        Ok(Self::Array)
     }
 
     fn visit_unit<E>(self) -> Result<Self, E> {
-        Ok(self)
+        Ok(Self::Null)
     }
     fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
         Ok(self)

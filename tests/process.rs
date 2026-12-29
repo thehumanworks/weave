@@ -118,17 +118,48 @@ fn reports_stdout_only_failures_as_bounded_diagnostics() {
 }
 
 #[test]
-fn timeout_works_when_both_streams_close_and_stdin_stalls() {
-    let start = Instant::now();
-    let result = run(
-        &mut shell("exec 1>&- 2>&-; exec sleep 5"),
-        &vec![0; 1024 * 1024],
-        Duration::from_millis(100),
-        &AtomicBool::new(false),
-        |_, _| {},
-    );
-    assert!(result.stdout.unwrap_err().contains("timed out"));
-    assert!(start.elapsed() < Duration::from_secs(2));
+fn short_deadlines_preserve_exit_status_after_early_eof() {
+    // Force a gap between the last pipe closing and the child exiting. Use the
+    // median so an isolated scheduling delay need not meet a 20 ms deadline.
+    for code in [0, 7] {
+        let script = format!("printf done; exec 1>&- 2>&-; sleep 0.003; exit {code}");
+        let mut completed = 0;
+        for _ in 0..7 {
+            let result = run(
+                &mut shell(&script),
+                &[],
+                Duration::from_millis(20),
+                &AtomicBool::new(false),
+                |_, _| {},
+            );
+            match result.stdout {
+                Err(e) if e.contains("timed out") => continue,
+                Err(e) if code == 7 => assert!(e.contains("exit status: 7")),
+                other => assert_eq!((code, other), (0, Ok("done".into()))),
+            }
+            completed += 1;
+        }
+        assert!(
+            completed >= 4,
+            "only {completed}/7 completed with exit {code}"
+        );
+    }
+}
+
+#[test]
+fn deadlines_still_apply_after_early_eof_with_or_without_pending_input() {
+    for len in [0, 1024 * 1024] {
+        let start = Instant::now();
+        let result = run(
+            &mut shell("exec 1>&- 2>&-; exec sleep 5"),
+            &vec![0; len],
+            Duration::from_millis(100),
+            &AtomicBool::new(false),
+            |_, _| {},
+        );
+        assert!(result.stdout.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }
 
 #[test]

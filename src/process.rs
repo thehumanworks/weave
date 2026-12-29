@@ -93,13 +93,13 @@ fn execute(
     tail: &mut VecDeque<u8>,
 ) -> Result<String> {
     let start = Instant::now();
-    let remaining = || {
+    let remaining = |complete: bool| {
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         let left = timeout.saturating_sub(start.elapsed());
-        ensure!(!left.is_zero(), "timed out after {timeout:?}");
+        ensure!(complete || !left.is_zero(), "timed out after {timeout:?}");
         Ok(left)
     };
-    remaining()?;
+    remaining(false)?;
     let mut group = Group {
         child: command
             .process_group(0)
@@ -123,38 +123,47 @@ fn execute(
     let mut stdout = Vec::new();
     let mut buf = [0; STDERR_LIMIT];
     let mut exited = None;
+    let mut exit_delay = Duration::from_micros(250);
     loop {
-        let left = remaining()?;
         if exited.is_none() {
             exited = observe_exit(pid)?;
         }
-        if let Some((when, ok)) = exited {
-            let drained = pipes[1].fd < 0 && pipes[2].fd < 0;
-            if drained || when.elapsed() >= DRAIN_GRACE {
-                if !ok {
-                    let status = group.reap(true)?;
-                    if tail.is_empty() {
-                        let detail = diagnostic_tail(&stdout, STDOUT_DIAGNOSTIC_LIMIT);
-                        let detail = detail.trim();
-                        if !detail.is_empty() {
-                            bail!("{status}, stdout: {detail}");
-                        }
+        // A final wait may have crossed the deadline after the child exited.
+        let drained = pipes[1].fd < 0 && pipes[2].fd < 0;
+        let left = remaining(drained && exited.is_some())?;
+        if let Some((when, ok)) = exited
+            && (drained || when.elapsed() >= DRAIN_GRACE)
+        {
+            if !ok {
+                let status = group.reap(true)?;
+                if tail.is_empty() {
+                    let detail = diagnostic_tail(&stdout, STDOUT_DIAGNOSTIC_LIMIT);
+                    let detail = detail.trim();
+                    if !detail.is_empty() {
+                        bail!("{status}, stdout: {detail}");
                     }
-                    bail!("{status}");
                 }
-                ensure!(drained, "descendant kept an output pipe open after exit");
-                ensure!(
-                    input.is_empty(),
-                    "stdin closed before all input was written"
-                );
-                let value = String::from_utf8(stdout).context("invalid UTF-8 on stdout")?;
-                group.reap(false)?;
-                return Ok(value);
+                bail!("{status}");
             }
+            ensure!(drained, "descendant kept an output pipe open after exit");
+            ensure!(
+                input.is_empty(),
+                "stdin closed before all input was written"
+            );
+            let value = String::from_utf8(stdout).context("invalid UTF-8 on stdout")?;
+            group.reap(false)?;
+            return Ok(value);
         }
         if input.is_empty() || exited.is_some() {
             child.stdin.take();
             pipes[0].fd = -1;
+        }
+        if drained && pipes[0].fd < 0 {
+            // EOF often precedes exit by microseconds. No descriptor remains to
+            // wake poll, so recheck promptly, backing off if the child runs on.
+            std::thread::sleep(left.min(exit_delay));
+            exit_delay = (exit_delay * 2).min(TICK);
+            continue;
         }
         // One operation per ready pipe per turn keeps deadlines and both streams fair.
         let ms = left.min(TICK).as_millis().max(1) as i32;

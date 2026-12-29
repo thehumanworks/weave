@@ -13,6 +13,39 @@ const DRAFT: &[u8] = br#"{"version":1,"nodes":[{"id":"review","task":{
 }}],"edges":[]}"#;
 
 #[test]
+fn reject_positional_structs_and_enum_objects() {
+    let invalid = [
+        r#"[null,1,[{"id":"a","task":{"kind":"shell","command":"true"}}],[]]"#,
+        r#"{"version":1,"nodes":[["a",{"use":"p"}]],"edges":[]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"use":"p"},"position":[1,2]}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[],"edges":[["a.out","b.in"]]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":["p"]}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[],"edges":[],"definitions":{"p":[{},[],[],"n.out"]}}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"true","output":{"text":null}}}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"true","inputs":{"p":{"json":null}}}}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"use":"p","extra":true}}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"true","extra":true}}],"edges":[]}"#,
+    ];
+    for input in invalid {
+        assert!(
+            parse(input.as_bytes()).is_err(),
+            "unexpectedly accepted {input}"
+        );
+    }
+}
+
+#[test]
+fn allow_optional_nulls_and_field_names_as_map_keys() -> Result<()> {
+    let input = br#"{"version":1,"$schema":null,
+        "nodes":[{"id":"a","position":null,"task":{"kind":"codex","prompt":"test",
+            "model":null,"timeout_ms":null,"inputs":{"nodes":"json","edges":"text"}}}],
+        "edges":[],"definitions":{"nodes":{"inputs":{},"nodes":[],"edges":[],"output":"n.out"}}}"#;
+    let workflow = parse(input)?;
+    assert_eq!(parse(&encode(&workflow)?)?, workflow);
+    Ok(())
+}
+
+#[test]
 fn open_preserves_unplaced_unwired_draft_and_save_replaces_atomically() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("flow.json");
