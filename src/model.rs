@@ -38,11 +38,23 @@ pub struct Position {
     pub y: i32,
 }
 
-/// A complete graph. Edges bind a named output to a required input.
-/// Version 1 has one output, named "out", on every node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Workflow {
+// Keep the derived reader private so every public JSON path goes through
+// document::parse. Both derives must see the same fields and attributes.
+macro_rules! workflow {
+    ($fields:tt) => {
+        /// A complete graph. Edges bind a named output to a required input.
+        /// Version 1 has one output, named "out", on every node.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Workflow $fields
+
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(remote = "Workflow", deny_unknown_fields)]
+        pub(crate) struct WorkflowFields $fields
+    };
+}
+
+workflow!({
     #[serde(default, rename = "$schema", skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[schemars(range(min = 1, max = 1))]
@@ -51,6 +63,13 @@ pub struct Workflow {
     pub edges: Vec<Edge>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub definitions: BTreeMap<String, Definition>,
+});
+
+impl<'de> Deserialize<'de> for Workflow {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(reader)?;
+        crate::document::parse(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Default for Workflow {

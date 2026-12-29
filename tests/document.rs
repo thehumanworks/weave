@@ -15,6 +15,9 @@ const DRAFT: &[u8] = br#"{"version":1,"nodes":[{"id":"review","task":{
 #[test]
 fn reject_positional_structs_and_enum_objects() {
     let invalid = [
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":0,"command":"true"}}],"edges":[]}"#,
+        r#"{"version":2,"nodes":[],"edges":[]}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"true","inputs":{"a":"text","\u0061":"json"}}}],"edges":[]}"#,
         r#"{"version":1,"nodes":[{"id":"a","task":{"kind":2,"prompt":"test"}}],"edges":[]}"#,
         r#"{"version":1,"nodes":[],"edges":[],"definitions":{"x":{"kind":3,"prompt":"test"}}}"#,
         r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"cat","inputs":{"kind":{"text":{}}}}}],"edges":[]}"#,
@@ -31,6 +34,10 @@ fn reject_positional_structs_and_enum_objects() {
     ];
     for input in invalid {
         assert!(
+            serde_json::from_str::<Workflow>(input).is_err(),
+            "direct deserialization accepted {input}"
+        );
+        assert!(
             parse(input.as_bytes()).is_err(),
             "unexpectedly accepted {input}"
         );
@@ -44,6 +51,9 @@ fn allow_optional_nulls_and_field_names_as_map_keys() -> Result<()> {
             "model":null,"timeout_ms":null,"inputs":{"nodes":"json","edges":"text"}}}],
         "edges":[],"definitions":{"nodes":{"inputs":{},"nodes":[],"edges":[],"output":"n.out"}}}"#;
     let workflow = parse(input)?;
+    assert_eq!(serde_json::from_slice::<Workflow>(input)?, workflow);
+    let value = serde_json::to_value(&workflow)?;
+    assert_eq!(serde_json::from_value::<Workflow>(value)?, workflow);
     assert_eq!(parse(&encode(&workflow)?)?, workflow);
     Ok(())
 }

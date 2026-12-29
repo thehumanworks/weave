@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use tempfile::NamedTempFile;
 
-use crate::model::Workflow;
+use crate::model::{Workflow, WorkflowFields};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -37,7 +37,7 @@ pub fn parse_ports(bytes: &[u8]) -> Result<crate::model::Ports> {
 
 pub fn parse(bytes: &[u8]) -> Result<Workflow> {
     check_object(bytes)?;
-    let workflow: Workflow = serde_json::from_slice(bytes)?;
+    let workflow = WorkflowFields::deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
     workflow.check_version()?;
     Ok(workflow)
 }
