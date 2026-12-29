@@ -196,6 +196,10 @@ impl Workflow {
         for (name, def) in &self.definitions {
             identifier(name)?;
             check_ports(def.inputs())?;
+            ensure!(
+                !matches!(def, Definition::Preset(Primitive::Join { inputs }) if inputs.is_empty()),
+                "Join definition {name} requires at least one input"
+            );
             let placeholder = def
                 .inputs()
                 .iter()

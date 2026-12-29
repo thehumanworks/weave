@@ -261,6 +261,46 @@ fn empty_join_is_an_editor_draft_and_media_cannot_be_joined() {
     let graph = load(&doc);
     assert!(!graph.draft().unwrap().missing.is_empty());
     assert!(graph.validate().is_err());
+    let mut library = flow();
+    library["definitions"]["empty"] = doc["nodes"][0]["task"].clone();
+    reject(&library, "at least one input");
     doc["nodes"][0]["task"]["inputs"] = json!({"video":"video"});
     assert!(load(&doc).draft().is_err());
+}
+
+#[test]
+fn all_package_gates_remain_mandatory_even_for_an_internal_join() {
+    // The same successful decision supplies both inputs, but only one arm
+    // is active. Flattening gates to a set of source indices would run aux.
+    let doc = json!({
+        "version":1,
+        "definitions":{
+            "gate":{"kind":"decision","mode":"if","pointer":"/ok"},
+            "bundle":{"inputs":{"a":"json","b":"json"},"nodes":[
+                {"id":"aux","max_steps":1,"task":{"kind":"shell","command":"exit 71"}},
+                {"id":"join","task":{"kind":"join","inputs":{"a":"json","b":"json","c":"text"}}}
+            ],"edges":[
+                {"from":"input.a","to":"join.a"},
+                {"from":"input.b","to":"join.b"},
+                {"from":"aux.out","to":"join.c"}
+            ],"output":"join.out"}
+        },
+        "nodes":[
+            {"id":"seed","task":{"kind":"json_input","value":{"ok":true}}},
+            {"id":"choose","task":{"use":"gate"}},
+            {"id":"both","task":{"use":"bundle"}}
+        ],
+        "edges":[
+            {"from":"seed.out","to":"choose.in"},
+            {"from":"choose.true","to":"both.a"},
+            {"from":"choose.false","to":"both.b"}
+        ]
+    });
+    let plan = load(&doc).validate().unwrap();
+    let report = plan.run(4, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(report.success, "{report:?}");
+    for name in ["both/aux", "both/join"] {
+        assert!(matches!(report.nodes[name].state, State::Skipped { .. }));
+        assert_eq!(report.nodes[name].attempt, 0);
+    }
 }
