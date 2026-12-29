@@ -22,14 +22,14 @@ fn flow() -> Value {
     json!({
         "version":1,
         "definitions":{
-            "approve":{"kind":"decision","mode":"if","pointer":"/round/approved"},
+            "approve":{"kind":"decision","mode":"if","pointer":"/basis/approved"},
             "start":{"kind":"loop","format":"json","max_iterations":3}
         },
         "nodes":[
             {"id":"seed","task":{"kind":"json_input","value":{"approved":true}}},
-            {"id":"invariant","task":{"kind":"text_input","value":"fixed"}},
+            {"id":"invariant","task":{"kind":"json_input","value":{"approved":true}}},
             {"id":"head","task":{"use":"start"}},
-            {"id":"review","max_steps":2,"task":{"kind":"join","inputs":{"round":"json","basis":"text"}}},
+            {"id":"review","max_steps":2,"task":{"kind":"join","inputs":{"round":"json","basis":"json"}}},
             {"id":"decide","task":{"use":"approve"}},
             {"id":"publish","task":{"kind":"json_output"}}
         ],
@@ -102,13 +102,15 @@ fn invalid_edges_are_rejected_before_any_branch_runs() {
         (5, "review.out", "bypasses"),
         (5, "head.out", "bypasses"),
         (3, "seed.out", "not downstream"),
-        (0, "invariant.out", "incompatible"),
         (5, "decide.typo", "unknown output"),
     ] {
         let mut doc = flow();
         doc["edges"][index]["from"] = json!(source);
         reject(&doc, reason);
     }
+    let mut doc = flow();
+    doc["nodes"][0]["task"] = json!({"kind":"text_input","value":"wrong seed type"});
+    reject(&doc, "incompatible");
     let mut doc = flow();
     doc["nodes"]
         .as_array_mut()
@@ -185,8 +187,8 @@ fn enforce_expanded_and_logical_budgets() {
     doc["nodes"][0]["max_steps"] = json!(0);
     reject(&doc, "max_steps");
     let mut doc = flow();
-    doc["nodes"][3]["task"] = json!({"kind":"codex","inputs":{"round":"json","basis":"text"},
-        "prompt":"a".repeat(100_000),"output_example":{"round":{"approved":true}}});
+    doc["nodes"][3]["task"] = json!({"kind":"codex","inputs":{"round":"json","basis":"json"},
+        "prompt":"a".repeat(100_000),"output_example":{"basis":{"approved":true}}});
     doc["definitions"]["start"]["max_iterations"] = json!(84);
     reject(&doc, "8 MiB");
 }
@@ -215,6 +217,53 @@ fn boolean_contracts_cross_preset_package_and_forwarding_boundaries() {
     load(&doc).validate().unwrap();
     doc["nodes"][0]["max_steps"] = json!(3);
     reject(&doc, "inside a package");
+}
+
+#[test]
+fn if_checks_join_ports_and_exact_literals_through_forwarders() {
+    let mut doc = json!({"version":1, "nodes":[
+        {"id":"source","task":{"kind":"json_input","value":{"go":true,"a/b":[null,{"~":false}]}}},
+        {"id":"forward","task":{"kind":"decision","mode":"if","pointer":"/go"}},
+        {"id":"notes","task":{"kind":"text_input","value":"true"}},
+        {"id":"inner","task":{"kind":"join","inputs":{"data":"json","notes":"text"}}},
+        {"id":"outer","task":{"kind":"join","inputs":{"review":"json"}}},
+        {"id":"pick","task":{"kind":"decision","mode":"if"}}
+    ],"edges":[
+        {"from":"source.out","to":"forward.in"},
+        {"from":"forward.true","to":"inner.data"},
+        {"from":"notes.out","to":"inner.notes"},
+        {"from":"inner.out","to":"outer.review"},
+        {"from":"outer.out","to":"pick.in"}
+    ]});
+    // Wire the default If first, then edit its pointer.
+    assert!(load(&doc).draft().unwrap().missing.is_empty());
+    for (pointer, reason) in [
+        ("", "Join"),
+        ("/review", "Join"),
+        ("/review/typo", "typo"),
+        ("/review/notes", "text"),
+        ("/review/notes/go", "text"),
+        ("/review/data", "boolean"),
+        ("/review/data/a~1b/0", "boolean"),
+        ("/review/data/a~1b/1", "boolean"),
+        ("/review/data/a~1b/2/~0", "does not exist"),
+        ("/review/data/a~1b/01/~0", "invalid array index"),
+    ] {
+        doc["nodes"][5]["task"]["pointer"] = json!(pointer);
+        reject(&doc, reason);
+    }
+    doc["nodes"][5]["task"]["pointer"] = json!("/review/data/a~1b/1/~0");
+    load(&doc).validate().unwrap();
+    doc["nodes"][0]["task"] = json!({"kind":"shell","command":"cat","output":"json"});
+    load(&doc).validate().unwrap();
+}
+
+#[test]
+fn all_expanded_rounds_must_support_the_if_pointer() {
+    let mut doc = flow();
+    // Only the seed has this field. Feedback passes the entire Join.
+    doc["definitions"]["approve"]["pointer"] = json!("/round/approved");
+    reject(&doc, "decide/@2");
 }
 
 #[test]

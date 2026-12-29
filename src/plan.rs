@@ -158,7 +158,7 @@ impl Workflow {
     pub fn validate(&self) -> Result<Plan> {
         let (compiler, outputs) = self.check()?;
         ensure!(!outputs.is_empty(), "add at least one node");
-        compiler.unique_destinations()?;
+        compiler.check_complete()?;
         ensure!(
             compiler.missing.is_empty(),
             "unconnected input(s): {}",
@@ -213,7 +213,7 @@ impl Workflow {
             let mut definition = compiler();
             definition
                 .instantiate(name, def, name, &placeholder, &BTreeSet::new(), None)
-                .and_then(|_| definition.unique_destinations())
+                .and_then(|_| definition.check_complete())
                 .with_context(|| format!("definition {name}"))?;
         }
 
@@ -360,11 +360,21 @@ impl Compiler<'_> {
         Ok(outputs[id].clone())
     }
 
-    // Instances of a writer preset can share a path in the editor until
-    // detached. The same in a definition or an executable plan is invalid.
-    fn unique_destinations(&self) -> Result<()> {
+    // Definitions and executable plans must satisfy these additional checks.
+    fn check_complete(&self) -> Result<()> {
+        // Writer presets can share a path in the editor until detached.
         if let Some((path, _)) = self.destinations.iter().find(|(_, count)| **count > 1) {
             bail!("multiple writers target {path:?}");
+        }
+        // A draft can wire a new If before its pointer is edited. Check
+        // syntax during editing and the input contract before execution.
+        for step in &self.steps {
+            if let Primitive::Decision(Decision::If { pointer }) = &step.task
+                && let Some(input) = step.inputs.get("in")
+            {
+                self.check_pointer(input, pointer)
+                    .with_context(|| format!("node {}", step.id))?;
+            }
         }
         Ok(())
     }
@@ -381,11 +391,6 @@ impl Compiler<'_> {
             Primitive::Decision(decision) => {
                 decision.validate()?;
                 self.config_bytes += serde_json::to_vec(decision)?.len();
-                if let Decision::If { pointer } = decision
-                    && let Some(source) = bindings.get("in")
-                {
-                    self.check_pointer(&source.binding, pointer)?;
-                }
             }
             Primitive::Loop {
                 format,
@@ -509,14 +514,30 @@ impl Compiler<'_> {
                 if let Some(example) = step.task.agent().and_then(|a| a.output_example.as_ref()) {
                     crate::structured::check_pointer(example, pointer)
                         .with_context(|| format!("input from {}", step.id))?;
-                } else if matches!(step.task, Primitive::Join { .. }) {
+                } else if let Primitive::JsonInput { value } = &step.task {
+                    crate::structured::boolean_at(value.as_str(), pointer)
+                        .with_context(|| format!("input from {}", step.id))?;
+                } else if let Primitive::Join { inputs } = &step.task {
+                    let first = pointer.strip_prefix('/').with_context(|| {
+                        format!(
+                            "Join {} returns an object. Point If at a boolean field",
+                            step.id
+                        )
+                    })?;
                     // Join keys are identifiers, so none can contain escaped
                     // slash or tilde components of a JSON Pointer.
-                    if let Some(first) = pointer.strip_prefix('/') {
-                        let key = first.split('/').next().unwrap();
-                        if let Some(input) = step.inputs.get(key) {
-                            pending.push((input, &first[key.len()..]));
-                        }
+                    let key = first.split('/').next().unwrap();
+                    let ty = inputs
+                        .get(key)
+                        .with_context(|| format!("Join {} has no input named {key:?}", step.id))?;
+                    ensure!(
+                        *ty == DataType::Json,
+                        "Join {}.{key} supplies text. If requires a JSON boolean",
+                        step.id
+                    );
+                    // A package placeholder has a declared type but no binding.
+                    if let Some(input) = step.inputs.get(key) {
+                        pending.push((input, &first[key.len()..]));
                     }
                 } else if matches!(
                     step.task,
