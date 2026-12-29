@@ -212,3 +212,27 @@ fn cancellation_blocks_descendants_of_both_in_flight_workers() {
     assert_eq!(skipped.nodes["left"].state.error(), Some("a cancelled"));
     assert_eq!(skipped.nodes["right"].state.error(), Some("b cancelled"));
 }
+
+#[test]
+fn malformed_enum_representations_never_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    for task in [
+        json!({"kind": 0, "command": "touch alarm"}),
+        json!({"kind": "shell", "command": "touch alarm", "output": {"text":{}}}),
+        json!({"kind": "shell", "command": "touch alarm", "output": {"json":null}}),
+        json!({"kind": "shell", "command": "touch alarm", "inputs":{"p":{"text":{}}}}),
+    ] {
+        let graph = json!({"version":1,"nodes":[
+            shell("independent","touch alarm",json!({})), {"id":"bad","task":task}
+        ],"edges":[]});
+        let report = cli(dir.path(), &graph, 2);
+        assert!(!dir.path().join("alarm").exists());
+        assert_eq!(report["nodes"], json!({}));
+        // Libraries are checked even before the first reference.
+        let graph = json!({"version":1,"nodes":[
+            shell("independent","touch alarm",json!({}))
+        ],"edges":[],"definitions":{"bad":task}});
+        assert_eq!(cli(dir.path(), &graph, 2)["nodes"], json!({}));
+        assert!(!dir.path().join("alarm").exists());
+    }
+}

@@ -295,11 +295,9 @@ impl Compiler<'_> {
         bindings: &Sources,
         gates: &BTreeSet<usize>,
     ) -> Result<Source> {
-        let Definition::Graph(g) = def else {
-            let Definition::Preset(p) = def else {
-                unreachable!()
-            };
-            return self.primitive(path, p, bindings, gates);
+        let g = match def {
+            Definition::Preset(p) => return self.primitive(path, p, bindings, gates),
+            Definition::Graph(g) => g,
         };
         ensure!(
             !self.stack.iter().any(|s| s == name),

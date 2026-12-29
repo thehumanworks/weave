@@ -9,12 +9,24 @@ pub const WORLD_LIMIT: i32 = 1_000_000;
 
 pub type Ports = BTreeMap<String, DataType>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DataType {
     #[default]
     Text,
     Json,
+}
+
+// A type is a JSON string. Derived unit-enum readers also accept objects,
+// which would silently rewrite invalid declarations when the UI saves.
+impl<'de> Deserialize<'de> for DataType {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        match String::deserialize(reader)?.as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => Err(serde::de::Error::unknown_variant(other, &["text", "json"])),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]

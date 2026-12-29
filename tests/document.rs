@@ -15,6 +15,9 @@ const DRAFT: &[u8] = br#"{"version":1,"nodes":[{"id":"review","task":{
 #[test]
 fn reject_positional_structs_and_enum_objects() {
     let invalid = [
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":2,"prompt":"test"}}],"edges":[]}"#,
+        r#"{"version":1,"nodes":[],"edges":[],"definitions":{"x":{"kind":3,"prompt":"test"}}}"#,
+        r#"{"version":1,"nodes":[{"id":"a","task":{"kind":"shell","command":"cat","inputs":{"kind":{"text":{}}}}}],"edges":[]}"#,
         r#"[null,1,[{"id":"a","task":{"kind":"shell","command":"true"}}],[]]"#,
         r#"{"version":1,"nodes":[["a",{"use":"p"}]],"edges":[]}"#,
         r#"{"version":1,"nodes":[{"id":"a","task":{"use":"p"},"position":[1,2]}],"edges":[]}"#,
@@ -183,5 +186,17 @@ fn simultaneous_writers_from_one_revision_have_one_winner() -> Result<()> {
     });
     assert_eq!(winners.len(), 1);
     assert_eq!(fs::read(&path)?, encode(&winners[0])?);
+    Ok(())
+}
+
+#[test]
+fn compact_workflow_near_limit_can_still_roundtrip() -> Result<()> {
+    let mut graph = parse(DRAFT)?;
+    graph.schema = Some(String::new());
+    let budget = 8 * 1024 * 1024 - serde_json::to_vec(&graph)?.len();
+    graph.schema = Some("x".repeat(budget));
+    let bytes = encode(&graph)?;
+    assert!(bytes.len() <= 8 * 1024 * 1024);
+    assert_eq!(parse(&bytes)?, graph);
     Ok(())
 }

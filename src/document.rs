@@ -19,7 +19,7 @@ fn check_size(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn parse(bytes: &[u8]) -> Result<Workflow> {
+fn check_object(bytes: &[u8]) -> Result<()> {
     check_size(bytes)?;
     // Check JSON structure before Serde can collapse duplicate map keys or accept
     // positional structs. Keep the original input for line numbers in typed errors.
@@ -27,6 +27,16 @@ pub fn parse(bytes: &[u8]) -> Result<Workflow> {
         matches!(serde_json::from_slice::<Shape>(bytes)?, Shape::Object),
         "expected a workflow object"
     );
+    Ok(())
+}
+
+pub fn parse_ports(bytes: &[u8]) -> Result<crate::model::Ports> {
+    check_object(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Workflow> {
+    check_object(bytes)?;
     let workflow: Workflow = serde_json::from_slice(bytes)?;
     workflow.check_version()?;
     Ok(workflow)
@@ -35,8 +45,15 @@ pub fn parse(bytes: &[u8]) -> Result<Workflow> {
 pub fn encode(workflow: &Workflow) -> Result<Vec<u8>> {
     workflow.check_version()?;
     let mut bytes = serde_json::to_vec_pretty(workflow)?;
-    bytes.push(b'\n');
+    if bytes.len() >= MAX_BYTES {
+        // Valid compact input can be larger than the limit once indented.
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, workflow)?;
+    }
     check_size(&bytes)?;
+    if bytes.len() < MAX_BYTES {
+        bytes.push(b'\n');
+    }
     Ok(bytes)
 }
 
@@ -137,7 +154,7 @@ fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
 enum Shape {
     Object,
     Array,
-    Null,
+    Number,
     Scalar,
 }
 
@@ -156,9 +173,10 @@ impl<'de> Visitor<'de> for Shape {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
         let mut keys = HashSet::new();
-        let mut lone_null = false;
+
         while let Some(key) = map.next_key::<String>()? {
             let list = matches!(key.as_str(), "nodes" | "edges");
+            let tag = key == "kind";
             if let Some(key) = keys.replace(key) {
                 return Err(M::Error::custom(format!("duplicate key {key:?}")));
             }
@@ -166,14 +184,11 @@ impl<'de> Visitor<'de> for Shape {
             if matches!(value, Self::Array) && !list {
                 return Err(M::Error::custom("only nodes and edges take arrays"));
             }
-            lone_null = keys.len() == 1 && matches!(value, Self::Null);
-        }
-        // No workflow record consists of a lone null field. Serde would otherwise
-        // accept a unit enum such as {"text":null} in place of the string "text".
-        if lone_null {
-            return Err(M::Error::custom(
-                "an object cannot contain only a null field. Write data types as strings",
-            ));
+            // When buffering internally tagged enums, Serde will also
+            // accept a numeric ordinal. v1 tool tags are always strings.
+            if tag && matches!(value, Self::Number) {
+                return Err(M::Error::custom("kind must be a string"));
+            }
         }
         Ok(Self::Object)
     }
@@ -188,19 +203,19 @@ impl<'de> Visitor<'de> for Shape {
     }
 
     fn visit_unit<E>(self) -> Result<Self, E> {
-        Ok(Self::Null)
+        Ok(Self::Scalar)
     }
     fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
         Ok(self)
     }
     fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
-        Ok(self)
+        Ok(Self::Number)
     }
     fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
-        Ok(self)
+        Ok(Self::Number)
     }
     fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
-        Ok(self)
+        Ok(Self::Number)
     }
     fn visit_str<E>(self, _: &str) -> Result<Self, E> {
         Ok(self)
