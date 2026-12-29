@@ -15,11 +15,11 @@ use serde_json::value::RawValue;
 
 use crate::model::{DataType, Primitive};
 use crate::plan::Step;
+use crate::process::{self, Outcome, Stream};
 use crate::storage::Store;
 use crate::value::{self, Transfer, Value};
 
 pub(crate) type Inputs<'a> = BTreeMap<&'a str, Value>;
-use crate::process::{self, Outcome, Stream};
 
 fn shell(source: &str) -> Command {
     let mut cmd = Command::new("/bin/sh");
@@ -157,7 +157,7 @@ impl Invocation<'_> {
                     let result = process::stream(
                         &mut cmd,
                         &mut input,
-                        snapshot.as_mut().map(|s| s.as_file_mut() as &mut dyn Write),
+                        snapshot.as_mut().map(|s| s as &mut dyn Write),
                         transfer
                             .deadline
                             .saturating_duration_since(std::time::Instant::now()),

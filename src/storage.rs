@@ -112,7 +112,7 @@ fn publish_with_sync(
 
 const ID_LEN: usize = 24;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
     pub format: DataType,

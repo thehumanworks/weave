@@ -207,6 +207,9 @@ impl<'a> Transfer<'a> {
     /// never a replacement value or a second independently stored copy.
     pub fn confirm(&self, path: &Path, expected: &Value) -> Result<()> {
         let proof = storage::open_input(path)?;
+        if let Value::Media(media) = expected {
+            self.store.verify(media, self.cancel)?;
+        }
         let mut original = expected.reader(self.store)?;
         let mut buffer = [0; CHUNK];
         let mismatch = "evidence differs from the expected value";
@@ -223,10 +226,15 @@ impl<'a> Transfer<'a> {
     pub fn write(&self, path: &Path, overwrite: bool, value: &Value) -> Result<()> {
         self.ready()?;
         let reader = value.reader(self.store)?;
-        storage::publish(path, overwrite, |file| {
-            self.chunks(reader, |chunk| Ok(file.write_all(chunk)?))?;
-            Ok(())
-        })
+        storage::publish(
+            path,
+            overwrite,
+            |file| {
+                self.chunks(reader, |chunk| Ok(file.write_all(chunk)?))?;
+                Ok(())
+            },
+            || self.ready(),
+        )
         .with_context(|| format!("writing {}", path.display()))
     }
 }

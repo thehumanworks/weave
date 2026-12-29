@@ -289,3 +289,42 @@ fn a_rolled_back_result_is_not_sent_to_the_next_pipeline_stage() {
     assert_eq!(fs::read(dir.join("undo")).unwrap(), b"stale");
     assert!(!dir.join("out").exists());
 }
+
+#[test]
+fn damaged_media_prevents_retry_before_new_effects_but_not_a_fresh_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("clip"), b"abcd").unwrap();
+    flow(
+        dir,
+        json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"file_input","path":"clip","format":"video"}},
+        {"id":"sink","task":{"kind":"shell","command":"echo ran >> attempts && cat > out/dest","inputs":{"movie":"video"}}}
+    ],"edges":[{"from":"source.out","to":"sink.movie"}]}),
+    );
+    let failed = report(dir, &["run", "flow.json"], 1);
+    let id = failed["run_id"].as_str().unwrap();
+    let media = dir.join("state").join(format!("{id}.media"));
+    let retained = media.join(failed["nodes"]["source"]["output"]["id"].as_str().unwrap());
+    fs::remove_file(&retained).unwrap();
+    fs::write(&retained, b"evil").unwrap();
+    fs::set_permissions(&retained, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::create_dir(dir.join("out")).unwrap();
+    let error = report(dir, &["retry", id], 2);
+    assert!(
+        error["error"].as_str().unwrap().contains("checksum"),
+        "{error}"
+    );
+    assert_eq!(
+        report(dir, &["show", id], 0)["revision"],
+        failed["revision"]
+    );
+    assert_eq!(fs::read(dir.join("attempts")).unwrap(), b"ran\n");
+    fs::remove_file(&retained).unwrap();
+    report(dir, &["retry", id], 2);
+    report(dir, &["retry", id, "--all"], 0);
+    assert_eq!(fs::read(dir.join("out/dest")).unwrap(), b"abcd");
+    report(dir, &["forget", id], 0);
+    assert!(!media.exists());
+}

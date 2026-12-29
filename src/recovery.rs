@@ -4,7 +4,7 @@ mod journal;
 mod local;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -272,6 +272,33 @@ impl Snapshot {
         result
     }
 
+    // Hash retained media once before accepting a recovery command. An
+    // unrelated branch, a preview or a fresh run must not need the old bytes.
+    fn verify_inputs(&self, journal: &Journal, action: &Action, cancel: &AtomicBool) -> Result<()> {
+        let undo = matches!(action, Action::Rollback);
+        let mut needed = Vec::new();
+        if !undo {
+            for (step, record) in self.plan.steps.iter().zip(&self.records) {
+                if matches!(record.state, State::Pending) {
+                    needed.extend(step.inputs.values().copied());
+                }
+            }
+        }
+        if undo || self.plan.on_failure == OnFailure::Rollback {
+            needed.extend(self.undo_order());
+        }
+        let store = journal.store();
+        let mut checked = BTreeSet::new();
+        for i in needed {
+            if let Some(Value::Media(media)) = self.records[i].state.value()
+                && checked.insert(media)
+            {
+                store.verify(media,cancel).with_context(||format!("cannot verify retained media from {}. Restore the saved artifact or start a fresh run",self.plan.steps[i].id))?;
+            }
+        }
+        Ok(())
+    }
+
     fn undo_order(&self) -> Vec<usize> {
         undo_order(&self.plan, &self.records, &self.rollback)
     }
@@ -463,6 +490,7 @@ pub fn execute(
     let mut journal = Journal::claim(id, revision)?;
     let mut data = journal.load()?;
     let changed = prepare(&journal.info, &mut data, &action)?;
+    data.verify_inputs(&journal, &action, cancel)?;
     match action {
         Action::Fresh => journal = Journal::create(&journal.info.source, &data)?,
         // A retry of an already frozen rollback changes nothing until its
