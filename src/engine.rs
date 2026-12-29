@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     adapter,
-    model::OnFailure,
-    plan::Plan,
+    decision::{self, Trace},
+    model::{OnFailure, Primitive},
+    plan::{Binding, Plan},
     process::{Outcome, Stream},
     storage::Store,
     value::Value,
@@ -39,6 +40,14 @@ pub enum State {
     Blocked {
         error: String,
     },
+    /// The port that would have enabled this occurrence was not selected.
+    Skipped {
+        reason: String,
+    },
+    /// A start was refused, or a final decision selected feedback at its cap.
+    Limited {
+        error: String,
+    },
     Cancelled,
 }
 
@@ -51,8 +60,15 @@ impl State {
             Self::Succeeded { .. } => "succeeded",
             Self::Failed { .. } => "failed",
             Self::Blocked { .. } => "blocked",
+            Self::Skipped { .. } => "skipped",
+            Self::Limited { .. } => "limited",
             Self::Cancelled => "cancelled",
         }
+    }
+
+    /// An inactive occurrence completes without publishing a value.
+    pub fn ok(&self) -> bool {
+        matches!(self, Self::Succeeded { .. } | Self::Skipped { .. })
     }
 
     /// Text-only output. Use value() for media and for success checks.
@@ -70,7 +86,9 @@ impl State {
 
     pub fn error(&self) -> Option<&str> {
         match self {
-            Self::Failed { error } | Self::Blocked { error } => Some(error),
+            Self::Failed { error } | Self::Blocked { error } | Self::Limited { error } => {
+                Some(error)
+            }
             Self::Cancelled => Some("cancelled"),
             Self::Unknown => Some("outcome unknown. Verify effects and resolve before continuing"),
             _ => None,
@@ -85,6 +103,8 @@ pub struct Record {
     pub stderr: String,
     pub elapsed_ms: u64,
     pub attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Trace>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +136,26 @@ pub(crate) struct Run<'a> {
     jobs: usize,
 }
 
+enum Source {
+    Active(usize),
+    Inactive,
+    Waiting { conditional: bool },
+    Failed(usize),
+}
+
+enum Readiness {
+    Ready,
+    Skip,
+    Wait,
+    Block(usize),
+}
+
+enum Dispatch {
+    Wait,
+    Limited(Vec<usize>),
+    Started,
+}
+
 impl<'a> Run<'a> {
     pub fn new(plan: &'a Plan, jobs: usize) -> Self {
         Self::restore(plan, jobs, vec![Record::default(); plan.len()])
@@ -131,43 +171,150 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn available(&self, i: usize) -> bool {
-        self.plan.steps[i]
-            .dependencies
-            .iter()
-            .all(|&j| self.records[j].state.value().is_some())
+    // An exit binding has one candidate per possible round. Earlier choices
+    // either take the exit, take feedback, or disable all remaining rounds.
+    fn resolve(&self, binding: &Binding) -> Source {
+        for candidate in &binding.0 {
+            let i = candidate.index;
+            let record = &self.records[i];
+            match &record.state {
+                State::Skipped { .. } => continue,
+                State::Succeeded { .. } => {
+                    if candidate.arm.as_ref().is_none_or(|arm| {
+                        record
+                            .decision
+                            .as_ref()
+                            .is_some_and(|t| t.selected.contains(arm))
+                    }) {
+                        return Source::Active(i);
+                    }
+                }
+                State::Pending | State::Running | State::Unknown => {
+                    let conditional = candidate.arm.is_some()
+                        || (matches!(record.state, State::Pending) && self.plan.steps[i].may_skip);
+                    return Source::Waiting { conditional };
+                }
+                _ => return Source::Failed(i),
+            }
+        }
+        Source::Inactive
     }
 
-    fn start(&mut self, i: usize) -> bool {
+    // A required inactive port wins over a failed sibling, in either
+    // completion order. Join may discard inactive inputs, never package gates.
+    fn readiness(&self, i: usize) -> Readiness {
+        let step = &self.plan.steps[i];
+        let join = matches!(step.task, Primitive::Join { .. });
+        let mut wait = false;
+        let mut guard = false;
+        let mut failed = None;
+        let mut active_join_input = false;
+        for (binding, required) in step
+            .gates
+            .iter()
+            .map(|b| (b, true))
+            .chain(step.inputs.values().map(|b| (b, !join)))
+        {
+            match self.resolve(binding) {
+                Source::Inactive if required => return Readiness::Skip,
+                Source::Inactive => (),
+                Source::Active(_) => active_join_input |= !required,
+                Source::Failed(p) => {
+                    failed.get_or_insert(p);
+                }
+                Source::Waiting { conditional } => {
+                    wait = true;
+                    guard |= conditional && required;
+                }
+            }
+        }
+        if let Some(p) = failed
+            && !guard
+        {
+            Readiness::Block(p)
+        } else if wait {
+            Readiness::Wait
+        } else if join && !active_join_input {
+            Readiness::Skip
+        } else {
+            Readiness::Ready
+        }
+    }
+
+    // Attempts count durable start intents, including unknown and failed
+    // attempts. Recount from the snapshot so recovery cannot refund credit.
+    fn exhausted(&self, i: usize) -> Option<u32> {
+        let step = &self.plan.steps[i];
+        let limit = step.max_steps?;
+        let logical = step.logical_id();
+        let spent = self
+            .plan
+            .steps
+            .iter()
+            .zip(&self.records)
+            .filter(|(s, r)| r.attempt != 0 && s.logical_id() == logical)
+            .fold(0u64, |n, (_, r)| n.saturating_add(r.attempt));
+        (spent >= u64::from(limit)).then_some(limit)
+    }
+
+    fn dispatch(&mut self, i: usize) -> Dispatch {
         if self.running == self.jobs
             || !matches!(self.records[i].state, State::Pending)
-            || !self.available(i)
+            || !matches!(self.readiness(i), Readiness::Ready)
         {
-            return false;
+            return Dispatch::Wait;
+        }
+        if let Some(limit) = self.exhausted(i) {
+            self.records[i].state = State::Limited {
+                error: format!(
+                    "{} reached max_steps {limit}",
+                    self.plan.steps[i].logical_id()
+                ),
+            };
+            let mut changed = vec![i];
+            changed.extend(self.settle(i + 1, false));
+            return Dispatch::Limited(changed);
         }
         self.records[i].begin();
         self.running += 1;
-        true
+        Dispatch::Started
     }
 
-    fn inputs(&self, i: usize) -> adapter::Inputs<'a> {
+    pub(crate) fn inputs(&self, i: usize) -> adapter::Inputs<'a> {
         self.plan.steps[i]
             .inputs
             .iter()
-            .map(|(port, &source)| {
-                let value = self.records[source]
-                    .state
-                    .value()
-                    .expect("start checked all inputs");
-                (port.as_str(), value.clone())
+            .filter_map(|(port, binding)| {
+                let Source::Active(source) = self.resolve(binding) else {
+                    return None;
+                };
+                let value = self.records[source].state.value().expect("active source");
+                Some((port.as_str(), value.clone()))
             })
             .collect()
+    }
+
+    // Also used to reconcile an interrupted decision. Apply the same cap
+    // before exposing either the output or the selection to successors.
+    pub(crate) fn record_decision(&mut self, i: usize, trace: Trace) {
+        let step = &self.plan.steps[i];
+        let record = &mut self.records[i];
+        debug_assert!(record.state.value().is_some());
+        if let Some(arm) = &step.last_feedback
+            && trace.selected.contains(arm)
+        {
+            record.state = State::Limited {
+                error: format!("{} selected {arm} at max_iterations", step.id),
+            };
+        }
+        record.decision = Some(trace);
     }
 
     fn complete(
         &mut self,
         i: usize,
         result: Outcome<Value>,
+        trace: Option<Trace>,
         elapsed_ms: u64,
         cancelled: bool,
     ) -> Vec<usize> {
@@ -176,39 +323,35 @@ impl<'a> Run<'a> {
         }
         self.running -= 1;
         self.records[i].finish(result, elapsed_ms, cancelled);
-        let mut changed = vec![i];
-        if cancelled || self.records[i].state.error().is_some() {
-            changed.extend(self.settle(i + 1, cancelled));
+        if let Some(trace) = trace {
+            self.record_decision(i, trace);
         }
+        let mut changed = vec![i];
+        changed.extend(self.settle(i + 1, cancelled));
         changed
     }
 
-    // The plan is topological. A single forward pass closes the entire
-    // failed subtree, even if another prerequisite is still running.
-    // During cancellation only independent ready work is itself cancelled.
-    // Other pending steps retain a cause when their prerequisite terminates.
+    // A single topological pass propagates exclusions and errors. During
+    // cancellation only independent, ready work is itself cancelled.
     pub fn settle(&mut self, first: usize, cancelling: bool) -> Vec<usize> {
         let mut changed = Vec::new();
-        for (i, step) in self.plan.steps.iter().enumerate().skip(first) {
+        for i in first..self.plan.len() {
             if !matches!(self.records[i].state, State::Pending) {
                 continue;
             }
-            self.records[i].state = if let Some(&p) = step.dependencies.iter().find(|&&p| {
-                matches!(
-                    self.records[p].state,
-                    State::Blocked { .. } | State::Failed { .. } | State::Cancelled
-                )
-            }) {
-                let error = format!(
-                    "{} {}",
-                    self.plan.steps[p].id,
-                    self.records[p].state.label()
-                );
-                State::Blocked { error }
-            } else if cancelling && self.available(i) {
-                State::Cancelled
-            } else {
-                continue;
+            self.records[i].state = match self.readiness(i) {
+                Readiness::Skip => State::Skipped {
+                    reason: "no active route".into(),
+                },
+                Readiness::Block(p) => State::Blocked {
+                    error: format!(
+                        "{} {}",
+                        self.plan.steps[p].id,
+                        self.records[p].state.label()
+                    ),
+                },
+                Readiness::Ready if cancelling => State::Cancelled,
+                _ => continue,
             };
             changed.push(i);
         }
@@ -224,17 +367,22 @@ impl<'a> Run<'a> {
                 .all(|r| !matches!(r.state, State::Pending | State::Running | State::Unknown)),
             "finish interrupted work with resume before retrying"
         );
+        let mut exhausted = false;
         let mut reopen = vec![false; self.records.len()];
         let mut changed = Vec::new();
         for (i, step) in self.plan.steps.iter().enumerate() {
             reopen[i] = match self.records[i].state {
-                State::Failed { .. } | State::Cancelled => from.is_none_or(|name| {
-                    step.id == name
-                        || step
-                            .id
-                            .strip_prefix(name)
-                            .is_some_and(|s| s.starts_with('/'))
-                }),
+                State::Failed { .. } | State::Cancelled => {
+                    let selected = from.is_none_or(|name| {
+                        let matches = |id: &str| {
+                            id == name || id.strip_prefix(name).is_some_and(|s| s.starts_with('/'))
+                        };
+                        matches(&step.id) || matches(&step.logical_id())
+                    });
+                    let limited = selected && self.exhausted(i).is_some();
+                    exhausted |= limited;
+                    selected && !limited
+                }
                 State::Blocked { .. } => step.dependencies.iter().any(|&p| reopen[p]),
                 _ => false,
             };
@@ -246,6 +394,10 @@ impl<'a> Run<'a> {
                 changed.push(i);
             }
         }
+        ensure!(
+            !changed.is_empty() || !exhausted,
+            "max_steps reached for this selection"
+        );
         ensure!(
             !changed.is_empty(),
             "no failed or cancelled step in this selection"
@@ -291,8 +443,13 @@ impl<'a> Run<'a> {
                         publish("cancel", &changed, &self.records)?;
                         break;
                     }
-                    if !self.start(i) {
-                        continue;
+                    match self.dispatch(i) {
+                        Dispatch::Wait => continue,
+                        Dispatch::Limited(changed) => {
+                            publish("limit", &changed, &self.records)?;
+                            continue;
+                        }
+                        Dispatch::Started => (),
                     }
                     publish("start", &[i], &self.records)?;
                     let inputs = self.inputs(i);
@@ -306,16 +463,39 @@ impl<'a> Run<'a> {
                         let started = Instant::now();
                         // A failed worker must still deliver one terminal transition.
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            invocation.execute(step, &inputs, store, cancel, |stream, bytes| {
-                                observe(Update::Chunk(&step.id, stream, bytes))
-                            })
+                            if let Primitive::Decision(config) = &step.task {
+                                let value = &inputs["in"];
+                                let text = value.text().expect("decision on text or JSON");
+                                return match decision::evaluate(config, text, cancel) {
+                                    Ok(trace) => (
+                                        Outcome {
+                                            stdout: Ok(value.clone()),
+                                            stderr: String::new(),
+                                        },
+                                        Some(trace),
+                                    ),
+                                    Err(error) => (failure(format!("{error:#}")), None),
+                                };
+                            }
+                            let output = invocation.execute(
+                                step,
+                                &inputs,
+                                store,
+                                cancel,
+                                |stream, bytes| observe(Update::Chunk(&step.id, stream, bytes)),
+                            );
+                            (output, None)
                         }))
-                        .unwrap_or_else(|_| failure("worker panicked".into()));
+                        .unwrap_or_else(|_| (failure("worker panicked".into()), None));
                         let _ = tx.send((i, result, started.elapsed().as_millis() as u64));
                     });
                     if let Err(error) = launch {
-                        send.send((i, failure(format!("cannot start worker: {error}")), 0))
-                            .unwrap();
+                        send.send((
+                            i,
+                            (failure(format!("cannot start worker: {error}")), None),
+                            0,
+                        ))
+                        .unwrap();
                     }
                 }
                 if self.running == 0 {
@@ -328,8 +508,8 @@ impl<'a> Run<'a> {
                     );
                     return Ok(());
                 }
-                let (i, result, ms) = receive.recv().expect("one outcome per worker");
-                let changed = self.complete(i, result, ms, cancel.load(Ordering::Relaxed));
+                let (i, (result, trace), ms) = receive.recv().expect("one outcome per worker");
+                let changed = self.complete(i, result, trace, ms, cancel.load(Ordering::Relaxed));
                 publish("finish", &changed, &self.records)?;
             }
         })
@@ -338,15 +518,30 @@ impl<'a> Run<'a> {
 
 impl Report {
     pub(crate) fn from_records(plan: &Plan, records: Vec<Record>) -> Self {
+        let mut latest = BTreeMap::new();
+        for (step, record) in plan.steps.iter().zip(&records) {
+            if !matches!(record.state, State::Skipped { .. } | State::Pending) {
+                latest.insert(step.logical_id(), step.id.as_str());
+            }
+        }
+        let outputs = plan
+            .outputs
+            .iter()
+            .map(|(name, &i)| {
+                let step = &plan.steps[i];
+                let id = latest.get(&step.logical_id()).copied().unwrap_or(&step.id);
+                (name.clone(), id.to_owned())
+            })
+            .collect();
         Self {
-            success: records.iter().all(|r| r.state.value().is_some()),
+            success: records.iter().all(|r| r.state.ok()),
             results: plan
                 .steps
                 .iter()
                 .filter(|s| s.task.is_result())
                 .map(|s| s.id.clone())
                 .collect(),
-            outputs: plan.outputs().map(|(k, v)| (k.into(), v.into())).collect(),
+            outputs,
             nodes: plan
                 .steps
                 .iter()

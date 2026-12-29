@@ -2,7 +2,13 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
-use crate::document::parse;
+use crate::{document::parse, plan::Candidate};
+
+impl Run<'_> {
+    fn start(&mut self, i: usize) -> bool {
+        matches!(self.dispatch(i), Dispatch::Started)
+    }
+}
 
 fn code(run: &Run<'_>) -> String {
     run.records
@@ -15,6 +21,8 @@ fn code(run: &Run<'_>) -> String {
             State::Blocked { .. } => 'B',
             State::Cancelled => 'C',
             State::Unknown => 'U',
+            State::Limited { .. } => 'L',
+            State::Skipped { .. } => 'X',
         })
         .collect()
 }
@@ -59,7 +67,7 @@ fn all_enabled_transitions_equal_tlc_projection() {
                 } else {
                     failure("exit 7".into())
                 };
-                if !next.complete(i, finished, 1, false).is_empty() {
+                if !next.complete(i, finished, None, 1, false).is_empty() {
                     add(if success { "succeed" } else { "fail" }, &step.id, next);
                 } else {
                     assert_eq!(code(&next), before);
@@ -106,7 +114,18 @@ fn dag(mask: usize) -> (Plan, Vec<Vec<usize>>) {
         .validate()
         .unwrap();
     for (i, step) in plan.steps.iter().enumerate() {
-        let expected = sources[i].iter().map(|&j| (format!("n{j}"), j)).collect();
+        let expected = sources[i]
+            .iter()
+            .map(|&j| {
+                (
+                    format!("n{j}"),
+                    Binding(vec![Candidate {
+                        index: j,
+                        arm: None,
+                    }]),
+                )
+            })
+            .collect();
         assert_eq!(step.inputs, expected);
     }
     (plan, sources)
@@ -153,7 +172,7 @@ fn check_repairs(run: &Run<'_>, sources: &[Vec<usize>]) -> usize {
                     stdout: Ok("retry".into()),
                     stderr: String::new(),
                 };
-                next.complete(i, outcome, 0, false);
+                next.complete(i, outcome, None, 0, false);
             } else if state == b'B' {
                 // Re-blocking must not name a now successful prerequisite.
                 assert!(sources[i].iter().any(|&j| {
@@ -251,7 +270,7 @@ fn all_small_dags_progress_with_contention_and_stop_at_any_point() {
                             } else {
                                 failure("failed".into())
                             };
-                            next.complete(i, outcome, 0, stop);
+                            next.complete(i, outcome, None, 0, stop);
                             assert!(match &next.records[i].state {
                                 State::Cancelled => stop,
                                 State::Succeeded { output } =>
@@ -306,7 +325,7 @@ fn restart_decisions_equal_tlc_projection() {
             } else {
                 failure("review failed".into())
             };
-            run.complete(i, outcome, 0, false);
+            run.complete(i, outcome, None, 0, false);
         }
         let before = code(&run);
         assert!(!before.contains(['P', 'R']));
@@ -346,7 +365,7 @@ fn late_stop_keeps_completed_output_and_closes_newly_ready_work() {
         stdout: Ok("already committed".into()),
         stderr: String::new(),
     };
-    run.complete(0, result, 1, true);
+    run.complete(0, result, None, 1, true);
     assert_eq!(code(&run), "SCCB");
     run.retry(Some("claude")).unwrap();
     assert_eq!(code(&run), "SPCB");
