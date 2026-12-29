@@ -14,24 +14,27 @@ fi
 export LC_ALL=C
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp Iteration.tla ./*.cfg "$work/"
+cp Iteration.tla Barrier.tla ./*.cfg "$work/"
 (
     cd "$work"
     run_model() {
-        name=$1 expected=$2 message=$3
+        name=$1 expected=$2 message=$3 model=${4:-Iteration}
         code=0
-        tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Iteration >"$name.log" 2>&1 || code=$?
+        tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" "$model" >"$name.log" 2>&1 || code=$?
         if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
             cat "$name.log" >&2
             exit 1
         fi
-        printf 'Iteration %s  ' "$name"
+        printf '%s %s  ' "$model" "$name"
         if [ "$expected" = 0 ]; then
             grep '^[0-9]* states generated' "$name.log"
         else
             printf 'Expected counterexample found. %s\n' "$message"
         fi
     }
+    run_model Round1 0 'No error has been found.' Barrier
+    run_model Round2 0 'No error has been found.' Barrier
+    run_model Raced 12 'Invariant EarlierStartWins is violated.' Barrier
     run_model Single 0 'No error has been found.'
     run_model Check 0 'No error has been found.'
     run_model Progress 0 'No error has been found.'
@@ -43,7 +46,7 @@ cp Iteration.tla ./*.cfg "$work/"
     run_model Unknown 13 'Action property NoReplay is violated.'
     run_model Abandoned 13 'Temporal properties were violated.'
     if [ "$*" = --traces ]; then
-        cat Stale.log Local.log Refund.log Overflow.log Replay.log Unknown.log Abandoned.log
+        cat Raced.log Stale.log Local.log Refund.log Overflow.log Replay.log Unknown.log Abandoned.log
     fi
 
     awk -F '"' 'BEGIN {OFS="\t"} NF != 13 {exit 1} {print $2,$4,$6,$8,$10,$12}' Single.out Check.out Progress.out > rows

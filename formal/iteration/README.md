@@ -95,3 +95,30 @@ source iteration. For instance, `2 1 again loop 2 1` means that the second
 loop header receives the first join. The two terminal outcomes use zero for
 both iteration fields. The projection deduplicates live and reconciled paths
 and omits manual repair. The full model checks attempts and their provenance.
+
+## Closing a round with an excluded consumer
+
+[Barrier.tla](Barrier.tla) refines the ordering at a conditional Join.
+One selected arm finishes. The other arm excludes a consumer whose
+upstream producer can still execute. Its producer waits on an independent
+delay. The Join can finish before that delay. If the closing Decision can
+already choose feedback, the second occurrence can win the only start
+credit. The Raced control demonstrates this order with two rounds and one
+credit. It violates EarlierStartWins even though the total budget holds.
+
+The closing Decision now requires each primitive of this round to have
+succeeded or skipped, including package members. A failure, cancellation
+or exhausted step prevents closure. Skipping an input at a Join still does
+not turn that input into a value. Within the round work can proceed
+concurrently. An unrelated branch outside the loop has no such barrier.
+
+TLC checked two rounds with budget 1 (14 states) and 2 (19 states). The
+producer may succeed or fail. The Join and producer may finish in either
+order. Round one requests feedback, round two requests exit. The safety
+checks rule out overtaking, overspending and an exit after a producer
+failure. Eventual settlement assumes weak fairness of the finite
+advancing actions. Delay, dispatch and completion are abstracted as
+eventually schedulable. Crashes and repair are covered separately by
+Iteration. The Rust regression holds the first delay on a real socket,
+observes a durable Join and verifies the permitted start, absence of
+premature publication and a correctly blocked close on failure.
