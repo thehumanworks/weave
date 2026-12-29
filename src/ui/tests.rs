@@ -462,3 +462,31 @@ fn other_template_syntax_and_unchanged_literal_names_remain_data() {
         ("Explain the literal {{source.out}}.", false)
     );
 }
+
+#[test]
+fn a_broken_starter_must_never_become_shell_source() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"shell","command":"echo note"}},
+        {"id":"sink","task":{"kind":"shell","command":"cat"}}
+    ],"edges":[]}));
+    let v = screen();
+    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    for malformed in [
+        "{{source.out} > old",
+        "{{source.ou}} > old",
+        "{source.out}} > old",
+        "{{source.out > old",
+        "{{ > old",
+    ] {
+        keys(&mut e, "ee\x15");
+        e.event(Event::Paste(malformed.into()), v).unwrap();
+        assert!(
+            e.event(Event::Key(Key::Enter), v).is_err(),
+            "accepted {malformed:?}"
+        );
+        assert_eq!(instruction(&e), ("{{source.out}}", true));
+        e.cancel(v);
+    }
+    keys(&mut e, "ee\x15cat > result\n");
+    assert_eq!(instruction(&e), ("cat > result", false));
+}

@@ -20,6 +20,20 @@ pub(crate) fn enabled_on_edit(task: &Primitive, value: &str, inserted: bool) -> 
             key.strip_suffix(".out")
         })
     }
+    // A damaged stream selector must fail validation. Otherwise a typo
+    // such as "{{src.out} > dest" would run as a literal redirect and could
+    // truncate dest even though the command itself failed.
+    if matches!(task, Primitive::Shell(_)) && (task.is_template() || inserted) {
+        let start = value.trim_start();
+        if start.starts_with(OPEN)
+            || start
+                .split_whitespace()
+                .next()
+                .is_some_and(|t| t.contains(END))
+        {
+            return true;
+        }
+    }
     if markers(value).next().is_none() {
         return false;
     }
