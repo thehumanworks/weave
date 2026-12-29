@@ -187,7 +187,7 @@ proptest! {
 fn rollback_is_opt_in_and_only_accepts_a_string_policy() {
     let mut file = phone();
     let old = load(&file);
-    assert_eq!(old.validate().unwrap().on_failure, OnFailure::Keep);
+    assert_eq!(old.on_failure, OnFailure::Keep);
     let saved = serde_json::to_value(&old).unwrap();
     assert!(saved.get("on_failure").is_none());
     assert!(saved["nodes"][0]["task"].get("compensate").is_none());
@@ -196,7 +196,7 @@ fn rollback_is_opt_in_and_only_accepts_a_string_policy() {
     assert_eq!(load(&file), old);
     file["on_failure"] = json!("rollback");
     let changed = reload(&load(&file));
-    assert_eq!(changed.validate().unwrap().on_failure, OnFailure::Rollback);
+    assert_eq!(changed.on_failure, OnFailure::Rollback);
     assert_ne!(changed.validate().unwrap(), old.validate().unwrap());
     assert!(!old.same_tasks_and_wiring(&changed));
     for policy in [
