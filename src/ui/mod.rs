@@ -58,7 +58,7 @@ enum Mode {
         moving: bool,
     },
     Wire {
-        from: usize,
+        from: Hit,
         tip: Option<Point>,
     },
     Menu(Menu),
@@ -343,7 +343,7 @@ impl Editor {
                 }
             },
             Mode::Wire { from, .. } => match key {
-                Key::Enter | Key::Char('w' | 'n') => {
+                Key::Enter | Key::Char('w' | 'W' | 'n') => {
                     let index = *from;
                     self.targets(index)?;
                 }
@@ -484,8 +484,17 @@ impl Editor {
                             let i = hit.index();
                             self.selected = i;
                             let p = self.graph().nodes[i].position.unwrap();
-                            if matches!(hit, Hit::Output(_)) {
-                                self.mode = Mode::Wire { from: i, tip: None };
+                            if !matches!(hit, Hit::Card(_)) {
+                                if matches!(hit, Hit::Input(..)) {
+                                    ensure!(
+                                        self.open_inputs(i).contains(&hit),
+                                        "Input wired · x to cut"
+                                    );
+                                }
+                                self.mode = Mode::Wire {
+                                    from: hit,
+                                    tip: None,
+                                };
                                 self.grab = Some(Grab::Wire);
                             } else {
                                 self.grab = Some(Grab::Card {
@@ -544,7 +553,7 @@ impl Editor {
                         if tip.take().is_some()
                             && view.on_canvas(screen)
                             && let Some(hit) = self.hit(world)
-                            && hit.index() != from
+                            && hit.index() != from.index()
                         {
                             self.wire_hit(from, hit, view)?;
                         }

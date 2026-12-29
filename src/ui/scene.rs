@@ -1,8 +1,9 @@
 //! Geometry in integer terminal cells. The canvas and both kinds of
 //! pointer interaction share the same card order, ports and coordinates.
-use super::view::{MINT, MUTED, accent};
+use super::view::{MINT, MUTED, SKY, accent};
 use super::*;
 use std::collections::BTreeMap;
+use weave::model::Primitive;
 use weave::pixels::{Card, Scene, Wire};
 
 #[derive(Clone, Copy)]
@@ -51,24 +52,92 @@ impl View {
 pub(super) enum Hit {
     Card(usize),
     Input(usize, usize),
-    Output(usize),
+    Output(usize, usize),
 }
 
 impl Hit {
     pub fn index(self) -> usize {
         match self {
-            Self::Card(i) | Self::Input(i, _) | Self::Output(i) => i,
+            Self::Card(i) | Self::Input(i, _) | Self::Output(i, _) => i,
         }
     }
 }
 
-pub(super) const INPUT_WIDTH: u16 = CARD_WIDTH - 9;
+// Port slots live only during a gesture or menu. The saved binding always
+// uses the full name, never this slot or the abbreviated display label.
+pub(super) struct Socket<'a> {
+    pub hit: Hit,
+    pub name: &'a str,
+    pub point: Point,
+    pub label_x: i32,
+    pub width: u16,
+}
 
-fn port_row(i: usize) -> i32 {
-    2 + 2 * i as i32
+impl Socket<'_> {
+    fn contains(&self, (x, y): Point) -> bool {
+        let distance = y.abs_diff(self.point.1);
+        // Expand vertically only in the side gutter. The title and the
+        // command preview remain safe handles for moving a card.
+        distance <= 1 && x.abs_diff(self.point.0) < 2
+            || distance == 0 && (self.label_x..self.label_x + i32::from(self.width)).contains(&x)
+    }
+}
+
+pub(super) fn expandable(task: &Task) -> bool {
+    matches!(task, Task::Primitive(p) if p.is_process() || matches!(p, Primitive::Join { .. }))
 }
 
 impl Editor {
+    // Both renderers, edge routing and hit tests use these card-relative cells.
+    pub fn sockets<'a>(&'a self, node: &'a Node, i: usize) -> Vec<Socket<'a>> {
+        let outputs = self.graph().output_names(&node.task);
+        let inputs = self.graph().inputs(&node.task).unwrap();
+        let mut ports = Vec::with_capacity(outputs.len() + inputs.len().max(1));
+        let single = outputs.len() == 1;
+        let named = outputs.as_slice() != ["out"];
+        for (slot, name) in outputs.into_iter().enumerate() {
+            let row = if single {
+                i32::from(card_height(self.graph(), node)) / 2
+            } else {
+                2 + slot as i32 * 2
+            };
+            let width = name.len().min(11) as u16;
+            ports.push(Socket {
+                hit: Hit::Output(i, slot),
+                name,
+                point: (i32::from(CARD_WIDTH) - 1, row),
+                label_x: i32::from(CARD_WIDTH - 2 - width),
+                width,
+            });
+        }
+        let mut input = |slot: usize, name: &'a str| {
+            let width = name.len().min(if named { 6 } else { 13 }) as u16;
+            // Keep seed above feedback, regardless of map ordering.
+            let row = if matches!(
+                self.graph().primitive(&node.task),
+                Some(Primitive::Loop { .. })
+            ) {
+                if name == "seed" { 2 } else { 4 }
+            } else {
+                2 + slot as i32 * 2
+            };
+            ports.push(Socket {
+                hit: Hit::Input(i, slot),
+                name,
+                point: (0, row),
+                label_x: 2,
+                width,
+            });
+        };
+        for (slot, name) in inputs.keys().enumerate() {
+            input(slot, name);
+        }
+        if inputs.is_empty() && expandable(&node.task) {
+            input(0, "+ in");
+        }
+        ports
+    }
+
     pub fn order(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
         let count = self.graph().nodes.len();
         (0..count)
@@ -86,22 +155,20 @@ impl Editor {
             if !(0..width).contains(&col) || !(0..h).contains(&row) {
                 continue;
             }
-            if col >= width - 5 && row.abs_diff(h / 2) <= 1 {
-                return Some(Hit::Output(i));
+            let ports = self.sockets(node, i);
+            if let Some(port) = ports.iter().find(|s| s.contains((col, row))) {
+                return Some(port.hit);
             }
-            let inputs = self.graph().inputs(&node.task)?;
-            if inputs.is_empty() && !matches!(&node.task, Task::Primitive(p) if p.is_process()) {
-                // It still covers cards beneath it, even when wiring.
-                return (!matches!(self.mode, Mode::Wire { .. })).then_some(Hit::Card(i));
-            }
-            let slot = ((row - 1).max(0) as usize / 2).min(inputs.len().saturating_sub(1));
-            let distance = row.abs_diff(port_row(slot));
-            let label = inputs
-                .keys()
-                .nth(slot)
-                .map_or(4, |name| name.len().min(INPUT_WIDTH as usize));
-            if col < 4 && distance <= 1 || distance == 0 && col < 2 + label as i32 {
-                return Some(Hit::Input(i, slot));
+            if matches!(
+                self.mode,
+                Mode::Wire {
+                    from: Hit::Output(..),
+                    ..
+                }
+            ) && !ports.iter().any(|s| matches!(s.hit, Hit::Input(..)))
+            {
+                // A source-only card still hides the cards beneath it.
+                return None;
             }
             return Some(Hit::Card(i));
         }
@@ -113,19 +180,25 @@ impl Editor {
         let mut nodes = Vec::new();
         let mut sources = BTreeMap::new();
         let mut targets = BTreeMap::new();
-        let mut card = |node: &Node, p: Position, selected: bool| {
+        let mut start = None;
+        let mut card = |i: usize, node: &Node, p: Position, selected: bool| {
             let (x, y) = (p.x - self.camera.x, p.y - self.camera.y);
             let h = card_height(self.graph(), node);
-            let out = (x + i32::from(CARD_WIDTH) - 1, y + i32::from(h) / 2);
-            let mut sockets = vec![out];
-            sources.insert(format!("{}.out", node.id), out);
-            for (i, name) in self.graph().inputs(&node.task).unwrap().keys().enumerate() {
-                let pt = (x, y + port_row(i));
-                targets.insert(format!("{}.{name}", node.id), pt);
-                sockets.push(pt);
-            }
-            if sockets.len() == 1 && matches!(&node.task, Task::Primitive(p) if p.is_process()) {
-                sockets.push((x, y + 2));
+            let mut sockets = Vec::new();
+            for port in self.sockets(node, i) {
+                let point = (x + port.point.0, y + port.point.1);
+                sockets.push(point);
+                let key = format!("{}.{}", node.id, port.name);
+                if matches!(port.hit, Hit::Output(..)) {
+                    sources.insert(key, point);
+                } else {
+                    targets.insert(key, point);
+                }
+                if let Mode::Wire { from, .. } = self.mode
+                    && from == port.hit
+                {
+                    start = Some(point);
+                }
             }
             scene.cards.push(Card {
                 x,
@@ -158,6 +231,7 @@ impl Editor {
                 p = placed.position.unwrap();
             }
             card(
+                i,
                 node,
                 p,
                 i == self.selected && !matches!(self.mode, Mode::Place { moving: false, .. }),
@@ -169,7 +243,7 @@ impl Editor {
             moving: false,
         } = &self.mode
         {
-            card(node, node.position.unwrap(), true);
+            card(self.graph().nodes.len(), node, node.position.unwrap(), true);
             nodes.push(node);
         }
         let mut router = routes::Router::default();
@@ -179,16 +253,27 @@ impl Editor {
             let selected = self.selected().is_ok_and(|n| edge.touches(&n.id));
             scene.wires.push(Wire {
                 points: router.route(a, b, &scene.cards),
-                color: if selected { MINT } else { MUTED },
+                color: if self.graph().feedback(edge) {
+                    SKY
+                } else if selected {
+                    MINT
+                } else {
+                    MUTED
+                },
             });
         }
         if let Mode::Wire {
             from,
             tip: Some(tip),
         } = self.mode
+            && let Some(anchor) = start
         {
-            let a = sources[&format!("{}.out", self.graph().nodes[from].id)];
-            let b = (tip.0 - self.camera.x, tip.1 - self.camera.y);
+            let cursor = (tip.0 - self.camera.x, tip.1 - self.camera.y);
+            let (a, b) = if matches!(from, Hit::Output(..)) {
+                (anchor, cursor)
+            } else {
+                (cursor, anchor)
+            };
             scene.wires.push(Wire {
                 points: router.route(a, b, &scene.cards),
                 color: MINT,

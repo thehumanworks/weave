@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave::{
-    model::{Definition, Primitive},
+    model::{Decision, Definition, Primitive},
     pixels::{Card, Scene},
     process::Stream,
 };
@@ -158,7 +158,17 @@ impl View {
             ],
             Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
             Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
-            Mode::Wire { .. } => vec![("Cancel", Back), ("Targets", Targets)],
+            Mode::Wire { from, .. } => vec![
+                ("Cancel", Back),
+                (
+                    if matches!(from, Hit::Input(..)) {
+                        "Sources"
+                    } else {
+                        "Targets"
+                    },
+                    Targets(*from),
+                ),
+            ],
             Mode::Review(r) if r.decision.is_some() => vec![
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
@@ -340,14 +350,19 @@ impl Editor {
                     format!("Open input · {}", self.draft.missing[0])
                 }
                 Mode::Canvas if self.graph().nodes.is_empty() => "Tap Add or press a".into(),
-                Mode::Canvas if v.cols < 28 => "Tap output → input".into(),
-                Mode::Canvas if v.cols < 64 => "Tap output → input · ? help".into(),
+                Mode::Canvas if v.cols < 28 => "Tap either port".into(),
+                Mode::Canvas if v.cols < 64 => "Tap either port · ? help".into(),
                 Mode::Canvas => {
                     "Tab select    Arrows move    Enter inspect    Space menu    ? help    q quit"
                         .into()
                 }
                 Mode::Wire { from, .. } => {
-                    format!("{} → tap an input", self.graph().nodes[*from].id)
+                    let action = if matches!(from, Hit::Input(..)) {
+                        "Tap output →"
+                    } else {
+                        "Tap input ←"
+                    };
+                    format!("{action} {}", self.port_label(*from))
                 }
                 Mode::Pan => "Pan · arrows or drag".into(),
                 Mode::Place { .. } => "Tap canvas or press Enter".into(),
@@ -386,7 +401,7 @@ impl Editor {
             let w = ((i + 1) * v.cols as usize / n - x) as u16;
             let st = match action {
                 Action::Stop | Action::Confirm => bold(BG, CORAL),
-                Action::Run | Action::Place | Action::Apply | Action::Targets => bold(BG, MINT),
+                Action::Run | Action::Place | Action::Apply | Action::Targets(_) => bold(BG, MINT),
                 Action::Add => bold(MINT, 0x22363c),
                 _ => bold(INK, 0x243042),
             };
@@ -439,7 +454,7 @@ impl Editor {
             {
                 continue;
             }
-            self.draw_card(g, v, node, card, graphic);
+            self.draw_card(g, v, node, index, card, graphic);
             g.text(
                 card.x + 2,
                 card.y + v.y,
@@ -453,7 +468,7 @@ impl Editor {
         }
     }
 
-    fn draw_card(&self, g: &mut Grid, v: View, node: &Node, c: &Card, graphic: bool) {
+    fn draw_card(&self, g: &mut Grid, v: View, node: &Node, index: usize, c: &Card, graphic: bool) {
         let (x, y) = (c.x, c.y + v.y);
         let bg = if c.selected { ACTIVE } else { CARD };
         let w = i32::from(c.w);
@@ -468,15 +483,6 @@ impl Editor {
             let line = "─".repeat(c.w as usize - 2);
             g.text(x, y, c.w, &format!("╭{line}╮"), rim);
             g.text(x, y + h - 1, c.w, &format!("╰{line}╯"), rim);
-            for (i, &(px, py)) in c.ports.iter().enumerate() {
-                g.text(
-                    px,
-                    py + v.y,
-                    1,
-                    if i == 0 { "●" } else { "○" },
-                    bold(c.accent, bg),
-                );
-            }
         }
         let kind = kind(node);
         let suffix = node.id != kind && kind.len() + node.id.len() <= 17;
@@ -496,26 +502,49 @@ impl Editor {
                 style(c.accent, bg),
             );
         }
-        let inputs = self.graph().inputs(&node.task).unwrap();
         if let Task::Primitive(p) = &node.task
-            && !p.is_process()
+            && (p.is_writer() || (p.inputs().is_empty() && !scene::expandable(&node.task)))
         {
             let offset = if p.is_writer() { 6 } else { 2 };
             g.text(x + offset, y + 2, 8, p.output().name(), style(c.accent, bg));
-        } else if inputs.is_empty() && c.ports.len() > 1 {
-            g.text(x + 2, y + 2, 9, "+ in", style(MUTED, bg));
         }
-        for ((name, _), &(_, py)) in inputs.iter().zip(&c.ports[1..]) {
-            let open = self.draft.missing.contains(&format!("{}.{name}", node.id));
-            g.text(
-                x + 2,
-                py + v.y,
-                scene::INPUT_WIDTH,
-                &preview(name, scene::INPUT_WIDTH),
-                style(if open { GOLD } else { MUTED }, bg),
-            );
+        for port in self.sockets(node, index) {
+            let output = matches!(port.hit, Hit::Output(..));
+            let py = y + port.point.1;
+            if !graphic {
+                g.text(
+                    x + port.point.0,
+                    py,
+                    1,
+                    if output { "●" } else { "○" },
+                    bold(c.accent, bg),
+                );
+            }
+            let color = if output {
+                c.accent
+            } else if self
+                .draft
+                .missing
+                .contains(&format!("{}.{}", node.id, port.name))
+            {
+                GOLD
+            } else {
+                MUTED
+            };
+            // A number still distinguishes arm IDs that truncate to the same prefix.
+            let label = if let Hit::Output(_, slot) = port.hit
+                && port.name.len() > port.width as usize
+            {
+                let prefix = format!("{} ", slot + 1);
+                Cow::Owned(format!(
+                    "{prefix}{}",
+                    preview(port.name, port.width - prefix.len() as u16)
+                ))
+            } else {
+                preview(port.name, port.width)
+            };
+            g.text(x + port.label_x, py, port.width, &label, style(color, bg));
         }
-        g.text(x + w - 5, y + h / 2, 3, "out", style(c.accent, bg));
         let state = self.live.label(&node.id);
         let label = if c.selected && matches!(self.mode, Mode::Place { .. }) {
             "placing"
@@ -531,6 +560,16 @@ impl Editor {
                 Task::Primitive(Primitive::TextInput { value }) if value.is_empty() => {
                     Cow::Borrowed("(empty text)")
                 }
+                Task::Primitive(Primitive::Decision(Decision::If { pointer })) => {
+                    Cow::Owned(format!("If {pointer}"))
+                }
+                Task::Primitive(Primitive::Decision(Decision::Model { arms, .. })) => {
+                    Cow::Owned(format!("{} predicates", arms.len()))
+                }
+                Task::Primitive(Primitive::Loop { max_iterations, .. }) => {
+                    Cow::Owned(format!("≤ {max_iterations} iterations"))
+                }
+                Task::Primitive(Primitive::Join { .. }) => Cow::Borrowed("Join active inputs"),
                 Task::Primitive(p) => Cow::Borrowed(p.instruction()),
             }
         } else {
@@ -786,10 +825,19 @@ impl Editor {
                 blocks.push((SKY, Primitive::reference(port).into()));
             }
         }
-        blocks.push((
-            MUTED,
-            format!("\nPORT · out ({:?})", self.draft.outputs[&n.id]).into(),
-        ));
+        for name in self.graph().output_names(&n.task) {
+            blocks.push((
+                MUTED,
+                format!("\nPORT · {name} ({:?})", self.draft.outputs[&n.id]).into(),
+            ));
+            let from = format!("{}.{name}", n.id);
+            for edge in self.graph().edges.iter().filter(|e| e.from == from) {
+                blocks.push((INK, format!("→ {}", edge.to).into()));
+            }
+        }
+        if let Some(max) = n.max_steps {
+            blocks.push((SKY, format!("Max steps · {max}").into()));
+        }
         self.instructions(&mut blocks, &n.task);
         paragraphs(g, area, bg, scroll, &blocks)
     }
@@ -816,6 +864,48 @@ impl Editor {
                 }
             },
         };
+        match p {
+            Primitive::Decision(Decision::If { pointer }) => {
+                let test = if pointer.is_empty() { "root" } else { pointer };
+                blocks.push((MUTED, format!("\nIF · JSON boolean at {test}").into()));
+                return;
+            }
+            Primitive::Decision(Decision::Model {
+                arms,
+                top_k,
+                fallback,
+                ..
+            }) => {
+                let count = top_k.map_or_else(|| "all".into(), |k| k.to_string());
+                blocks.push((
+                    MUTED,
+                    format!("\nDECISION · top {count} · {} ms", p.timeout_ms()).into(),
+                ));
+                for arm in arms {
+                    blocks.push((
+                        SKY,
+                        format!("{} · {} ≥ {}", arm.id, arm.name, arm.threshold).into(),
+                    ));
+                    blocks.push((INK, arm.description.as_str().into()));
+                }
+                if let Some(name) = fallback {
+                    blocks.push((MUTED, format!("Fallback · {name}").into()));
+                }
+                return;
+            }
+            Primitive::Loop { max_iterations, .. } => {
+                blocks.push((
+                    MUTED,
+                    format!("\nLOOP · max {max_iterations} iterations").into(),
+                ));
+                return;
+            }
+            Primitive::Join { .. } => {
+                blocks.push((MUTED, "\nJOIN · active inputs as JSON".into()));
+                return;
+            }
+            _ => (),
+        }
         let heading = match p {
             Primitive::Shell(_) => "\nCOMMAND",
             Primitive::TextInput { .. } => "\nLITERAL TEXT",
@@ -853,6 +943,10 @@ impl Editor {
         if let Some(command) = p.compensate() {
             blocks.push((VIOLET, "\nROLLBACK COMMAND".into()));
             blocks.push((INK, command.into()));
+        }
+        if let Some(example) = p.agent().and_then(|a| a.output_example.as_ref()) {
+            blocks.push((MUTED, "\nJSON EXAMPLE".into()));
+            blocks.push((INK, example.as_str().into()));
         }
         if let Some(model) = p.model() {
             blocks.push((MUTED, format!("Model · {model}").into()));

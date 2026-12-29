@@ -79,8 +79,9 @@ pub(super) enum Action {
     Nodes,
     Select(usize),
     Wire,
-    Targets,
-    Connect(usize, usize, Option<String>),
+    WireInput,
+    Targets(Hit),
+    Connect(Hit, Hit),
     Disconnect,
     Cut(usize),
     Menu,
@@ -138,6 +139,7 @@ impl Action {
             Key::Char('a' | '+') => Add,
             Key::Char('n') => Nodes,
             Key::Char('w') => Wire,
+            Key::Char('W') => WireInput,
             Key::Char('m') => Move,
             Key::Char('e') => Edit,
             Key::Char('g') => Group,
@@ -362,16 +364,9 @@ impl Editor {
                 self.selected = i;
                 self.focus(view);
             }
-            Wire => {
-                self.selected()?;
-                self.targets(self.selected)?;
-            }
-            Targets => {
-                if let Mode::Wire { from, .. } = self.mode {
-                    self.targets(from)?;
-                }
-            }
-            Connect(a, b, p) => self.connect(a, b, p, view)?,
+            Wire | WireInput => self.choose_port(action == WireInput)?,
+            Targets(port) => self.targets(port)?,
+            Connect(a, b) => self.wire_hit(a, b, view)?,
             Disconnect => {
                 let id = &self.selected()?.id;
                 let mut m = edit::Menu::new("Remove a wire");
@@ -663,6 +658,7 @@ impl Editor {
             m.add('d', "Delete node", Delete);
             m.add('n', "Find a node", Nodes);
             m.add('w', "Wire output", Wire);
+            m.add('W', "Wire input", WireInput);
             m.add('#', "Jump by number", Field(edit::Field::Jump));
             m.add('F', "Focus selected", Focus);
         }
@@ -697,6 +693,7 @@ impl Editor {
         let agent = |prompt: &str| Agent {
             output_example: None,
             prompt: prompt.into(),
+            output_example: None,
             model: None,
             inputs: Ports::new(),
             timeout_ms: None,
@@ -769,6 +766,7 @@ impl Editor {
         next.nodes.push(Node {
             max_steps: None,
             id,
+            max_steps: None,
             task,
             position: None,
         });
@@ -848,7 +846,13 @@ fn can_extend(task: &Task, ty: DataType) -> Result<()> {
     let Task::Primitive(p) = task else {
         anyhow::bail!("Choose a free package input");
     };
-    if let Primitive::Shell(s) = p {
+    ensure!(
+        p.inputs().len() < weave::model::MAX_PORTS,
+        "Input limit reached"
+    );
+    if let Primitive::Join { .. } = p {
+        ensure!(!ty.is_media(), "Join needs text or JSON");
+    } else if let Primitive::Shell(s) = p {
         ensure!(
             s.inputs.is_empty()
                 || s.template
@@ -896,84 +900,223 @@ fn add_shell_input(s: &mut Shell, name: &str, ty: DataType, output_free: bool) {
 }
 
 impl Editor {
-    pub(super) fn targets(&mut self, from: usize) -> Result<()> {
-        let src = &self.graph().nodes[from].id;
-        let ty = self.draft.outputs[src];
-        let mut menu = Menu::new(format!("Wire {src}.out to…"));
-        let upstream = self.graph().ancestors(src);
-        for (i, node) in self.graph().nodes.iter().enumerate() {
-            if i == from || upstream.contains(&node.id) {
-                continue;
-            }
-            let inputs = self.graph().inputs(&node.task).unwrap();
-            for (port, expected) in inputs {
-                let dest = format!("{}.{port}", node.id);
-                if ty == *expected && !self.graph().edges.iter().any(|e| e.to == dest) {
-                    menu.add(' ', dest, Action::Connect(from, i, Some(port.clone())));
-                }
-            }
-            if can_extend(&node.task, ty).is_ok() {
-                menu.add(
-                    ' ',
-                    format!("{} · new input", node.id),
-                    Action::Connect(from, i, None),
-                );
+    pub(super) fn open_inputs(&self, i: usize) -> Vec<Hit> {
+        let node = &self.graph().nodes[i];
+        let inputs = self.graph().inputs(&node.task).unwrap();
+        let mut ports = Vec::new();
+        for (slot, key) in inputs.keys().enumerate() {
+            let end = format!("{}.{key}", node.id);
+            if !self.graph().edges.iter().any(|e| e.to == end) {
+                ports.push(Hit::Input(i, slot));
             }
         }
-        ensure!(
-            !menu.items.is_empty(),
-            "No free {} input · e f for format",
-            ty.name()
-        );
+        if scene::expandable(&node.task) && inputs.len() < weave::model::MAX_PORTS {
+            ports.push(Hit::Input(i, inputs.len()));
+        }
+        ports
+    }
+
+    pub(super) fn port_label(&self, port: Hit) -> String {
+        let node = &self.graph().nodes[port.index()];
+        match port {
+            Hit::Output(_, slot) => format!(
+                "{}.{}",
+                node.id,
+                self.graph().output_names(&node.task)[slot]
+            ),
+            Hit::Input(_, slot) => {
+                match self.graph().inputs(&node.task).unwrap().keys().nth(slot) {
+                    Some(name) => format!("{}.{name}", node.id),
+                    None => format!("{} · new input", node.id),
+                }
+            }
+            Hit::Card(_) => node.id.clone(),
+        }
+    }
+
+    fn choose_port(&mut self, input: bool) -> Result<()> {
+        let node = self.selected()?;
+        let ports = if input {
+            self.open_inputs(self.selected)
+        } else {
+            (0..self.graph().output_names(&node.task).len())
+                .map(|i| Hit::Output(self.selected, i))
+                .collect()
+        };
+        ensure!(!ports.is_empty(), "No free input");
+        if ports.len() == 1 {
+            return self.targets(ports[0]);
+        }
+        let mut menu = Menu::new(if input {
+            "Choose an input"
+        } else {
+            "Choose an output"
+        });
+        for port in ports {
+            menu.add(' ', self.port_label(port), Action::Targets(port));
+        }
         self.menu(menu);
         Ok(())
     }
 
-    pub(super) fn wire_hit(&mut self, from: usize, hit: Hit, view: View) -> Result<()> {
-        let index = hit.index();
-        if from == index {
+    // The only legal back edge is an exclusive decision into the explicit
+    // feedback socket of its own Loop. A card drop must never infer feedback.
+    fn compatible(
+        &self,
+        a: usize,
+        b: usize,
+        slot: usize,
+        upstream: &BTreeSet<String>,
+    ) -> Result<()> {
+        let src = &self.graph().nodes[a];
+        let dest = &self.graph().nodes[b];
+        let ty = self.draft.outputs[&src.id];
+        let inputs = self.graph().inputs(&dest.task).unwrap();
+        let input = inputs.iter().nth(slot);
+        if input.is_some_and(|(name, _)| name == "again")
+            && matches!(
+                self.graph().primitive(&dest.task),
+                Some(Primitive::Loop { .. })
+            )
+        {
+            ensure!(
+                matches!(self.graph().primitive(&src.task),Some(Primitive::Decision(d)) if d.exclusive()),
+                "Use If or top K of 1 for feedback"
+            );
+            ensure!(upstream.contains(&dest.id), "Wire the loop body first");
+        } else {
+            ensure!(
+                a != b && !upstream.contains(&dest.id),
+                "Wire would form a cycle"
+            );
+        }
+        if let Some((_, expected)) = input {
+            ensure!(
+                ty == *expected,
+                "Expected {}, got {}",
+                expected.name(),
+                ty.name()
+            );
+        } else {
+            ensure!(slot == inputs.len(), "Unknown input");
+            can_extend(&dest.task, ty)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn targets(&mut self, from: Hit) -> Result<()> {
+        let mut menu = Menu::new(format!("Wire {}", self.port_label(from)));
+        match from {
+            Hit::Output(a, _) => {
+                let src = &self.graph().nodes[a];
+                let upstream = self.graph().ancestors(&src.id);
+                for b in 0..self.graph().nodes.len() {
+                    for input in self.open_inputs(b) {
+                        if let Hit::Input(_, slot) = input
+                            && self.compatible(a, b, slot, &upstream).is_ok()
+                        {
+                            menu.add(' ', self.port_label(input), Action::Connect(from, input));
+                        }
+                    }
+                }
+                ensure!(
+                    !menu.items.is_empty(),
+                    "No free {} input · e f for format",
+                    self.draft.outputs[&src.id].name()
+                );
+            }
+            Hit::Input(b, slot) => {
+                ensure!(
+                    self.open_inputs(b).contains(&from),
+                    "Input wired · x to cut"
+                );
+                for (a, src) in self.graph().nodes.iter().enumerate() {
+                    if self
+                        .compatible(a, b, slot, &self.graph().ancestors(&src.id))
+                        .is_ok()
+                    {
+                        for (slot, name) in
+                            self.graph().output_names(&src.task).into_iter().enumerate()
+                        {
+                            menu.add(
+                                ' ',
+                                format!("{}.{name}", src.id),
+                                Action::Connect(Hit::Output(a, slot), from),
+                            );
+                        }
+                    }
+                }
+                ensure!(!menu.items.is_empty(), "No compatible output");
+            }
+            Hit::Card(_) => anyhow::bail!("Choose a port"),
+        }
+        self.menu(menu);
+        Ok(())
+    }
+
+    pub(super) fn wire_hit(&mut self, from: Hit, hit: Hit, view: View) -> Result<()> {
+        if from.index() == hit.index() {
             self.escape();
             return Ok(());
         }
-        ensure!(
-            !matches!(hit, Hit::Output(_)),
-            "Choose an input on the left"
-        );
-        let node = &self.graph().nodes[index];
-        let inputs = self.graph().inputs(&node.task).unwrap();
-        let port = if matches!(&node.task, Task::Primitive(p) if p.is_writer()) {
-            Some("in".to_owned())
-        } else if let Hit::Input(_, slot) = hit {
-            inputs.keys().nth(slot).cloned()
+        let (source, target) = if matches!(from, Hit::Input(..)) {
+            (hit, from)
         } else {
-            let ty = self.draft.outputs[&self.graph().nodes[from].id];
-            let mut free = inputs.iter().filter(|(k, t)| {
-                **t == ty
-                    && !self
-                        .graph()
-                        .edges
-                        .iter()
-                        .any(|e| e.to == format!("{}.{k}", node.id))
-            });
-            let first = free.next().map(|(key, _)| key.clone());
-            ensure!(free.next().is_none(), "Choose a specific input port");
-            first
+            (from, hit)
         };
-        self.connect(from, index, port, view)
-    }
-
-    fn connect(&mut self, a: usize, b: usize, port: Option<String>, view: View) -> Result<()> {
+        let a = source.index();
+        let b = target.index();
+        let source_node = &self.graph().nodes[a];
+        let outputs = self.graph().output_names(&source_node.task);
+        let output = match source {
+            Hit::Output(_, slot) => outputs[slot],
+            Hit::Card(_) if outputs.len() == 1 => outputs[0],
+            Hit::Card(_) => anyhow::bail!("Pick a named output"),
+            _ => anyhow::bail!("Choose an output on the right"),
+        };
+        let upstream = self.graph().ancestors(&source_node.id);
+        let dest = &self.graph().nodes[b];
+        let inputs = self.graph().inputs(&dest.task).unwrap();
+        let slot = match target {
+            Hit::Input(_, slot) => {
+                ensure!(
+                    self.open_inputs(b).contains(&target),
+                    "Input wired · x to cut"
+                );
+                slot
+            }
+            Hit::Card(_) => {
+                let mut free = self.open_inputs(b).into_iter().filter_map(|input| {
+                    let Hit::Input(_, slot) = input else {
+                        return None;
+                    };
+                    let (port, _) = inputs.iter().nth(slot)?;
+                    if port == "again"
+                        && matches!(
+                            self.graph().primitive(&dest.task),
+                            Some(Primitive::Loop { .. })
+                        )
+                    {
+                        return None;
+                    }
+                    self.compatible(a, b, slot, &upstream).ok().map(|_| slot)
+                });
+                let first = free.next();
+                ensure!(free.next().is_none(), "Choose a specific input port");
+                first.unwrap_or(inputs.len())
+            }
+            _ => anyhow::bail!("Choose an input on the left"),
+        };
+        self.compatible(a, b, slot, &upstream)?;
+        let port = inputs.keys().nth(slot).cloned();
+        let endpoint = format!("{}.{output}", source_node.id);
         let mut next = self.graph().clone();
         let src = next.nodes[a].id.clone();
         let dest = &mut next.nodes[b];
         let ty = self.draft.outputs[&src];
         let name = if let Some(port) = port {
-            if let Task::Primitive(Primitive::FileOutput(f)) = &dest.task {
-                ensure!(f.format == ty, "Set file format to {} · e f", ty.name());
-            }
             port
         } else {
-            can_extend(&dest.task, ty)?;
             let Task::Primitive(p) = &mut dest.task else {
                 unreachable!()
             };
@@ -985,7 +1128,11 @@ impl Editor {
             p.inputs_mut().unwrap().insert(name.clone(), ty);
             name
         };
-        let edge = Edge::new(&src, &dest.id, &name);
+        let edge = Edge {
+            from: endpoint,
+            to: format!("{}.{name}", dest.id),
+        };
+        let src = if output == "out" { &src } else { &edge.from };
         let label = match &dest.task {
             Task::Primitive(p) if p.is_process() => {
                 let token = Primitive::reference(&name);

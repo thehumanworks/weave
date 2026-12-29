@@ -39,7 +39,7 @@ fn a_label_tap_cannot_fall_through_to_another_free_port() {
     ],"edges":[{"from":"source.out","to":"sink.def"}]}));
     let hit = e.hit((7, 16)).unwrap();
     assert!(matches!(hit, Hit::Input(1, 1)));
-    assert!(e.wire_hit(0, hit, screen()).is_err());
+    assert!(e.wire_hit(Hit::Output(0, 0), hit, screen()).is_err());
     assert_eq!(e.graph().edges.len(), 1);
     assert!(!e.dirty());
 }
@@ -70,7 +70,10 @@ fn touching_another_output_never_invents_an_input() {
         {"id":"one","task":{"kind":"shell","command":"true"}},
         {"id":"two","task":{"kind":"shell","command":"true"}}
     ],"edges":[]}));
-    assert!(e.wire_hit(0, Hit::Output(1), screen()).is_err());
+    assert!(
+        e.wire_hit(Hit::Output(0, 0), Hit::Output(1, 0), screen())
+            .is_err()
+    );
     assert!(!e.dirty());
 }
 
@@ -81,7 +84,10 @@ fn cancelled_taps_do_not_commit_pending_placements_or_wires() {
         {"id":"two","task":{"kind":"shell","command":"true"},"position":{"x":0,"y":8}}
     ],"edges":[]}));
     let v = screen();
-    e.mode = Mode::Wire { from: 0, tip: None };
+    e.mode = Mode::Wire {
+        from: Hit::Output(0, 0),
+        tip: None,
+    };
     e.mouse(Mouse::Down, (0, 11), v).unwrap();
     e.mouse(Mouse::Drag, (27, 14), v).unwrap();
     e.mouse(Mouse::Up, (27, 14), v).unwrap();
@@ -184,10 +190,10 @@ fn wiring_prefills_only_the_default_and_undo_restores_the_single_input() {
         {"id":"sink","task":{"kind":"shell","command":"cat"}}
     ],"edges":[]}));
     let v = screen();
-    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(2), v).unwrap();
     assert_eq!(instruction(&e), ("{{shell.out}}", true));
     assert!(e.message.contains("{{shell.out}}"));
-    e.wire_hit(1, Hit::Card(2), v).unwrap();
+    e.wire_hit(Hit::Output(1, 0), Hit::Card(2), v).unwrap();
     assert_eq!(instruction(&e), ("cat", false));
     assert!(e.message.contains("JSON"));
     e.action(Action::Undo, v).unwrap();
@@ -195,13 +201,13 @@ fn wiring_prefills_only_the_default_and_undo_restores_the_single_input() {
 
     // The alias stays local to the receiving port when its source changes.
     e.action(Action::Cut(0), v).unwrap();
-    e.wire_hit(1, Hit::Input(2, 0), v).unwrap();
+    e.wire_hit(Hit::Output(1, 0), Hit::Input(2, 0), v).unwrap();
     assert_eq!(instruction(&e), ("{{shell.out}}", true));
     assert_eq!(e.graph().edges[0].to, "sink.shell");
     e.action(Action::Field(Field::Instruction), v).unwrap();
     e.event(Event::Paste(" > test.txt".into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
-    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(2), v).unwrap();
     assert_eq!(instruction(&e), ("{{shell.out}} > test.txt", true));
     for key in [
         Key::Char('e'),
@@ -231,7 +237,7 @@ fn prompt_variables_keep_the_caret_and_only_offer_wired_local_names() {
         pixel_width: 0,
         pixel_height: 0,
     });
-    e.wire_hit(0, Hit::Input(1, 1), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Input(1, 1), v).unwrap();
     e.action(Action::Field(Field::Instruction), v).unwrap();
     e.event(Event::Key(Key::Left), v).unwrap();
     e.event(Event::Paste("this ".into()), v).unwrap();
@@ -256,7 +262,7 @@ fn unchanged_legacy_tokens_remain_literal_and_manual_edits_enable_templates() {
         {"id":"sink","task":{"kind":"shell","command":"{{source.out}}"}}
     ],"edges":[]}));
     let v = screen();
-    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(1), v).unwrap();
     e.action(Action::Field(Field::Instruction), v).unwrap();
     e.action(Action::Apply, v).unwrap();
     assert_eq!(instruction(&e), ("{{source.out}}", false));
@@ -313,14 +319,20 @@ fn native_inputs_preserve_literal_bytes_and_reject_invalid_objects_in_place() {
     keys(&mut e, "\nzy");
     assert_eq!(instruction(&e), (object, false));
     assert_eq!(parse(&e.current).unwrap(), *e.graph());
-    assert!(e.targets(1).is_err());
-    assert!(e.wire_hit(1, Hit::Card(0), screen()).is_err());
+    assert!(e.targets(Hit::Output(1, 0)).is_err());
+    assert!(
+        e.wire_hit(Hit::Output(1, 0), Hit::Card(0), screen())
+            .is_err()
+    );
     for node in &e.graph().nodes {
         let p = node.position.unwrap();
         assert!(matches!(e.hit((p.x, p.y + 2)), Some(Hit::Card(_))));
     }
     assert!(e.scene().0.cards.iter().all(|c| c.ports.len() == 1));
-    e.mode = Mode::Wire { from: 1, tip: None };
+    e.mode = Mode::Wire {
+        from: Hit::Output(1, 0),
+        tip: None,
+    };
     let source = e.graph().nodes[0].position.unwrap();
     assert_eq!(e.hit((source.x, source.y + 2)), None);
 }
@@ -377,29 +389,38 @@ fn media_wiring_respects_types_and_selects_streams_for_default_shell() {
     use weave::model::DataType;
     let mut e = editor(json!({"version":1,"nodes":[],"edges":[]}));
     keys(&mut e, "aif\nefvaif\nefiaof\nac\n");
-    assert!(e.targets(0).is_err());
+    assert!(e.targets(Hit::Output(0, 0)).is_err());
     for index in [1, 2, 3] {
-        assert!(e.wire_hit(0, Hit::Card(index), screen()).is_err());
+        assert!(
+            e.wire_hit(Hit::Output(0, 0), Hit::Card(index), screen())
+                .is_err()
+        );
     }
     keys(&mut e, "as\n");
-    e.targets(0).unwrap();
+    e.targets(Hit::Output(0, 0)).unwrap();
     let Mode::Menu(menu) = &e.mode else { panic!() };
     assert_eq!(menu.items.len(), 1);
     keys(&mut e, "\n");
     assert_eq!(e.draft.outputs["shell"], DataType::Video);
-    e.wire_hit(1, Hit::Card(4), screen()).unwrap();
+    e.wire_hit(Hit::Output(1, 0), Hit::Card(4), screen())
+        .unwrap();
     assert_eq!(
         instruction(&e),
         ("{{file_input.out}} {{file_input_2.out}}", true)
     );
     keys(&mut e, "ee | cat\n");
-    e.wire_hit(1, Hit::Card(4), screen()).unwrap();
+    e.wire_hit(Hit::Output(1, 0), Hit::Card(4), screen())
+        .unwrap();
     assert!(e.message.starts_with("unselected e e → Vars"));
     e.pick(2, screen());
     keys(&mut e, "efv");
-    e.wire_hit(4, Hit::Card(2), screen()).unwrap();
+    e.wire_hit(Hit::Output(4, 0), Hit::Card(2), screen())
+        .unwrap();
     assert_eq!(e.graph().edges.last().unwrap().to, "file_output.in");
-    assert!(e.wire_hit(0, Hit::Card(2), screen()).is_err());
+    assert!(
+        e.wire_hit(Hit::Output(0, 0), Hit::Card(2), screen())
+            .is_err()
+    );
     assert!(
         e.action(Action::SetFormat(DataType::Image), screen())
             .is_err()
@@ -434,7 +455,7 @@ fn phone_palette_drag_and_port_taps_wire_a_single_fixed_input() {
         [weave::model::Edge::new("json_input", "json_output", "in")]
     );
     assert!(e.graph().validate().is_ok());
-    assert!(e.targets(0).is_err());
+    assert!(e.targets(Hit::Output(0, 0)).is_err());
 }
 
 #[test]
@@ -445,7 +466,7 @@ fn other_template_syntax_and_unchanged_literal_names_remain_data() {
         {"id":"ask","task":{"kind":"claude","prompt":"Explain the literal {{source.out}}"}}
     ],"edges":[]}));
     let v = screen();
-    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(1), v).unwrap();
     assert_eq!(instruction(&e), ("{{source.out}}", true));
     let command = "docker inspect -f '{{.State.Running}}' some | cat";
     e.action(Action::Field(Field::Instruction), v).unwrap();
@@ -453,7 +474,7 @@ fn other_template_syntax_and_unchanged_literal_names_remain_data() {
     e.event(Event::Paste(command.into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
     assert_eq!(instruction(&e), (command, false));
-    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(2), v).unwrap();
     e.action(Action::Field(Field::Instruction), v).unwrap();
     e.event(Event::Paste(".".into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
@@ -470,7 +491,7 @@ fn a_broken_starter_must_never_become_shell_source() {
         {"id":"sink","task":{"kind":"shell","command":"cat"}}
     ],"edges":[]}));
     let v = screen();
-    e.wire_hit(0, Hit::Card(1), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(1), v).unwrap();
     for malformed in [
         "{{source.out} > old",
         "{{source.ou}} > old",
@@ -528,7 +549,7 @@ fn writer_presets_can_be_detached_and_retargeted_before_validation() {
     e.action(Action::Create("@out".into()), v).unwrap();
     e.action(Action::Place, v).unwrap();
     assert!(e.message.contains("Detach"));
-    e.wire_hit(0, Hit::Card(2), v).unwrap();
+    e.wire_hit(Hit::Output(0, 0), Hit::Card(2), v).unwrap();
     let graph = parse(&e.current).unwrap();
     assert!(graph.draft().is_ok());
     assert!(
@@ -590,4 +611,127 @@ fn pan_focus_and_jump_are_view_only_and_bad_numbers_leave_selection_unchanged() 
     e.mouse(Mouse::Up, (1, 7), v).unwrap();
     assert!(matches!(e.mode, Mode::Canvas));
     assert!(!e.dirty() && e.undo.is_empty());
+}
+
+#[test]
+fn reverse_drag_tap_and_keyboard_wire_the_same_named_input() {
+    let original = json!({"version":1,"nodes":[
+        {"id":"src","task":{"kind":"shell","command":"true"},"position":{"x":0,"y":0}},
+        {"id":"sink","task":{"kind":"shell","command":"cat","inputs":{"first":"text","second":"text"}},"position":{"x":0,"y":7}}
+    ],"edges":[]});
+    let v = screen();
+    let input = (4, 12);
+    let output = (18, 3);
+    for gesture in ["drag", "tap", "keyboard", "picker"] {
+        let mut e = editor(original.clone());
+        assert_eq!(e.hit((3, 1)), Some(Hit::Card(0)));
+        assert_eq!(e.hit((2, 8)), Some(Hit::Card(1)));
+        if gesture == "keyboard" {
+            keys(&mut e, "\tW\t\n\n");
+        } else {
+            e.mouse(Mouse::Down, input, v).unwrap();
+            if gesture == "drag" {
+                e.mouse(Mouse::Drag, output, v).unwrap();
+                let (scene, _) = e.scene();
+                assert_eq!(scene.wires[0].points.last(), Some(&(0, 11)));
+                e.mouse(Mouse::Up, output, v).unwrap();
+            } else {
+                e.mouse(Mouse::Up, input, v).unwrap();
+                let taps = if gesture == "picker" {
+                    vec![(27, 18), (4, 2)]
+                } else {
+                    vec![output]
+                };
+                for point in taps {
+                    e.mouse(Mouse::Down, point, v).unwrap();
+                    e.mouse(Mouse::Up, point, v).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            e.graph().edges,
+            [weave::model::Edge::new("src", "sink", "second")],
+            "{gesture}"
+        );
+        assert_eq!(e.undo.len(), 1);
+        assert!(e.mouse(Mouse::Down, input, v).is_err());
+        assert_eq!(e.undo.len(), 1);
+        keys(&mut e, "z");
+        assert!(!e.dirty());
+    }
+}
+
+#[test]
+fn named_ports_use_the_same_order_for_labels_hits_and_offscreen_pickers() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"classify","task":{"kind":"decision","mode":"model","arms":[
+            {"id":"zz_long_prefix_first","name":"First","description":"match 1","threshold":0.8},
+            {"id":"zz_long_prefix_second","name":"Second","description":"match 2","threshold":0.7},
+            {"id":"aa","name":"Third","description":"match 3","threshold":0.6}
+        ]},"position":{"x":10,"y":-1}},
+        {"id":"join","task":{"kind":"join","inputs":{}},"position":{"x":60,"y":15}}
+    ],"edges":[]}));
+    let v = View::new(Size {
+        cols: 22,
+        rows: 9,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    e.focus(v);
+    let (scene, _) = e.scene();
+    let card = scene.cards.last().unwrap();
+    assert_eq!(card.h, 9);
+    for slot in 0..3 {
+        let (x, y) = card.ports[slot];
+        assert_eq!(
+            e.hit((x + e.camera.x, y + e.camera.y)),
+            Some(Hit::Output(0, slot))
+        );
+    }
+    assert_eq!(e.hit((19, 3)), Some(Hit::Output(0, 1)));
+    assert_eq!(e.hit((12, 1)), Some(Hit::Input(0, 0)));
+    e.action(Action::Wire, v).unwrap();
+    let Mode::Menu(m) = &e.mode else { panic!() };
+    assert_eq!(m.items[0].1, "classify.zz_long_prefix_first");
+    assert_eq!(m.items[2].1, "classify.aa");
+    for point in [(3, 4), (3, 2)] {
+        e.mouse(Mouse::Down, point, v).unwrap();
+        e.mouse(Mouse::Up, point, v).unwrap();
+    }
+    assert_eq!(e.graph().edges[0].from, "classify.zz_long_prefix_second");
+    assert_eq!(e.graph().edges[0].to, "join.classify");
+    let (scene, _) = e.scene();
+    assert_eq!(scene.wires[0].points[0], scene.cards[0].ports[1]);
+}
+
+#[test]
+fn feedback_requires_an_explicit_loop_input_and_an_exclusive_descendant() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"seed","task":{"kind":"json_input","value":{"ok":true}}},
+        {"id":"header","task":{"kind":"loop","format":"json","max_iterations":2}},
+        {"id":"test","task":{"kind":"decision","mode":"if","pointer":"/ok"}},
+        {"id":"other","task":{"kind":"decision","mode":"if"}}
+    ],"edges":[{"from":"seed.out","to":"header.seed"},{"from":"header.out","to":"test.in"}]}));
+    let v = screen();
+    let feedback = Hit::Input(1, 0);
+    assert_eq!(e.port_label(feedback), "header.again");
+    assert!(e.wire_hit(Hit::Output(2, 1), Hit::Card(1), v).is_err());
+    assert!(e.wire_hit(feedback, Hit::Output(0, 0), v).is_err());
+    assert!(e.wire_hit(feedback, Hit::Output(3, 0), v).is_err());
+    assert!(e.wire_hit(feedback, Hit::Card(2), v).is_err());
+    assert!(!e.dirty());
+    e.targets(feedback).unwrap();
+    let Mode::Menu(m) = &e.mode else { panic!() };
+    assert_eq!(m.items.len(), 2);
+    assert_eq!(m.items[1].1, "test.false");
+    keys(&mut e, "\t\n");
+    let edge = e.graph().edges.last().unwrap();
+    assert_eq!(edge.from, "test.false");
+    assert!(e.graph().feedback(edge));
+    let (scene, _) = e.scene();
+    let wire = scene.wires.last().unwrap();
+    let h = scene.cards.last().unwrap();
+    assert_eq!(wire.points.last(), Some(&(h.x, h.y + 4)));
+    keys(&mut e, "z");
+    assert!(!e.dirty());
 }

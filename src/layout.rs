@@ -8,7 +8,10 @@ const PITCH: i32 = CARD_WIDTH as i32 + 5;
 const GAP: i32 = 2;
 
 pub fn card_height(graph: &Workflow, node: &Node) -> u16 {
-    let count = graph.inputs(&node.task).map_or(0, |ports| ports.len());
+    let count = graph
+        .inputs(&node.task)
+        .map_or(0, |ports| ports.len())
+        .max(graph.output_names(&node.task).len());
     (5 + 2 * count.saturating_sub(1)).min(u16::MAX as usize) as u16
 }
 
@@ -39,7 +42,7 @@ fn cards(graph: &Workflow) -> Vec<Card> {
         .map(|(i, node)| (node.id.as_str(), i))
         .collect();
     let index = |port: &str| ids.get(port.split_once('.')?.0).copied();
-    for edge in &graph.edges {
+    for edge in graph.edges.iter().filter(|e| !graph.feedback(e)) {
         if let (Some(a), Some(b)) = (index(&edge.from), index(&edge.to)) {
             cards[a].children.push(b);
             cards[b].parents.push(a);
@@ -229,6 +232,7 @@ mod tests {
         Node {
             max_steps: None,
             id: id.into(),
+            max_steps: None,
             task: Task::Primitive(Primitive::Shell(Shell {
                 command: "cat".into(),
                 template: false,
