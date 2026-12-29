@@ -258,6 +258,16 @@ impl<'a> Run<'a> {
         } else if join && !active_join_input {
             Readiness::Skip("Join has no active inputs".into())
         } else {
+            // An active step needs every control dependency to finish too.
+            // This includes the closing Decision's whole round. A skipped
+            // prerequisite is settled but contributes no data.
+            for &p in &step.dependencies {
+                match self.records[p].state {
+                    State::Succeeded { .. } | State::Skipped { .. } => (),
+                    State::Pending | State::Running | State::Unknown => return Readiness::Wait,
+                    _ => return Readiness::Block(p),
+                }
+            }
             Readiness::Ready
         }
     }

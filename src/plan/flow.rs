@@ -309,6 +309,7 @@ impl Compiler<'_> {
             let body = region.map_or(std::slice::from_ref(&id), |r| r.body.as_slice());
             let mut exits = Vec::new();
             for round in 1..=rounds {
+                let first = self.steps.len();
                 let mut required = gates.clone();
                 for &name in body {
                     let node = graph.nodes[name];
@@ -340,6 +341,13 @@ impl Compiler<'_> {
                 }
                 if let Some(region) = region {
                     let decision = done[id].binding.0[0].clone();
+                    // A skipped consumer can let a Join finish before a
+                    // producer in the same round. Closing requires every
+                    // body member to settle, including expanded packages.
+                    // The same dependencies reopen the close on repair.
+                    self.steps[decision.index]
+                        .dependencies
+                        .extend(first..decision.index);
                     if round == rounds {
                         self.steps[decision.index].last_feedback = Some(region.arm.into());
                     }

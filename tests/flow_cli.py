@@ -228,6 +228,54 @@ def repeat_and_undo():
     assert cli("show", fresh["run_id"]) == fresh
 
 
+def round_barrier(credits, release):
+    # Slow is eligible even though the other port of its consumer is
+    # inactive. Keep its predecessor in flight while a Join finishes.
+    delay = 'if test "$WEAVE_STEP_ID" = delay/@1; then ' + WAIT + 'fi; cat'
+    review = r"""cat >/dev/null
+if test "$WEAVE_STEP_ID" = review/@1; then printf '{"ok":true,"repeat":true}'
+else printf '{"ok":true,"repeat":false}'; fi"""
+    workflow([
+        node("seed", "json_input", value={"ok": True}),
+        node("head", "loop", format="json", max_iterations=2),
+        shell("delay", delay, inputs={"in": "json"}, output="json"),
+        dict(shell("slow", 'echo "$WEAVE_STEP_ID" >> starts; cat',
+                   inputs={"in": "json"}), max_steps=credits),
+        node("gate", "decision", mode="if", pointer="/ok"),
+        shell("unused", "exit 9", inputs={"slow": "text", "arm": "json"}),
+        node("join", "join", inputs={"active": "json", "unused": "text"}),
+        shell("review", review, inputs={"in": "json"}, output="json"),
+        node("close", "decision", mode="if", pointer="/repeat"),
+        shell("publish", "tee published", inputs={"in": "json"}),
+    ], [
+        ("seed.out", "head.seed"), ("head.out", "delay.in"),
+        ("delay.out", "slow.in"), ("head.out", "gate.in"),
+        ("gate.false", "unused.arm"), ("slow.out", "unused.slow"),
+        ("gate.true", "join.active"), ("unused.out", "join.unused"),
+        ("join.out", "review.in"), ("review.out", "close.in"),
+        ("close.true", "head.again"), ("close.false", "publish.in"),
+    ])
+    success = credits == 2 and release
+    with held() as (owner, child):
+        nodes = wait_for("review/@1", "succeeded")
+        assert nodes["unused/@1"]["status"] == "skipped"
+        assert nodes["delay/@1"]["status"] == "running"
+        assert nodes["close/@1"]["status"] == "pending"
+        assert nodes["head/@2"]["attempt"] == 0
+        child.sendall(b"+" if release else b"-")
+        saved = report(owner, code=0 if success else 1)
+    assert Path("published").exists() == success
+    if not release:
+        assert saved["nodes"]["close/@1"]["status"] == "blocked"
+        assert not Path("starts").exists()
+        return
+    expected = ["slow/@1", "slow/@2"][:credits]
+    assert Path("starts").read_text().splitlines() == expected
+    if credits == 1:
+        assert saved["nodes"]["slow/@2"]["status"] == "limited"
+        assert saved["nodes"]["close/@2"]["status"] == "blocked"
+
+
 def iteration_limit():
     loop(rounds=2)
     saved = cli(*RUN, code=1)
@@ -524,6 +572,7 @@ if __name__ == "__main__":
     cases(args.weave.resolve(strict=True), [
         (exclusion, "source"), (exclusion, "extra"),
         (repeat_and_undo,), (iteration_limit,), (attempt_limit,),
+        (round_barrier, 1, True), (round_barrier, 2, True), (round_barrier, 2, False),
         (interrupted_round, 3), (interrupted_round, 4),
     ])
     if args.transport:

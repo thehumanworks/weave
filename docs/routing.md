@@ -40,7 +40,7 @@ Choose **Add → Decision** (**a b**). A new Decision uses **If**, even with an 
 {"id":"route","task":{"kind":"decision","mode":"if","pointer":"/approved"}}
 ```
 
-Wire `review.out` to `route.in`. Connect `route.true` to a JSON output and `route.false` to a revision step. **The selected port sends the entire input unchanged.** The revision step can still see the reason and confidence. Omit the pointer to test a root boolean, for example the JSON stdout of `printf false`. A missing field, null, a number or the string `"false"` fails. Use `~0` for a tilde and `~1` for a slash in a pointer token. Array indices start at zero.
+Wire `review.out` to `route.in`. Connect `route.true` to a JSON output and `route.false` to a revision step. **The selected port sends the entire input unchanged.** The revision step can still see the reason and confidence. Omit the pointer to test a root boolean, for example the JSON stdout of `printf false`. A missing field, null, a number or the string `"false"` fails. Preflight checks every statically known shape, including literals, agent examples, Join keys and each expanded feedback round. Data produced at runtime is checked when it arrives. Use `~0` for a tilde and `~1` for a slash in a pointer token. Array indices start at zero.
 
 If never looks up credentials. An existing model Decision always keeps its mode. To switch, disconnect incompatible wires with **x**, use **e m**, and confirm the reset of the arms. This changes the document, so save the edit if you want to keep it.
 
@@ -80,7 +80,7 @@ Seed ──► Loop ──► Generate ──► Review ──► If ──true�
 3. Wire Generate through Review to an If that tests `/approved`. Send `true` to Publish and `false` back to `Loop.again`. Connect feedback last and disconnect it first when restructuring the body.
 4. In [the example](../examples/loop.json) change `max_iterations` from 4 to 2. Round two selects feedback and reaches the limit. Inspect `decide/@2` to see why Publish never started.
 
-The Loop and feedback Decision delimit the repeated tasks. All tasks inside must contribute to that Decision. Use parallel branches and a Join inside if needed. Inputs from outside are fixed for the run. Only an If or a model with `top_k: 1` can close a loop. The feedback port is reserved for `again`. Other arms can leave the loop. No selection ends the loop without an exit value. A new round reads only its own producers, its declared invariant inputs and the exact previous feedback via its header.
+The Loop and feedback Decision delimit the repeated tasks. All tasks inside must contribute to that Decision. Use parallel branches and a Join inside if needed. A Join can finish before a slow producer whose consumer was excluded. The closing Decision waits for all work within that round to succeed or skip. A failure there prevents feedback and publication. Inputs from outside are fixed for the run. Only an If or a model with `top_k: 1` can close a loop. The feedback port is reserved for `again`. Other arms can leave the loop. No selection ends the loop without an exit value. A new round reads only its own producers, its declared invariant inputs and the exact previous feedback via its header.
 
 Use separate non-overlapping loops. Unstructured cycles, nested loops, bypass exits and repeated native writes to one destination are rejected. Place file publication after the exit. The fully expanded graph must fit 256 steps. Check the count with `weave validate FILE`.
 
