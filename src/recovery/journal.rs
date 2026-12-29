@@ -15,6 +15,7 @@ use super::{Event, Snapshot, Status, Summary, local::Local};
 use crate::{
     adapter, document,
     engine::{Record, State},
+    storage::workflow_path,
 };
 
 const SCHEMA: &str = "
@@ -33,15 +34,6 @@ CREATE TABLE events (
 ) STRICT;
 CREATE INDEX history ON events(run_id, revision);
 ";
-
-fn source(path: &Path) -> Result<PathBuf> {
-    // An editor may run an as-yet unsaved file.
-    let path = std::path::absolute(path)?;
-    Ok(match (path.parent(), path.file_name()) {
-        (Some(dir), Some(name)) => dir.canonicalize().unwrap_or_else(|_| dir.into()).join(name),
-        _ => path,
-    })
-}
 
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str().context("saved runs require UTF-8 paths")
@@ -115,7 +107,7 @@ impl Summary {
 
 pub fn list(file: Option<&Path>) -> Result<Vec<Summary>> {
     let db = Local::open(SCHEMA)?;
-    let file = file.map(source).transpose()?;
+    let file = file.map(workflow_path).transpose()?;
     let mut rows = db
         .conn
         .prepare(
@@ -247,7 +239,7 @@ impl Journal {
     pub fn create(file: &Path, data: &Snapshot) -> Result<Self> {
         let bytes = document::encode(&data.workflow)?;
         let (cwd, identity) = working_directory()?;
-        let source = source(file)?;
+        let source = workflow_path(file)?;
         data.plan.check_at(Some(&source))?;
         let mut db = Local::open(SCHEMA)?;
         let id: String = db

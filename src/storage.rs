@@ -16,7 +16,7 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 use crate::model::DataType;
 
 // Validation and ephemeral runs must know which paths are private even before
-// any state directory exists. Only Local::open requires a configured directory.
+// any state directory exists. Only saved runs and recent files need a directory.
 pub(crate) fn state_dir() -> Option<PathBuf> {
     let var = |name| {
         std::env::var_os(name)
@@ -30,6 +30,34 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
                 .map(|p| p.join("weave"))
         })
         .or_else(|| var("HOME").map(|p| p.join(".local/state/weave")))
+}
+
+pub(crate) fn workflow_path(path: &Path) -> Result<PathBuf> {
+    // An editor may run an as-yet unsaved file.
+    let path = std::path::absolute(path)?;
+    Ok(match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => dir.canonicalize().unwrap_or_else(|_| dir.into()).join(name),
+        _ => path,
+    })
+}
+
+/// Return the private directory and a handle for serializing state changes.
+pub(crate) fn private_state(path: &Path) -> Result<(PathBuf, File)> {
+    // A trailing slash lets the OS follow a final symlink despite O_NOFOLLOW.
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    let missing = path.ancestors().take_while(|p| !p.is_dir()).count();
+    if missing > 0 {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .with_context(|| format!("cannot create state directory {}", path.display()))?;
+        for parent in path.ancestors().skip(1).take(missing) {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    let dir = private_dir(&path).context("Set WEAVE_STATE_DIR to a private directory")?;
+    Ok((path.canonicalize()?, dir))
 }
 
 pub(crate) fn open_input(path: &Path) -> Result<File> {
@@ -327,11 +355,12 @@ fn private_dir(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-        .with_context(|| format!("cannot open media directory {}", path.display()))?;
+        .with_context(|| format!("cannot open private directory {}", path.display()))?;
     let meta = dir.metadata()?;
     ensure!(
         meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
-        "expected a private media directory owned by you with mode 0700"
+        "expected a private directory owned by you with mode 0700 at {}",
+        path.display()
     );
     Ok(dir)
 }

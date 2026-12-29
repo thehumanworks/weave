@@ -1,7 +1,7 @@
 //! The SQLite connection owns database locks. Separate flock handles own runs.
-use std::fs::{self, File, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,13 +24,10 @@ impl Local {
     }
 
     fn open_in(path: &Path, schema: &str) -> Result<Self> {
-        // A trailing slash lets the OS follow a final symlink despite O_NOFOLLOW.
-        let path: PathBuf = std::path::absolute(path)?.components().collect();
-        let lock = private_dir(&path)?;
         // Serialize first creation and the switch to WAL. Released before any run
         // or query, so opening a reader never requires the writer's transaction.
+        let (dir, lock) = crate::storage::private_state(path)?;
         lock.lock()?;
-        let dir = path.canonicalize()?;
         let db = dir.join(DATABASE);
         // Closing *any* descriptor for an existing DB can release this process's
         // POSIX locks. O_EXCL only gives us a descriptor on first creation.
@@ -123,36 +120,10 @@ impl Local {
     }
 }
 
-fn private_dir(path: &Path) -> Result<File> {
-    let missing = path.ancestors().take_while(|p| !p.is_dir()).count();
-    if missing > 0 {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .with_context(|| format!("cannot create state directory {}", path.display()))?;
-        // Persist missing XDG ancestors. The initializer syncs our own parent.
-        for parent in path.ancestors().skip(2).take(missing - 1) {
-            File::open(parent)?.sync_all()?;
-        }
-    }
-    let dir = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("cannot open state directory {}", path.display()))?;
-    let meta = dir.metadata()?;
-    ensure!(
-        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
-        "state directory {} must be owned by you with mode 0700. Set WEAVE_STATE_DIR to a new private directory",
-        path.display()
-    );
-    Ok(dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::Barrier;
 
