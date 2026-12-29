@@ -222,3 +222,35 @@ fn invalid_graph_never_replaces_a_reopenable_draft() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn layout_cli_fills_only_absent_positions_then_leaves_the_file_untouched() -> Result<()> {
+    let dir = tempdir()?;
+    for entry in fs::read_dir("examples")? {
+        let entry = entry?;
+        if entry.path().extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let path = dir.path().join(entry.file_name());
+        fs::copy(entry.path(), &path)?;
+        let mut original = Document::open(&path)?.workflow;
+        let layout = || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_weave"))
+                .arg("layout")
+                .arg(&path)
+                .status()
+        };
+        assert!(layout()?.success());
+        let saved = fs::read(&path)?;
+        let placed = parse(&saved)?;
+        for (before, after) in original.nodes.iter_mut().zip(&placed.nodes) {
+            before
+                .position
+                .get_or_insert(after.position.expect("placed"));
+        }
+        assert_eq!(placed, original);
+        assert!(layout()?.success());
+        assert_eq!(saved, fs::read(&path)?);
+    }
+    Ok(())
+}

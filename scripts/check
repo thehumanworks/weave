@@ -1,0 +1,42 @@
+#!/bin/sh
+# Run from any directory. The Nix development shell provides every dependency.
+set -eu
+cd "$(dirname "$0")/.."
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+weave="${CARGO_TARGET_DIR:-target}/debug/weave"
+"$weave" schema | diff -u schema/workflow-v1.json -
+python3 -B - "$weave" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+if not __debug__:
+    sys.exit("Python assertions must be enabled")
+
+def weave(*args):
+    return subprocess.check_output([sys.argv[1], *args], timeout=15)
+
+schema = json.loads(Path("schema/workflow-v1.json").read_bytes())
+Draft202012Validator.check_schema(schema)
+validator = Draft202012Validator(schema)
+for path in sorted(Path("examples").glob("*.json")):
+    validator.validate(json.loads(path.read_bytes()))
+    weave("validate", path)
+    print("PASS schema and preflight of", path)
+
+report = json.loads(weave("run", "examples/local.json", "--json"))
+assert report["success"] and len(report["nodes"]) == 5
+assert json.loads(report["nodes"]["combine"]["output"]) == {
+    "heading": "# STAGED CHANGES\n", "words": 2
+}
+print("PASS local shell example")
+PY
+python3 -B tests/acceptance.py --weave "$weave"
+python3 -B tests/graphics.py --weave "$weave"
+./formal/check
