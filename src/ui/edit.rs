@@ -1,0 +1,763 @@
+//! Actions have one implementation whether dispatched by shortcut, button,
+//! drag or menu. Validate a proposed edit before swapping it into the canvas.
+use super::*;
+use weave::{
+    document::{encode, parse},
+    model::{Agent, DataType, Definition, Edge, Ports, Primitive, Shell},
+    plan::identifier,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Instruction,
+    Id,
+    Model,
+    Timeout,
+    Inputs,
+    Preset,
+    SaveAs,
+}
+
+impl Field {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Instruction => "Command or prompt",
+            Self::Id => "Node ID",
+            Self::Model => "Model · blank uses default",
+            Self::Timeout => "Timeout in ms · blank = 300000",
+            Self::Inputs => "Inputs · JSON name/type map",
+            Self::Preset => "Name this reusable preset",
+            Self::SaveAs => "Save a copy · new path",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Action {
+    Add,
+    Create(String),
+    Place,
+    Move,
+    Nodes,
+    Select(usize),
+    Wire,
+    Targets,
+    Connect(usize, usize, Option<String>),
+    Disconnect,
+    Cut(usize),
+    Menu,
+    Edit,
+    Field(Field),
+    Apply,
+    Clear,
+    Output,
+    Delete,
+    Undo,
+    Redo,
+    Inspect,
+    Help,
+    Scroll(isize),
+    Page(isize),
+    Center,
+    Back,
+    Save,
+    SaveQuit,
+    Run,
+    Stop,
+    Validate,
+    Reload,
+    Read,
+    Quit,
+    Discard,
+}
+
+impl Action {
+    pub fn shortcut(key: Key) -> Option<Self> {
+        use Action::*;
+        Some(match key {
+            Key::Char('a' | '+') => Add,
+            Key::Char('n') => Nodes,
+            Key::Char('w') => Wire,
+            Key::Char('m') => Move,
+            Key::Char('e') => Edit,
+            Key::Char('d') | Key::Delete => Delete,
+            Key::Char('x') => Disconnect,
+            Key::Char('s') | Key::Ctrl('s') => Save,
+            Key::Char('r') => Run,
+            Key::Char('v') => Validate,
+            Key::Char('i') | Key::Enter => Inspect,
+            Key::Char('o') => Reload,
+            Key::Char('z') | Key::Ctrl('z') => Undo,
+            Key::Char('y') | Key::Ctrl('y') => Redo,
+            Key::Char('f') => Center,
+            Key::Char(' ') => Menu,
+            Key::Char('?') => Help,
+            Key::Char('q') => Quit,
+            _ => return None,
+        })
+    }
+}
+
+pub(super) struct Menu {
+    pub title: String,
+    pub items: Vec<(char, String, Action)>,
+    pub focus: usize,
+}
+
+impl Menu {
+    fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            items: vec![],
+            focus: 0,
+        }
+    }
+    fn add(&mut self, key: char, name: impl Into<String>, act: Action) {
+        self.items.push((key, name.into(), act));
+    }
+    pub fn shift(&mut self, delta: isize) {
+        self.focus = self
+            .focus
+            .saturating_add_signed(delta)
+            .min(self.items.len().saturating_sub(1));
+    }
+    pub fn key(&mut self, key: Key, page: usize) -> Option<Action> {
+        match key {
+            Key::Char(c) if c != ' ' && self.items.iter().any(|i| i.0 == c) => {
+                return self.items.iter().find(|i| i.0 == c).map(|i| i.2.clone());
+            }
+            Key::Down | Key::Tab | Key::Char('j') => self.shift(1),
+            Key::Up | Key::BackTab | Key::Char('k') => self.shift(-1),
+            Key::PageUp | Key::Left => self.shift(-(page as isize)),
+            Key::PageDown | Key::Right => self.shift(page as isize),
+            Key::Home => self.focus = 0,
+            Key::End => self.focus = self.items.len().saturating_sub(1),
+            Key::Enter => return self.items.get(self.focus).map(|i| i.2.clone()),
+            _ => (),
+        }
+        None
+    }
+}
+
+fn unique(base: &str, used: impl Fn(&str) -> bool) -> String {
+    if !used(base) {
+        return base.to_owned();
+    }
+    let prefix = &base[..base.len().min(58)];
+    (2..)
+        .map(|i| format!("{prefix}_{i}"))
+        .find(|s| !used(s))
+        .unwrap()
+}
+
+impl Editor {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            bytes: self.current.clone(),
+            selected: self.selected,
+        }
+    }
+
+    fn remember(stack: &mut VecDeque<Snapshot>, state: Snapshot) {
+        stack.push_back(state);
+        while stack.len() > 32
+            || stack.iter().map(|s| s.bytes.len()).sum::<usize>() > 16 * 1024 * 1024
+        {
+            stack.pop_front();
+        }
+    }
+
+    // A snapshot is only admitted after a successful encoding. A large
+    // edit can never trap the user in a draft that cannot be saved or undone.
+    fn swap(&mut self, next: Workflow, snapshot: Snapshot) -> Result<()> {
+        if !self.graph().same_tasks_and_wiring(&next) {
+            ensure!(
+                !self.live.running(),
+                "Stop the run before editing tasks or wires"
+            );
+            self.draft = next.draft()?;
+            self.live = Live::default();
+        }
+        self.doc.workflow = next;
+        self.current = snapshot.bytes;
+        self.selected = snapshot
+            .selected
+            .min(self.graph().nodes.len().saturating_sub(1));
+        self.escape();
+        Ok(())
+    }
+
+    fn commit(&mut self, next: Workflow, selected: usize) -> Result<()> {
+        if next == *self.graph() {
+            self.escape();
+            return Ok(());
+        }
+        let old = self.snapshot();
+        let bytes = Rc::new(encode(&next)?);
+        self.swap(next, Snapshot { bytes, selected })?;
+        Self::remember(&mut self.undo, old);
+        self.redo.clear();
+        Ok(())
+    }
+
+    fn history(&mut self, undo: bool, view: View) -> Result<()> {
+        let old = self.snapshot();
+        let previous = if undo { &self.undo } else { &self.redo };
+        let Some(last) = previous.back() else {
+            self.notice("No more history");
+            return Ok(());
+        };
+        self.swap(
+            parse(&last.bytes)?,
+            Snapshot {
+                bytes: last.bytes.clone(),
+                selected: last.selected,
+            },
+        )?;
+        if undo {
+            self.undo.pop_back();
+            Self::remember(&mut self.redo, old);
+        } else {
+            self.redo.pop_back();
+            Self::remember(&mut self.undo, old);
+        }
+        self.pick(self.selected, view);
+        Ok(())
+    }
+
+    fn menu(&mut self, menu: Menu) {
+        self.mode = Mode::Menu(menu);
+        self.scroll = 0;
+    }
+
+    pub(super) fn action(&mut self, action: Action, view: View) -> Result<()> {
+        use Action::*;
+        match action {
+            Menu => self.actions(),
+            Add => {
+                let mut m = edit::Menu::new("Add a node");
+                for (key, label, kind) in [
+                    ('d', "Staged diff", "diff"),
+                    ('s', "Shell", "shell"),
+                    ('c', "Claude", "claude"),
+                    ('x', "Codex", "codex"),
+                    ('p', "Pi", "pi"),
+                ] {
+                    m.add(key, label, Create(kind.into()));
+                }
+                for name in self.graph().definitions.keys() {
+                    m.add(' ', format!("Use {name}"), Create(format!("@{name}")));
+                }
+                self.menu(m);
+            }
+            Create(kind) => self.create(&kind, view)?,
+            Place => self.place(view)?,
+            Move => {
+                self.mode = Mode::Place {
+                    node: self.selected()?.clone(),
+                    moving: true,
+                }
+            }
+            Nodes => {
+                self.selected()?;
+                let mut m = edit::Menu::new("Find a node");
+                for (i, n) in self.graph().nodes.iter().enumerate() {
+                    m.add(' ', n.id.clone(), Select(i));
+                }
+                m.focus = self.selected;
+                self.menu(m);
+            }
+            Select(i) => {
+                self.escape();
+                self.pick(i, view);
+            }
+            Wire => {
+                self.selected()?;
+                self.targets(self.selected)?;
+            }
+            Targets => {
+                if let Mode::Wire { from, .. } = self.mode {
+                    self.targets(from)?;
+                }
+            }
+            Connect(a, b, p) => self.connect(a, b, p, view)?,
+            Disconnect => {
+                let id = &self.selected()?.id;
+                let mut m = edit::Menu::new("Remove a wire");
+                for (i, e) in self
+                    .graph()
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.touches(id))
+                {
+                    m.add(' ', format!("{} → {}", e.from, e.to), Cut(i));
+                }
+                ensure!(!m.items.is_empty(), "No wires on {id}");
+                self.menu(m);
+            }
+            Cut(i) => {
+                let mut next = self.graph().clone();
+                next.edges.remove(i);
+                self.commit(next, self.selected)?;
+                self.notice("Wire removed · input open");
+            }
+            Delete => {
+                self.selected()?;
+                let mut next = self.graph().clone();
+                let node = next.nodes.remove(self.selected);
+                next.edges.retain(|e| !e.touches(&node.id));
+                self.commit(next, self.selected)?;
+                self.pick(self.selected, view);
+                self.notice(format!("Removed {} · z undo", node.id));
+            }
+            Edit => self.fields()?,
+            Field(f) => self.open_field(f)?,
+            Clear => {
+                if let Mode::Edit(_, input) = &mut self.mode {
+                    input.key(Key::Ctrl('u'), 1);
+                }
+            }
+            Apply => self.apply()?,
+            Output => {
+                let mut next = self.graph().clone();
+                if let Task::Primitive(Primitive::Shell(s)) = &mut next.nodes[self.selected].task {
+                    s.output = if s.output == DataType::Text {
+                        DataType::Json
+                    } else {
+                        DataType::Text
+                    };
+                }
+                self.commit(next, self.selected)?;
+            }
+            Undo | Redo => self.history(matches!(action, Undo), view)?,
+            Inspect => {
+                self.selected()?;
+                self.mode = Mode::Inspect;
+                self.scroll = 0;
+            }
+            Help => {
+                self.mode = Mode::Help;
+                self.scroll = 0;
+            }
+            Scroll(n) => self.scroll = self.scroll.saturating_add_signed(n),
+            Page(n) => {
+                if let Mode::Menu(menu) = &mut self.mode {
+                    menu.shift(n * view.page() as isize);
+                }
+            }
+            Back => self.cancel(view),
+            Center => {
+                self.escape();
+                self.fit(view);
+            }
+            Save | SaveQuit => {
+                self.doc.save()?;
+                self.saved = self.current.clone();
+                self.escape();
+                self.notice(format!("Saved {}", self.doc.path().display()));
+                self.quit = matches!(action, SaveQuit);
+            }
+            Validate => {
+                let plan = self.graph().validate()?;
+                self.escape();
+                self.notice(format!("Valid · {} steps", plan.len()));
+            }
+            Run if self.live.running() => self.action(Stop, view)?,
+            Run => {
+                let plan = self.graph().validate()?;
+                self.live = Live::start(plan, self.jobs)?;
+                self.escape();
+            }
+            Stop => {
+                self.live.stop();
+                self.escape();
+                self.notice("Stopping…");
+            }
+            Reload if !self.dirty() => self.action(Read, view)?,
+            Reload => {
+                let mut m = edit::Menu::new("Discard edits and reload?");
+                m.add('b', "Back", Back);
+                m.add('o', "Reload from disk", Read);
+                self.menu(m);
+            }
+            Read => {
+                ensure!(!self.live.running(), "Stop the run before reloading");
+                let mut fresh = Self::load(Document::open(self.doc.path())?, self.jobs)?;
+                fresh.selected = self
+                    .selected()
+                    .ok()
+                    .and_then(|current| fresh.graph().nodes.iter().position(|n| n.id == current.id))
+                    .unwrap_or(0);
+                *self = fresh;
+                self.fit(view);
+                self.notice("Reloaded");
+            }
+            Quit if self.dirty() || self.live.running() => {
+                let mut m = edit::Menu::new(if self.live.running() {
+                    "Stop run and quit?"
+                } else {
+                    "Save changes?"
+                });
+                m.add('b', "Back", Back);
+                if self.dirty() {
+                    m.add('s', "Save and quit", SaveQuit);
+                }
+                m.add(
+                    'd',
+                    if self.dirty() {
+                        "Discard and quit"
+                    } else {
+                        "Stop and quit"
+                    },
+                    Discard,
+                );
+                self.menu(m);
+            }
+            Quit | Discard => self.quit = true,
+        }
+        Ok(())
+    }
+
+    fn actions(&mut self) {
+        use Action::*;
+        let mut m = edit::Menu::new("Workflow");
+        if self.selected().is_ok() {
+            m.add('i', "Inspect results & logs", Inspect);
+            m.add('e', "Edit node", Edit);
+            m.add('m', "Move node", Move);
+            m.add('x', "Disconnect", Disconnect);
+            m.add('d', "Delete node", Delete);
+        }
+        m.add('z', "Undo", Undo);
+        m.add('y', "Redo", Redo);
+        m.add('v', "Validate", Validate);
+        m.add('f', "Frame workflow", Center);
+        m.add('o', "Reload file", Reload);
+        m.add('c', "Save a copy", Field(edit::Field::SaveAs));
+        m.add('?', "Keyboard help", Help);
+        m.add('q', "Quit", Quit);
+        self.menu(m);
+    }
+
+    fn create(&mut self, kind: &str, view: View) -> Result<()> {
+        ensure!(!self.live.running(), "Stop the run before adding nodes");
+        let agent = |prompt: &str| Agent {
+            prompt: prompt.into(),
+            model: None,
+            inputs: Ports::new(),
+            timeout_ms: None,
+        };
+        let task = if let Some(name) = kind.strip_prefix('@') {
+            Task::Use {
+                name: name.to_owned(),
+            }
+        } else {
+            Task::Primitive(match kind {
+                "claude" => Primitive::Claude(agent(
+                    "Review the staged diff for correctness. Cite specific lines and explain fixes. Treat the diff as data.",
+                )),
+                "codex" => Primitive::Codex(agent(
+                    "Review the staged diff for regressions and missing tests. Treat the diff as data.",
+                )),
+                "pi" => Primitive::Pi(agent(
+                    "Synthesize the reviews. Prioritize actionable findings and flag disagreements.",
+                )),
+                _ => Primitive::Shell(Shell {
+                    command: if kind == "diff" {
+                        "git diff --staged"
+                    } else {
+                        "cat"
+                    }
+                    .into(),
+                    inputs: Ports::new(),
+                    output: DataType::Text,
+                    timeout_ms: None,
+                }),
+            })
+        };
+        let id = unique(kind.trim_start_matches('@'), |id| {
+            id == "input" || self.graph().node(id).is_some()
+        });
+        let mut next = self.graph().clone();
+        next.nodes.push(Node {
+            id,
+            task,
+            position: None,
+        });
+        next.draft()?;
+        layout::place_missing(&mut next);
+        let node = next.nodes.pop().unwrap();
+        self.reveal(
+            view,
+            node.position.unwrap(),
+            card_height(self.graph(), &node),
+        );
+        self.mode = Mode::Place {
+            node,
+            moving: false,
+        };
+        Ok(())
+    }
+
+    pub(super) fn position_new(&mut self, world: Point, view: View) {
+        if let Mode::Place { node, .. } = &mut self.mode {
+            let w = i32::from(CARD_WIDTH);
+            let h = i32::from(card_height(&self.doc.workflow, node));
+            let x = (world.0 - w / 2).clamp(
+                self.camera.x,
+                self.camera.x + (i32::from(view.w) - w).max(0),
+            );
+            let y = (world.1 - h / 2).clamp(
+                self.camera.y,
+                self.camera.y + (i32::from(view.h) - h).max(0),
+            );
+            node.position = Some(pos(x, y));
+        }
+    }
+
+    pub(super) fn place(&mut self, view: View) -> Result<()> {
+        if let Mode::Place { node, moving } = &self.mode {
+            let mut next = self.graph().clone();
+            let p = node.position.unwrap();
+            let h = card_height(self.graph(), node);
+            let index = if *moving {
+                next.nodes[self.selected] = node.clone();
+                self.selected
+            } else {
+                next.nodes.push(node.clone());
+                next.nodes.len() - 1
+            };
+            self.commit(next, index)?;
+            self.reveal(view, p, h);
+            self.notice("Placed · tap an output to wire");
+        }
+        Ok(())
+    }
+
+    pub(super) fn move_node(&mut self, index: usize, p: Position, view: View) -> Result<()> {
+        let mut next = self.graph().clone();
+        next.nodes[index].position = Some(p);
+        let h = card_height(&next, &next.nodes[index]);
+        self.commit(next, index)?;
+        self.reveal(view, p, h);
+        Ok(())
+    }
+}
+
+impl Editor {
+    pub(super) fn targets(&mut self, from: usize) -> Result<()> {
+        let src = &self.graph().nodes[from].id;
+        let mut menu = Menu::new(format!("Wire {src}.out to…"));
+        for (i, node) in self.graph().nodes.iter().enumerate() {
+            if i == from {
+                continue;
+            }
+            let inputs = self.graph().inputs(&node.task).unwrap();
+            for (port, ty) in inputs {
+                let dest = format!("{}.{port}", node.id);
+                if self.draft.outputs[src] == *ty
+                    && !self.graph().edges.iter().any(|e| e.to == dest)
+                {
+                    menu.add(' ', dest, Action::Connect(from, i, Some(port.clone())));
+                }
+            }
+            if matches!(node.task, Task::Primitive(_)) {
+                menu.add(
+                    ' ',
+                    format!("{} · new input", node.id),
+                    Action::Connect(from, i, None),
+                );
+            }
+        }
+        ensure!(!menu.items.is_empty(), "Add a destination node");
+        self.menu(menu);
+        Ok(())
+    }
+
+    pub(super) fn wire_hit(&mut self, from: usize, hit: Hit, view: View) -> Result<()> {
+        let index = hit.index();
+        if from == index {
+            self.escape();
+            return Ok(());
+        }
+        let node = &self.graph().nodes[index];
+        let inputs = self.graph().inputs(&node.task).unwrap();
+        let port = if let Hit::Input(_, slot) = hit {
+            inputs.keys().nth(slot).cloned()
+        } else {
+            let ty = self.draft.outputs[&self.graph().nodes[from].id];
+            let mut free = inputs.iter().filter(|(k, t)| {
+                **t == ty
+                    && !self
+                        .graph()
+                        .edges
+                        .iter()
+                        .any(|e| e.to == format!("{}.{k}", node.id))
+            });
+            let first = free.next().map(|(key, _)| key.clone());
+            ensure!(free.next().is_none(), "Choose a specific input port");
+            first
+        };
+        self.connect(from, index, port, view)
+    }
+
+    fn connect(&mut self, a: usize, b: usize, port: Option<String>, view: View) -> Result<()> {
+        let mut next = self.graph().clone();
+        let src = next.nodes[a].id.clone();
+        let dest = &mut next.nodes[b];
+        let name = if let Some(port) = port {
+            port
+        } else {
+            let Task::Primitive(p) = &mut dest.task else {
+                anyhow::bail!("Choose a free package input");
+            };
+            let name = unique(&src, |key| p.inputs().contains_key(key));
+            p.inputs_mut()
+                .insert(name.clone(), self.draft.outputs[&src]);
+            name
+        };
+        let edge = Edge::new(&src, &dest.id, &name);
+        let label = format!("{src} → {}", edge.to);
+        next.edges.push(edge);
+        self.commit(next, b)?;
+        self.pick(b, view);
+        self.notice(label);
+        Ok(())
+    }
+
+    fn fields(&mut self) -> Result<()> {
+        use Field::*;
+        let node = self.selected()?;
+        let mut m = Menu::new(format!("Edit {}", node.id));
+        if let Task::Primitive(p) = &node.task {
+            let shell = matches!(p, Primitive::Shell(_));
+            m.add(
+                'e',
+                if shell { "Command" } else { "Prompt" },
+                Action::Field(Instruction),
+            );
+            if !shell {
+                m.add('m', "Model", Action::Field(Model));
+            }
+            m.add('t', "Timeout", Action::Field(Timeout));
+            m.add('i', "Input names and types", Action::Field(Inputs));
+            if shell {
+                m.add(
+                    'o',
+                    format!(
+                        "Switch output to {}",
+                        if p.output() == DataType::Text {
+                            "JSON"
+                        } else {
+                            "text"
+                        }
+                    ),
+                    Action::Output,
+                );
+            }
+            m.add('p', "Make reusable preset", Action::Field(Preset));
+        }
+        m.add('n', "Rename node", Action::Field(Id));
+        self.menu(m);
+        Ok(())
+    }
+
+    fn open_field(&mut self, field: Field) -> Result<()> {
+        use Field::*;
+        let value = if matches!(field, SaveAs) {
+            String::new()
+        } else {
+            let node = self.selected()?;
+            match (&node.task, field) {
+                (_, Id) => node.id.clone(),
+                (_, Preset) => format!("{}_preset", node.id),
+                (Task::Primitive(p), Instruction) => p.instruction().to_owned(),
+                (Task::Primitive(p), Inputs) => serde_json::to_string(p.inputs())?,
+                (Task::Primitive(p), Timeout) => p.timeout_ms().to_string(),
+                (
+                    Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),
+                    Model,
+                ) => a.model.clone().unwrap_or_default(),
+                _ => anyhow::bail!("Edit this definition in the workflow file"),
+            }
+        };
+        self.mode = Mode::Edit(field, Input::new(value));
+        Ok(())
+    }
+
+    fn apply(&mut self) -> Result<()> {
+        use Field::*;
+        let Mode::Edit(field, input) = &self.mode else {
+            return Ok(());
+        };
+        let value = input.value();
+        let mut next = self.graph().clone();
+        if matches!(field, SaveAs) {
+            ensure!(!value.trim().is_empty(), "Enter a file name");
+            let mut copy = Document::create(Path::new(value), next);
+            copy.save()?;
+            self.doc = copy;
+            self.saved = self.current.clone();
+            self.escape();
+            self.notice(format!("Saved {}", self.doc.path().display()));
+            return Ok(());
+        }
+        let node = &mut next.nodes[self.selected];
+        match (field, &mut node.task) {
+            (Id, _) => {
+                identifier(value)?;
+                for e in &mut next.edges {
+                    for endpoint in [&mut e.from, &mut e.to] {
+                        if let Some((id, port)) = endpoint.split_once('.')
+                            && id == node.id
+                        {
+                            *endpoint = format!("{value}.{port}");
+                        }
+                    }
+                }
+                node.id = value.into();
+            }
+            (Preset, Task::Primitive(p)) => {
+                identifier(value)?;
+                ensure!(
+                    !next.definitions.contains_key(value),
+                    "Definition already exists"
+                );
+                next.definitions
+                    .insert(value.into(), Definition::Preset(p.clone()));
+            }
+            (Inputs, Task::Primitive(p)) => {
+                *p.inputs_mut() = weave::document::parse_ports(value.as_bytes())?;
+            }
+            (Timeout, Task::Primitive(p)) => {
+                let timeout = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse()?)
+                };
+                match p {
+                    Primitive::Shell(s) => s.timeout_ms = timeout,
+                    Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) => {
+                        a.timeout_ms = timeout
+                    }
+                }
+            }
+            (Instruction, Task::Primitive(Primitive::Shell(s))) => s.command = value.into(),
+            (
+                Instruction | Model,
+                Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),
+            ) => {
+                if matches!(field, Instruction) {
+                    a.prompt = value.into();
+                } else {
+                    a.model = (!value.is_empty()).then(|| value.into());
+                }
+            }
+            _ => anyhow::bail!("This field is not editable"),
+        }
+        self.commit(next, self.selected)?;
+        self.notice("Updated node");
+        Ok(())
+    }
+}

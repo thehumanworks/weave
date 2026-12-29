@@ -1,0 +1,686 @@
+//! Both renderers use one card scene. Labels and controls stay terminal
+//! text, including in graphics mode. The toolbar also defines its hit boxes.
+use super::grid::Style;
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use weave::{
+    model::Primitive,
+    pixels::{Card, Scene},
+    process::Stream,
+};
+
+const BG: u32 = 0x10151e;
+const PANEL: u32 = 0x161e2a;
+const CARD: u32 = 0x1a2331;
+const ACTIVE: u32 = 0x1c3036;
+const BORDER: u32 = 0x405369;
+const INK: u32 = 0xeef4fa;
+pub(super) const MINT: u32 = 0x63e6c4;
+pub(super) const MUTED: u32 = 0x8da3bb;
+const VIOLET: u32 = 0xc2a5fc;
+const SKY: u32 = 0x83c7fb;
+const GOLD: u32 = 0xf5c77e;
+const CORAL: u32 = 0xff907e;
+
+fn style(fg: u32, bg: u32) -> Style {
+    Style {
+        fg,
+        bg,
+        bold: false,
+    }
+}
+fn bold(fg: u32, bg: u32) -> Style {
+    Style { fg, bg, bold: true }
+}
+fn state_color(label: &str) -> u32 {
+    match label {
+        "succeeded" => MINT,
+        "running" => SKY,
+        "failed" => CORAL,
+        "blocked" | "cancelled" => GOLD,
+        _ => MUTED,
+    }
+}
+
+pub(super) fn accent(node: &Node) -> u32 {
+    match node.task {
+        Task::Primitive(Primitive::Shell(_)) => SKY,
+        Task::Primitive(Primitive::Claude(_)) => GOLD,
+        Task::Primitive(Primitive::Codex(_)) => VIOLET,
+        Task::Primitive(Primitive::Pi(_)) => MINT,
+        Task::Use { .. } => CORAL,
+    }
+}
+
+fn kind(node: &Node) -> &str {
+    match &node.task {
+        Task::Primitive(p) => p.kind(),
+        Task::Use { name } => name,
+    }
+}
+
+fn center(grid: &mut Grid, x: i32, y: i32, w: u16, label: &str, st: Style) {
+    let gap = (w as usize).saturating_sub(label.width()) / 2;
+    grid.text(x + gap as i32, y, w, label, st);
+}
+
+impl View {
+    fn buttons(self, e: &Editor) -> Vec<(&'static str, Action)> {
+        use Action::*;
+        match &e.mode {
+            Mode::Canvas => {
+                let stop = e.live.running();
+                if self.cols >= 68 {
+                    vec![
+                        ("+ Add  a", Add),
+                        ("Nodes  n", Nodes),
+                        ("Wire  w", Wire),
+                        ("Edit  e", Edit),
+                        ("Menu", Menu),
+                        ("Save  s", Save),
+                        (
+                            if stop { "Stop  r" } else { "Run  r" },
+                            if stop { Stop } else { Run },
+                        ),
+                    ]
+                } else {
+                    vec![
+                        ("Add", Add),
+                        ("Find", Nodes),
+                        ("Wire", Wire),
+                        ("Menu", Menu),
+                        ("Save", Save),
+                        (
+                            if stop { "Stop" } else { "Run" },
+                            if stop { Stop } else { Run },
+                        ),
+                    ]
+                }
+            }
+            Mode::Menu(m) if m.items.len() > self.page() => {
+                vec![("Back", Back), ("Prev", Page(-1)), ("Next", Page(1))]
+            }
+            Mode::Menu(_) => vec![("Back", Back)],
+            Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
+            Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
+            Mode::Wire { .. } => vec![("Cancel", Back), ("Targets", Targets)],
+            Mode::Help | Mode::Inspect => vec![
+                ("Back", Back),
+                ("Up", Scroll(-(self.page() as isize))),
+                ("Down", Scroll(self.page() as isize)),
+            ],
+        }
+    }
+
+    fn menu_left(self) -> i32 {
+        i32::from(self.cols.saturating_sub(56)) / 2
+    }
+
+    pub fn button_at(self, e: &Editor, (x, y): Point) -> Option<Action> {
+        if x < 0 || x >= i32::from(self.cols) || y < 0 || y >= i32::from(self.rows) {
+            return None;
+        }
+        if y >= self.bar() {
+            let buttons = self.buttons(e);
+            let i = ((x as usize + 1) * buttons.len() - 1) / (self.cols as usize).max(1);
+            return buttons.get(i).map(|b| b.1.clone());
+        }
+        if let Mode::Menu(m) = &e.mode {
+            if (self.menu_left()..self.menu_left() + i32::from(self.cols.min(56))).contains(&x)
+                && y >= 2
+            {
+                let row = (y - 2) as usize / 2;
+                let start = m.focus / self.page() * self.page();
+                if row < self.page() {
+                    return m.items.get(start + row).map(|i| i.2.clone());
+                }
+            }
+        } else if matches!(e.mode, Mode::Canvas)
+            && x >= i32::from(self.w)
+            && y >= self.y
+            && y < self.bar() - 1
+        {
+            return Some(Action::Inspect);
+        }
+        None
+    }
+}
+
+impl Editor {
+    pub fn draw(
+        &mut self,
+        view: View,
+        size: Size,
+        kitty: bool,
+        pixels: &mut Pixels,
+        out: &mut Vec<u8>,
+    ) -> Grid {
+        let mut grid = Grid::new(view.cols, view.rows, style(INK, BG));
+        let canvas = matches!(
+            self.mode,
+            Mode::Canvas | Mode::Place { .. } | Mode::Wire { .. }
+        );
+
+        if !kitty || !canvas || !view.usable() {
+            pixels.clear(out);
+        }
+        if !view.usable() {
+            grid.text(0, 0, view.cols, "Resize to 22 × 9", bold(GOLD, BG));
+            return grid;
+        }
+        if canvas {
+            let (scene, nodes) = self.scene();
+            let graphic =
+                kitty && pixels.paint(out, &scene, size, (0, view.y as u16, view.w, view.h));
+            self.draw_scene(&mut grid, view, &scene, nodes, graphic);
+            if view.w < view.cols {
+                let x = i32::from(view.w);
+                grid.fill(x, view.y, 32, view.h, style(INK, PANEL));
+                grid.text(
+                    x + 2,
+                    view.y + 1,
+                    28,
+                    "INSPECT   ↗  Enter",
+                    bold(MUTED, PANEL),
+                );
+                self.details(
+                    &mut grid,
+                    (x + 2, view.y + 3, 28, view.h.saturating_sub(4)),
+                    PANEL,
+                    0,
+                );
+            }
+            self.header(&mut grid, view, graphic);
+        } else {
+            self.panel(&mut grid, view);
+        }
+        self.toolbar(&mut grid, view);
+        grid
+    }
+
+    fn header(&self, g: &mut Grid, v: View, graphic: bool) {
+        g.fill(0, 0, v.cols, v.y as u16, style(INK, PANEL));
+        let wide = v.cols >= 64;
+        let filename = self
+            .doc
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let modified = if self.dirty() { "* " } else { "" };
+        let label = if wide { "◆ WEAVE" } else { "◆" };
+        g.text(1, 0, 8, label, bold(MINT, PANEL));
+        let start = if wide { 11 } else { 3 };
+        let status = if self.live.running() {
+            "RUNNING"
+        } else if graphic {
+            "KITTY"
+        } else {
+            "TEXT"
+        };
+        let info = if wide {
+            format!(
+                "{} nodes   {} wires    {status} ",
+                self.graph().nodes.len(),
+                self.graph().edges.len()
+            )
+        } else {
+            format!("{status} ")
+        };
+        let right = v.cols.saturating_sub(info.len() as u16);
+        g.text(
+            start,
+            0,
+            right.saturating_sub(start as u16 + 1),
+            &format!("{modified}{filename}"),
+            bold(INK, PANEL),
+        );
+        g.text(
+            i32::from(right),
+            0,
+            info.len() as u16,
+            &info,
+            style(if self.live.running() { MINT } else { MUTED }, PANEL),
+        );
+        if v.y == 2 {
+            g.text(
+                0,
+                1,
+                v.cols,
+                &"─".repeat(v.cols as usize),
+                style(0x2a3546, PANEL),
+            );
+        }
+    }
+
+    fn toolbar(&self, g: &mut Grid, v: View) {
+        let y = v.bar();
+        g.fill(0, y - 1, v.cols, 3, style(INK, PANEL));
+        let hint = if !self.message.is_empty() {
+            self.message.clone()
+        } else {
+            match &self.mode {
+                Mode::Canvas if self.live.running() => "Running · Enter shows live output".into(),
+                Mode::Canvas if self.live.summary.is_some() => self.live.summary.clone().unwrap(),
+                Mode::Canvas if !self.draft.missing.is_empty() => {
+                    format!("Open input · {}", self.draft.missing[0])
+                }
+                Mode::Canvas if self.graph().nodes.is_empty() => "Tap Add or press a".into(),
+                Mode::Canvas if v.cols < 64 => "Tap output → input · ? help".into(),
+                Mode::Canvas => {
+                    "Tab select    Arrows move    Enter inspect    Space menu    ? help    q quit"
+                        .into()
+                }
+                Mode::Wire { from, .. } => {
+                    format!("{} → tap an input", self.graph().nodes[*from].id)
+                }
+                Mode::Place { .. } => "Tap canvas or press Enter".into(),
+                Mode::Menu(m) => format!("↑↓ select · Enter · {}/{}", m.focus + 1, m.items.len()),
+                Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
+                Mode::Inspect | Mode::Help => "↑↓ scroll · Esc back".into(),
+            }
+        };
+        let tone = if self.error || hint.contains(" failed") {
+            CORAL
+        } else if self.live.running() || hint.starts_with("Run complete") {
+            MINT
+        } else {
+            MUTED
+        };
+        g.text(1, y - 1, v.cols - 1, &hint, style(tone, PANEL));
+        let buttons = v.buttons(self);
+        let n = buttons.len();
+        for (i, (label, action)) in buttons.into_iter().enumerate() {
+            let x = i * v.cols as usize / n;
+            let w = ((i + 1) * v.cols as usize / n - x) as u16;
+            let st = match action {
+                Action::Stop => bold(BG, CORAL),
+                Action::Run | Action::Place | Action::Apply | Action::Targets => bold(BG, MINT),
+                Action::Add => bold(MINT, 0x22363c),
+                _ => bold(INK, 0x243042),
+            };
+            let pad = u16::from(w >= 6 && i + 1 < n);
+            g.fill(x as i32, y, w - pad, 2, st);
+            center(g, x as i32, y, w - pad, label, st);
+        }
+    }
+
+    fn draw_scene(&self, g: &mut Grid, v: View, scene: &Scene, nodes: Vec<&Node>, graphic: bool) {
+        if !graphic {
+            for y in (0..v.h).step_by(2) {
+                for x in (0..v.w).step_by(4) {
+                    g.text(x.into(), i32::from(y) + v.y, 1, "·", style(0x293648, BG));
+                }
+            }
+            for (x, y, ch, color) in routes::lines(&scene.wires, v.w, v.h) {
+                g.text(x, y + v.y, 1, &ch.to_string(), style(color, BG));
+            }
+        }
+        if nodes.is_empty() {
+            let mid = v.y + i32::from(v.h) / 2;
+            center(g, 0, mid - 2, v.w, "◆  WEAVE", bold(MINT, BG));
+            center(g, 0, mid, v.w, "Start with a node", bold(INK, BG));
+            if v.w >= 47 {
+                center(
+                    g,
+                    0,
+                    mid + 2,
+                    v.w,
+                    "Add a shell, Claude, Codex or Pi",
+                    style(MUTED, BG),
+                );
+            }
+            return;
+        }
+        for (card, node) in scene.cards.iter().zip(nodes) {
+            if card.x >= i32::from(v.w)
+                || card.y >= i32::from(v.h)
+                || card.x + i32::from(card.w) <= 0
+                || card.y + i32::from(card.h) <= 0
+            {
+                continue;
+            }
+            self.draw_card(g, v, node, card, graphic);
+        }
+    }
+
+    fn draw_card(&self, g: &mut Grid, v: View, node: &Node, c: &Card, graphic: bool) {
+        let (x, y) = (c.x, c.y + v.y);
+        let bg = if c.selected { ACTIVE } else { CARD };
+        let w = i32::from(c.w);
+        let h = i32::from(c.h);
+        let rim = style(if c.selected { MINT } else { BORDER }, bg);
+        g.fill(x, y, c.w, c.h, style(INK, bg));
+        if !graphic {
+            for dy in 1..h - 1 {
+                g.text(x, y + dy, 1, "│", rim);
+                g.text(x + w - 1, y + dy, 1, "│", rim);
+            }
+            let line = "─".repeat(c.w as usize - 2);
+            g.text(x, y, c.w, &format!("╭{line}╮"), rim);
+            g.text(x, y + h - 1, c.w, &format!("╰{line}╯"), rim);
+            for (i, &(px, py)) in c.ports.iter().enumerate() {
+                g.text(
+                    px,
+                    py + v.y,
+                    1,
+                    if i == 0 { "●" } else { "○" },
+                    bold(c.accent, bg),
+                );
+            }
+        }
+        let kind = kind(node);
+        let suffix = node.id != kind && kind.len() + node.id.len() <= 17;
+        g.text(
+            x + 2,
+            y + 1,
+            c.w - 4,
+            &node.id,
+            bold(if suffix { INK } else { c.accent }, bg),
+        );
+        if suffix {
+            g.text(
+                x + w - 2 - kind.len() as i32,
+                y + 1,
+                c.w - 4,
+                kind,
+                style(c.accent, bg),
+            );
+        }
+        let inputs = self.graph().inputs(&node.task).unwrap();
+        if inputs.is_empty() && c.ports.len() > 1 {
+            g.text(x + 2, y + 2, 9, "+ in", style(MUTED, bg));
+        }
+        for ((name, _), &(_, py)) in inputs.iter().zip(&c.ports[1..]) {
+            let open = self.draft.missing.contains(&format!("{}.{name}", node.id));
+            g.text(
+                x + 2,
+                py + v.y,
+                scene::INPUT_WIDTH,
+                name,
+                style(if open { GOLD } else { MUTED }, bg),
+            );
+        }
+        g.text(x + w - 5, y + h / 2, 3, "out", style(c.accent, bg));
+        let state = self.live.label(&node.id);
+        let label = if c.selected && matches!(self.mode, Mode::Place { .. }) {
+            "placing"
+        } else {
+            state
+        };
+        let desc = if label == "ready" {
+            match &node.task {
+                Task::Primitive(Primitive::Shell(s)) => {
+                    s.command.lines().next().unwrap_or("").to_owned()
+                }
+                Task::Use { name } => format!("use {name}"),
+                Task::Primitive(p) => p.instruction().lines().next().unwrap_or("").to_owned(),
+            }
+        } else {
+            label.to_owned()
+        };
+        g.text(
+            x + 2,
+            y + h - 2,
+            c.w - 4,
+            &desc,
+            style(state_color(label), bg),
+        );
+    }
+}
+
+const HELP: &str = "Canvas
+a   Add a node
+Tab / Shift+Tab   Cycle nodes
+n   Find a node
+Arrows   Move one cell
+m   Move by tap or arrows
+h j k l   Pan left, down, up, right
+f   Frame graph or center selection
+
+Wiring
+w   Choose a target for selected output
+x   Disconnect a wire
+Drag output to input or tap each port.
+Tap a card body to create a new input.
+
+Editing
+e   Edit configuration or make preset
+d   Delete this node and attached wires
+z / y   Undo / redo
+s   Save    o   Reload from disk
+Space   All actions, including Save copy
+Ctrl+U   Clear field    Ctrl+N   New line
+
+Execution
+v   Validate    r   Run or stop
+Enter   Inspect result and logs
+Tab   Change node while inspecting
+Esc   Back    q   Quit
+Only run trusted files. Shell commands use the current working directory.";
+
+impl Editor {
+    fn panel(&mut self, g: &mut Grid, v: View) {
+        let title = match &self.mode {
+            Mode::Menu(m) => m.title.as_str(),
+            Mode::Edit(f, _) => f.title(),
+            Mode::Inspect => "Node details",
+            Mode::Help => "Weave · keyboard",
+            _ => return,
+        };
+        g.fill(0, 0, v.cols, 1, style(INK, PANEL));
+        g.text(1, 0, v.cols - 2, title, bold(MINT, PANEL));
+        match &self.mode {
+            Mode::Menu(m) => {
+                let start = m.focus / v.page() * v.page();
+                let x = v.menu_left();
+                let w = v.cols.min(56);
+                for (i, (key, name, action)) in
+                    m.items.iter().enumerate().skip(start).take(v.page())
+                {
+                    let y = 2 + 2 * (i - start) as i32;
+                    let focus = m.focus == i;
+                    let bg = if focus {
+                        ACTIVE
+                    } else if i % 2 == 0 {
+                        CARD
+                    } else {
+                        PANEL
+                    };
+                    g.fill(x, y, w, 2, style(INK, bg));
+                    g.text(x + 1, y, 1, &key.to_string(), bold(MINT, bg));
+                    let available = if matches!(action, Action::Select(_)) {
+                        let status = self.live.label(name);
+                        g.text(
+                            x + i32::from(w) - 11,
+                            y,
+                            10,
+                            status,
+                            style(state_color(status), bg),
+                        );
+                        w - 16
+                    } else {
+                        w - 5
+                    };
+                    g.text(
+                        x + 4,
+                        y,
+                        available,
+                        name,
+                        bold(if focus { MINT } else { INK }, bg),
+                    );
+                }
+            }
+            Mode::Edit(_, input) => {
+                let h = v.rows - 6;
+                let (rows, x, y) = input.rows(v.field_width(), h);
+                g.fill(1, 1, v.cols - 2, h + 2, style(INK, CARD));
+                for (i, row) in rows.iter().enumerate() {
+                    g.text(2, i as i32 + 2, v.field_width(), row, style(INK, CARD));
+                }
+                let cell = rows
+                    .get(y as usize)
+                    .and_then(|line| {
+                        let mut col = 0;
+                        line.graphemes(true).find(|s| {
+                            let here = col == usize::from(x);
+                            col += s.width().max(1);
+                            here
+                        })
+                    })
+                    .unwrap_or(" ");
+                g.text(i32::from(x) + 2, i32::from(y) + 2, 2, cell, bold(BG, MINT));
+            }
+            Mode::Inspect | Mode::Help => {
+                let area = (2, 2, v.cols - 4, v.rows - 5);
+                if matches!(self.mode, Mode::Help) {
+                    self.scroll = paragraphs(g, area, BG, self.scroll, &[(INK, HELP.into())]);
+                } else {
+                    self.scroll = self.details(g, area, BG, self.scroll);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn details(&self, g: &mut Grid, area: (i32, i32, u16, u16), bg: u32, scroll: usize) -> usize {
+        let Ok(n) = self.selected() else {
+            return paragraphs(
+                g,
+                area,
+                bg,
+                0,
+                &[(
+                    MUTED,
+                    "Select a card to see its inputs, results and logs.".into(),
+                )],
+            );
+        };
+        let mut blocks: Vec<(u32, std::borrow::Cow<'_, str>)> =
+            vec![(accent(n), format!("{}   /   {}", n.id, kind(n)).into())];
+        let state = self.live.label(&n.id);
+        blocks.push((state_color(state), state.into()));
+        if let Some(rec) = self.live.record(&n.id)
+            && let Some(err) = rec.state.error()
+        {
+            blocks.push((CORAL, err.into()));
+        }
+        for (id, rec) in self.live.members(&n.id) {
+            if id != n.id {
+                blocks.push((SKY, format!("\n{id} · {}", rec.state.label()).into()));
+            }
+            if let Some(err) = rec.state.error()
+                && id != n.id
+            {
+                blocks.push((CORAL, err.into()));
+            }
+            if let Some(output) = rec.state.output() {
+                blocks.push((MINT, format!("\nOUTPUT  ·  {} ms", rec.elapsed_ms).into()));
+                blocks.push((
+                    INK,
+                    if output.is_empty() {
+                        "(empty)".into()
+                    } else {
+                        output.into()
+                    },
+                ));
+            } else if rec.state.label() == "running" {
+                let output = self.live.preview(id, Stream::Stdout);
+                if !output.is_empty() {
+                    blocks.extend([(MINT, "\nLIVE OUTPUT".into()), (INK, output.into())]);
+                }
+            }
+            let error = if rec.state.label() == "running" {
+                self.live.preview(id, Stream::Stderr).into()
+            } else {
+                std::borrow::Cow::Borrowed(rec.stderr.as_str())
+            };
+            if !error.is_empty() {
+                blocks.extend([(GOLD, "\nDIAGNOSTICS".into()), (INK, error)]);
+            }
+        }
+        blocks.push((MUTED, "\nINPUTS".into()));
+        let inputs = self.graph().inputs(&n.task).unwrap();
+        if inputs.is_empty() {
+            blocks.push((INK, "None".into()));
+        }
+        for (port, ty) in inputs {
+            let end = format!("{}.{port}", n.id);
+            let value = self
+                .graph()
+                .edges
+                .iter()
+                .find(|e| e.to == end)
+                .map_or("unconnected", |e| e.from.as_str());
+            blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
+        }
+        if let Task::Primitive(p) = &n.task {
+            blocks.push((
+                MUTED,
+                if matches!(p, Primitive::Shell(_)) {
+                    "\nCOMMAND"
+                } else {
+                    "\nPROMPT"
+                }
+                .into(),
+            ));
+            blocks.push((INK, p.instruction().into()));
+            if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
+                && let Some(model) = &a.model
+            {
+                blocks.push((MUTED, format!("Model · {model}").into()));
+            }
+            blocks.push((MUTED, format!("\nTimeout · {} ms", p.timeout_ms()).into()));
+        }
+        paragraphs(g, area, bg, scroll, &blocks)
+    }
+}
+
+fn paragraphs(
+    g: &mut Grid,
+    (x, y, w, h): (i32, i32, u16, u16),
+    bg: u32,
+    scroll: usize,
+    blocks: &[(u32, std::borrow::Cow<'_, str>)],
+) -> usize {
+    // Keep wrapping bounded to the visible window. The last page is retained
+    // so End can seek without allocating a copy of every row.
+    let mut rows = VecDeque::new();
+    let mut count = 0usize;
+    'block: for (fg, text) in blocks {
+        for line in text.lines() {
+            let mut remaining = line;
+            loop {
+                let mut cells = 0;
+                let mut end = 0;
+                for ch in remaining.graphemes(true) {
+                    cells += ch.width().max(1);
+                    if cells > w as usize {
+                        break;
+                    }
+                    end += ch.len();
+                }
+                if end == 0 && !remaining.is_empty() {
+                    break;
+                }
+                rows.push_back((*fg, &remaining[..end]));
+                count += 1;
+                if rows.len() > h as usize {
+                    rows.pop_front();
+                }
+                if count >= scroll.saturating_add(h as usize) {
+                    break 'block;
+                }
+                remaining = &remaining[end..];
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    for (row, (fg, line)) in rows.into_iter().enumerate() {
+        g.text(x, y + row as i32, w, line, style(fg, bg));
+    }
+    count.saturating_sub(h as usize)
+}

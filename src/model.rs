@@ -79,6 +79,19 @@ impl Workflow {
         self.nodes.iter().find(|node| node.id == id)
     }
 
+    /// Only a geometry change may keep an editor's validated draft and
+    /// live results. Node order matters for selection, never for execution.
+    pub fn same_tasks_and_wiring(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.definitions == other.definitions
+            && self.edges == other.edges
+            && self
+                .nodes
+                .iter()
+                .map(|n| (&n.id, &n.task))
+                .eq(other.nodes.iter().map(|n| (&n.id, &n.task)))
+    }
+
     pub fn inputs<'a>(&'a self, task: &'a Task) -> Option<&'a Ports> {
         match task {
             Task::Use { name } => self.definitions.get(name).map(Definition::inputs),
