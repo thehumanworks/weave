@@ -1,0 +1,275 @@
+use proptest::{prelude::*, test_runner::RngSeed};
+use serde_json::{Value, json};
+use weave::{
+    document::{encode, parse},
+    layout::place_missing,
+    model::{DataType, Edge, Node, Position, Primitive, Shell, Task, WORLD_LIMIT, Workflow},
+};
+
+fn phone() -> Value {
+    json!({
+        "version": 1, "$schema": "./weave.schema.json",
+        "nodes": [
+            {"id":"diff", "task":{"kind":"shell", "command":"git diff --cached",
+                "timeout_ms":5000}, "position":{"x":-5,"y":12}},
+            {"id":"review", "task":{"use":"reviewer"}, "position":{"x":31,"y":-3}}
+        ],
+        "edges": [{"from":"diff.out","to":"review.patch"}],
+        "definitions": {
+            "critique": {"kind":"claude","model":"fast","prompt":"Review \"staged\"\n変更",
+                "inputs":{"diff":"text"},"timeout_ms":180000},
+            "reviewer": {
+                "inputs":{"patch":"text"},
+                "nodes":[{"id":"read","task":{"use":"critique"},"position":{"x":0,"y":0}}],
+                "edges":[{"from":"input.patch","to":"read.diff"}],
+                "output":"read.out"
+            }
+        }
+    })
+}
+
+fn load(value: &Value) -> Workflow {
+    parse(&serde_json::to_vec(value).unwrap()).unwrap()
+}
+
+fn reload(graph: &Workflow) -> Workflow {
+    let opened = parse(&encode(graph).unwrap()).unwrap();
+    assert_eq!(&opened, graph);
+    opened
+}
+
+fn extended() -> Workflow {
+    let saved = load(&phone());
+    let mut file: Value = serde_json::from_slice(&encode(&saved).unwrap()).unwrap();
+    file["nodes"].as_array_mut().unwrap().extend([
+        json!({"id":"check","task":{"kind":"codex","prompt":"Verify","inputs":{"diff":"text"}}}),
+        json!({"id":"synthesis","task":{"kind":"pi","prompt":"Compare",
+            "inputs":{"a":"text","b":"text"}}}),
+    ]);
+    file["edges"].as_array_mut().unwrap().extend([
+        json!({"from":"diff.out","to":"check.diff"}),
+        json!({"from":"review.out","to":"synthesis.a"}),
+        json!({"from":"check.out","to":"synthesis.b"}),
+    ]);
+    let mut graph = load(&file);
+    let plan = graph.validate().unwrap();
+    assert!(place_missing(&mut graph));
+    assert!(graph.nodes.iter().all(|node| node.position.is_some()));
+    assert_eq!(graph.validate().unwrap(), plan);
+    assert_eq!(&graph.nodes[..2], saved.nodes);
+    assert_eq!(&graph.edges[..1], saved.edges);
+    assert_eq!(graph.definitions, saved.definitions);
+    assert_eq!(graph.schema, saved.schema);
+    graph
+}
+
+fn position() -> impl Strategy<Value = Position> {
+    (-WORLD_LIMIT..=WORLD_LIMIT, -WORLD_LIMIT..=WORLD_LIMIT).prop_map(|(x, y)| Position { x, y })
+}
+
+type Links = [[bool; 4]; 4];
+
+fn linked_nodes(links: &Links) -> Workflow {
+    let mut graph = Workflow::default();
+    for (to, row) in links.iter().enumerate() {
+        let id = format!("n{to}");
+        let mut shell = Shell {
+            command: "cat".into(),
+            inputs: Default::default(),
+            output: DataType::Json,
+            timeout_ms: None,
+        };
+        for (from, &linked) in row.iter().enumerate() {
+            if linked {
+                let port = format!("p{from}");
+                shell.inputs.insert(port.clone(), DataType::Json);
+                graph.edges.push(Edge::new(&format!("n{from}"), &id, &port));
+            }
+        }
+        graph.nodes.push(Node {
+            id,
+            task: Task::Primitive(Primitive::Shell(shell)),
+            position: None,
+        });
+    }
+    graph
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64, rng_seed: RngSeed::Fixed(0x5eed), failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn move_disconnect_reconnect_and_reopen(
+        edits in prop::collection::vec((0..4usize, prop::option::of(position())), 1..20)
+    ) {
+        let original = extended();
+        let plan = original.validate().unwrap();
+        let mut graph = original.clone();
+        let mut connected = [true; 4];
+        for (index, pos) in edits {
+            if pos.is_some() {
+                graph.nodes[index].position = pos;
+            } else {
+                let wire = &original.edges[index];
+                if connected[index] {
+                    graph.edges.retain(|edge| edge != wire);
+                } else {
+                    graph.edges.push(wire.clone());
+                }
+                connected[index] = !connected[index];
+            }
+            graph = reload(&graph);
+            let mut missing = vec![];
+            for (edge, wired) in original.edges.iter().zip(connected) {
+                if !wired {
+                    missing.push(edge.to.clone());
+                }
+            }
+            let mut actual = graph.draft().unwrap().missing;
+            actual.sort();
+            missing.sort();
+            prop_assert_eq!(&actual, &missing);
+            if missing.is_empty() {
+                prop_assert_eq!(&graph.validate().unwrap(), &plan);
+            } else {
+                prop_assert!(graph.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_links_match_transitive_closure(
+        mut links in any::<Links>(), force_dag in any::<bool>(),
+        positions in prop::array::uniform4(position()),
+        order in Just([0usize, 1, 2, 3]).prop_shuffle(),
+    ) {
+        // Unrestricted matrices almost always contain cycles. Exercise valid plans too.
+        if force_dag {
+            for (i, row) in links.iter_mut().enumerate() {
+                row[i..].fill(false);
+            }
+        }
+        let mut graph = linked_nodes(&links);
+        let mut reachable = links;
+        for via in 0..4 {
+            for i in 0..4 {
+                for j in 0..4 {
+                    reachable[i][j] |= reachable[i][via] && reachable[via][j];
+                }
+            }
+        }
+        if (0..4).any(|i| reachable[i][i]) {
+            prop_assert!(graph.draft().is_err());
+            prop_assert!(graph.validate().is_err());
+        } else {
+            let plan = graph.validate().unwrap();
+            prop_assert_eq!(plan.len(), 4);
+            graph.nodes = order.map(|i| graph.nodes[i].clone()).into();
+            graph.edges.reverse();
+            for (node, p) in graph.nodes.iter_mut().zip(positions) {
+                node.position = Some(p);
+            }
+            prop_assert_eq!(reload(&graph).validate().unwrap(), plan);
+        }
+    }
+}
+
+#[test]
+fn named_inputs_and_configuration_affect_the_plan() {
+    let mut graph = extended();
+    let plan = graph.validate().unwrap();
+    assert!(
+        plan.outputs()
+            .any(|output| output == ("review", "review/read"))
+    );
+    graph.edges[2].to = "synthesis.b".into();
+    graph.edges[3].to = "synthesis.a".into();
+    let swapped = graph.validate().unwrap();
+    assert_ne!(plan, swapped);
+    let Task::Primitive(Primitive::Pi(agent)) = &mut graph.nodes[3].task else {
+        unreachable!()
+    };
+    agent.prompt.push_str("\nReassess.");
+    assert_ne!(swapped, reload(&graph).validate().unwrap());
+}
+
+#[test]
+fn an_unknown_option_cannot_disappear_on_save() {
+    for path in [
+        "/nodes/1/task",
+        "/definitions/critique",
+        "/definitions/reviewer",
+    ] {
+        let mut file = phone();
+        file.pointer_mut(path).unwrap()["future_option"] = json!(true);
+        assert!(
+            parse(&serde_json::to_vec(&file).unwrap()).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn invalid_bindings_are_rejected_even_in_drafts() {
+    for (from, to) in [
+        ("missing.out", "review.patch"),
+        ("diff.err", "review.patch"),
+        ("diff.out", "missing.patch"),
+        ("diff.out", "review.typo"),
+        ("diff", "review.patch"),
+        ("input.patch", "review.patch"),
+        ("review.out", "review.patch"),
+        ("diff.out", "review.patch.extra"),
+    ] {
+        let mut value = phone();
+        value["edges"][0] = json!({"from":from,"to":to});
+        assert!(load(&value).draft().is_err(), "{from} -> {to}");
+    }
+    let mut graph = extended();
+    graph.edges.push(Edge::new("check", "synthesis", "a"));
+    assert!(graph.draft().is_err());
+    graph.edges.pop();
+    graph.edges[0].from = "synthesis.out".into();
+    assert!(graph.draft().is_err());
+    let mut value = phone();
+    value["nodes"][0]["task"]["output"] = json!("json");
+    assert!(load(&value).draft().is_err());
+    value = phone();
+    value["nodes"][0]["position"]["y"] = json!(i32::MAX);
+    assert!(load(&value).draft().is_err());
+}
+
+#[test]
+fn invalid_unused_definitions_cannot_hide_behind_a_valid_root() {
+    let mut base = phone();
+    base["nodes"].as_array_mut().unwrap().pop();
+    base["edges"] = json!([]);
+    load(&base).validate().unwrap();
+    for (path, replacement) in [
+        ("/edges", json!([])),
+        ("/edges/0/from", json!("input.unknown")),
+        ("/inputs/patch", json!("json")),
+        ("/inputs", json!({"patch":"text","extra":"text"})),
+        ("/output", json!("read.err")),
+        ("/nodes/0/task/use", json!("undefined")),
+        (
+            "/nodes",
+            json!([
+                {"id":"read","task":{"use":"critique"}},
+                {"id":"orphan","task":{"kind":"shell","command":"true"}}
+            ]),
+        ),
+    ] {
+        let mut file = base.clone();
+        *file["definitions"]["reviewer"].pointer_mut(path).unwrap() = replacement;
+        assert!(load(&file).validate().is_err(), "{path}");
+    }
+    let package = &mut base["definitions"]["reviewer"];
+    package["nodes"][0]["task"]["use"] = json!("reviewer");
+    package["edges"][0]["to"] = json!("read.patch");
+    let error = load(&base).validate().unwrap_err();
+    assert!(format!("{error:#}").contains("recursive"));
+}

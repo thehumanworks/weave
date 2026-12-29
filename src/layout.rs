@@ -296,7 +296,49 @@ mod tests {
         assert!(report.y.abs_diff(-260) <= 7);
     }
 
+    #[test]
+    fn stack_inside_the_world_at_the_corner_and_skip_invalid_anchors() {
+        let mut graph = diamond();
+        graph.nodes[0].position = Some(Position {
+            x: WORLD_LIMIT,
+            y: i32::MAX,
+        });
+        let invalid = graph.clone();
+        assert!(!place_missing(&mut graph));
+        assert_eq!(graph, invalid);
+        graph.nodes[0].position = Some(Position {
+            x: WORLD_LIMIT,
+            y: WORLD_LIMIT,
+        });
+        assert!(place_missing(&mut graph));
+        let mut bottom = WORLD_LIMIT;
+        for node in graph.nodes.iter().skip(1) {
+            let p = node.position.unwrap();
+            assert_eq!(p.x, WORLD_LIMIT);
+            assert!(p.y + i32::from(card_height(&graph, node)) + GAP <= bottom);
+            bottom = p.y;
+        }
+    }
+
     proptest! {
+        #[test]
+        fn extend_two_saved_cards(x in -5000..5000i32, y in -5000..5000i32, dx in -40..40i32, dy in -20..20i32) {
+            let mut graph = diamond();
+            graph.nodes[0].position = Some(Position {x, y});
+            graph.nodes[1].position = Some(Position {x: x + dx, y: y + dy});
+            let mut reordered = graph.clone();
+            reordered.edges.reverse();
+            place_missing(&mut graph);
+            place_missing(&mut reordered);
+            prop_assert_eq!(graph.nodes.as_slice(), reordered.nodes.as_slice());
+            let check = graph.nodes[2].position.unwrap();
+            let join = graph.nodes[3].position.unwrap();
+            prop_assert_eq!(check.x, x + PITCH);
+            prop_assert!(check.y.abs_diff(y) <= 11);
+            prop_assert_eq!(join.x, check.x.max(x + dx) + PITCH);
+            prop_assert_eq!(join.y, (check.y + y + dy).div_euclid(2) - 1);
+        }
+
         #[test]
         fn edits_only_fill_missing_positions(
             changes in prop::collection::vec((0usize..20, 0usize..20, -60..60i32, -30..30i32, 0usize..7), 0..40)
