@@ -413,7 +413,12 @@ def gestures(binary, root):
         ui.send(b"r")
         ui.resize(40, 20)
         ui.wait_for("Run")
-        ui.drag(ui.find("Run", last=True), (1, 1))
+        run = ui.find("Run", last=True)
+        ui.drag(run, (1, 1))
+        ui.pointer(*run)
+        ui.pointer(1, 1, "drag")
+        ui.pointer(*run, "drag")
+        ui.pointer(*run, "up")
         ui.send(b"n")
         ui.find("ready")
         assert not marker.exists()
@@ -429,6 +434,43 @@ def gestures(binary, root):
     print(
         "PASS hidden controls, swipe cancellation, live status in Find and per-node diagnostics"
     )
+
+    path = root / "ports.json"
+    ports = ["source_branch_context_" + end for end in ("primary", "secondary")]
+    sink = {"kind": "shell", "command": "cat", "inputs": dict.fromkeys(ports, "text")}
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "nodes": [
+                    {"id": "origin", "task": {"kind": "shell", "command": "echo yes"}},
+                    {"id": "summary", "task": sink},
+                ],
+                "edges": [],
+            }
+        )
+    )
+    with Screen([binary, "edit", path], root, cols=22, rows=9) as ui:
+        ui.find("Add")
+        ui.find("Menu")
+        ui.find("Save")
+        ui.find("Run")
+        ui.send(b"w")
+        ui.find("primary")
+        ui.tap("secondary")
+        ui.tap("Save", last=True)
+        assert json.loads(path.read_text())["edges"] == [
+            {"from": "origin.out", "to": "summary." + ports[1]}
+        ]
+        ui.send(b"e")
+        ui.send(b"i")
+        ui.send(b"\x15")
+        ui.send(b"{")
+        ui.send(b"}")
+        ui.send(b"\r")
+        ui.find("Disconnect")
+        ui.send(b"\x1b")
+    print("PASS narrow toolbar, long port labels and connected input edits")
 
 
 def reuse(binary, root):

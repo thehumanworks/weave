@@ -47,7 +47,7 @@ impl View {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hit {
     Card(usize),
     Input(usize, usize),

@@ -73,7 +73,10 @@ enum Grab {
         camera: Position,
     },
     Wire,
-    Palette(bool),
+    Place {
+        on_canvas: bool,
+    },
+    Target(Hit),
 }
 
 struct Snapshot {
@@ -364,6 +367,21 @@ impl Editor {
             }
             return Ok(());
         }
+        // Leaving a button or input cancels the tap, including a swipe
+        // that later returns to its origin.
+        if matches!(button, Mouse::Drag | Mouse::Up) {
+            let left = match &self.grab {
+                Some(Grab::Button(action)) => view.button_at(self, screen).as_ref() != Some(action),
+                Some(Grab::Target(hit)) => {
+                    !view.on_canvas(screen) || self.hit(world).as_ref() != Some(hit)
+                }
+                _ => false,
+            };
+            if left {
+                self.grab = None;
+                return Ok(());
+            }
+        }
         match button {
             Mouse::Down => {
                 self.grab = None;
@@ -373,7 +391,7 @@ impl Editor {
                     // must not launch a workflow. Palette items alone drag out.
                     if matches!(action, Action::Create(_)) {
                         self.action(action, view)?;
-                        self.grab = Some(Grab::Palette(false));
+                        self.grab = Some(Grab::Place { on_canvas: false });
                     } else {
                         self.grab = Some(Grab::Button(action));
                     }
@@ -385,11 +403,11 @@ impl Editor {
                 match self.mode {
                     Mode::Place { .. } => {
                         self.position_new(world, view);
-                        self.place(view)?;
+                        self.grab = Some(Grab::Place { on_canvas: true });
                     }
-                    Mode::Wire { from, .. } => {
+                    Mode::Wire { .. } => {
                         if let Some(hit) = self.hit(world) {
-                            self.wire_hit(from, hit, view)?;
+                            self.grab = Some(Grab::Target(hit));
                         } else {
                             self.grab = Some(Grab::Pan {
                                 at: screen,
@@ -436,24 +454,25 @@ impl Editor {
                         *tip = Some(world);
                     }
                 }
-                Some(Grab::Palette(dragged)) if view.on_canvas(screen) => {
-                    *dragged = true;
+                Some(Grab::Place { on_canvas }) if view.on_canvas(screen) => {
+                    *on_canvas = true;
                     self.position_new(world, view);
                 }
                 _ => (),
             },
             Mouse::Up => match self.grab.take() {
-                Some(Grab::Button(action))
-                    if view.button_at(self, screen).as_ref() == Some(&action) =>
-                {
-                    self.action(action, view)?
-                }
+                Some(Grab::Button(action)) => self.action(action, view)?,
                 Some(Grab::Card {
                     index,
                     offset,
                     preview: Some(_),
                 }) if view.on_canvas(screen) => {
                     self.move_node(index, pos(world.0 - offset.0, world.1 - offset.1), view)?;
+                }
+                Some(Grab::Target(hit)) => {
+                    if let Mode::Wire { from, .. } = self.mode {
+                        self.wire_hit(from, hit, view)?;
+                    }
                 }
                 Some(Grab::Wire) => {
                     if let Mode::Wire { from, tip } = &mut self.mode {
@@ -467,7 +486,7 @@ impl Editor {
                         }
                     }
                 }
-                Some(Grab::Palette(true)) if view.on_canvas(screen) => {
+                Some(Grab::Place { on_canvas: true }) if view.on_canvas(screen) => {
                     self.position_new(world, view);
                     self.place(view)?;
                 }

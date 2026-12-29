@@ -63,3 +63,41 @@ fn rejected_edit_keeps_undo_save_and_redo_available() {
     assert_eq!(e.graph().nodes[0].position, Some(pos(85, 2)));
     assert!(weave::document::encode(e.graph()).is_ok());
 }
+
+#[test]
+fn touching_another_output_never_invents_an_input() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"one","task":{"kind":"shell","command":"true"}},
+        {"id":"two","task":{"kind":"shell","command":"true"}}
+    ],"edges":[]}));
+    assert!(e.wire_hit(0, Hit::Output(1), screen()).is_err());
+    assert!(!e.dirty());
+}
+
+#[test]
+fn cancelled_taps_do_not_commit_pending_placements_or_wires() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"one","task":{"kind":"shell","command":"true"},"position":{"x":0,"y":0}},
+        {"id":"two","task":{"kind":"shell","command":"true"},"position":{"x":0,"y":8}}
+    ],"edges":[]}));
+    let v = screen();
+    e.mode = Mode::Wire { from: 0, tip: None };
+    e.mouse(Mouse::Down, (0, 11), v).unwrap();
+    e.mouse(Mouse::Drag, (27, 14), v).unwrap();
+    e.mouse(Mouse::Up, (27, 14), v).unwrap();
+    assert!(!e.dirty());
+    assert!(matches!(e.mode, Mode::Wire { .. }));
+    e.mode = Mode::Place {
+        node: e.graph().nodes[0].clone(),
+        moving: true,
+    };
+    e.mouse(Mouse::Down, (20, 10), v).unwrap();
+    e.mouse(Mouse::Drag, (20, 19), v).unwrap();
+    e.mouse(Mouse::Up, (20, 19), v).unwrap();
+    assert!(!e.dirty());
+    assert!(matches!(e.mode, Mode::Place { .. }));
+    e.mouse(Mouse::Down, (20, 10), v).unwrap();
+    assert!(!e.dirty());
+    e.mouse(Mouse::Up, (20, 10), v).unwrap();
+    assert!(e.dirty());
+}

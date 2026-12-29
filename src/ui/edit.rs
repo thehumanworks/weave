@@ -465,6 +465,8 @@ impl Editor {
             m.add('x', "Disconnect", Disconnect);
             m.add('g', "Make reusable subgraph", Group);
             m.add('d', "Delete node", Delete);
+            m.add('n', "Find a node", Nodes);
+            m.add('w', "Wire output", Wire);
         }
         m.add('z', "Undo", Undo);
         m.add('y', "Redo", Redo);
@@ -618,6 +620,10 @@ impl Editor {
             self.escape();
             return Ok(());
         }
+        ensure!(
+            !matches!(hit, Hit::Output(_)),
+            "Choose an input on the left"
+        );
         let node = &self.graph().nodes[index];
         let inputs = self.graph().inputs(&node.task).unwrap();
         let port = if let Hit::Input(_, slot) = hit {
@@ -683,7 +689,7 @@ impl Editor {
                 m.add(
                     'o',
                     format!(
-                        "Switch output to {}",
+                        "Output → {}",
                         if p.output() == DataType::Text {
                             "JSON"
                         } else {
@@ -789,7 +795,16 @@ impl Editor {
                 node.id = value.into();
             }
             (Inputs, Task::Primitive(p)) => {
-                *p.inputs_mut() = weave::document::parse_ports(value.as_bytes())?;
+                let ports = weave::document::parse_ports(value.as_bytes())?;
+                for edge in &next.edges {
+                    if let Some((id, port)) = edge.to.split_once('.')
+                        && id == node.id
+                        && ports.get(port) != p.inputs().get(port)
+                    {
+                        anyhow::bail!("Disconnect {port} first (x)");
+                    }
+                }
+                *p.inputs_mut() = ports;
             }
             (Timeout, Task::Primitive(p)) => {
                 let timeout = if value.is_empty() {

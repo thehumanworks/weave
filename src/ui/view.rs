@@ -2,6 +2,7 @@
 //! text, including in graphics mode. The toolbar also defines its hit boxes.
 use super::grid::Style;
 use super::*;
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave::{
@@ -60,6 +61,36 @@ fn kind(node: &Node) -> &str {
     }
 }
 
+// Stop at the first line break or over-wide character. Even an 8 MiB prompt
+// only needs a card's worth of text to decide how to abbreviate it.
+fn split_label(text: &str, width: u16) -> (&str, &str) {
+    let mut left = usize::from(width);
+    for (i, g) in text.grapheme_indices(true) {
+        if g.contains(['\r', '\n']) {
+            return text.split_at(i);
+        }
+        let n = if g.chars().any(char::is_control) {
+            1
+        } else {
+            g.width()
+        };
+        let Some(rest) = left.checked_sub(n) else {
+            return text.split_at(i);
+        };
+        left = rest;
+    }
+    (text, "")
+}
+
+fn preview(text: &str, width: u16) -> Cow<'_, str> {
+    let (head, tail) = split_label(text, width);
+    if tail.is_empty() {
+        return Cow::Borrowed(head);
+    }
+    let (prefix, _) = split_label(head, width.saturating_sub(1));
+    Cow::Owned(format!("{}…", prefix.trim_end()))
+}
+
 fn center(grid: &mut Grid, x: i32, y: i32, w: u16, label: &str, st: Style) {
     let gap = (w as usize).saturating_sub(label.width()) / 2;
     grid.text(x + gap as i32, y, w, label, st);
@@ -85,17 +116,16 @@ impl View {
                         ),
                     ]
                 } else {
-                    vec![
-                        ("Add", Add),
-                        ("Find", Nodes),
-                        ("Wire", Wire),
+                    let mut items = vec![("Add", Add)];
+                    if self.cols >= 30 {
+                        items.extend([("Find", Nodes), ("Wire", Wire)]);
+                    }
+                    items.extend([
                         ("Menu", Menu),
                         ("Save", Save),
-                        (
-                            if stop { "Stop" } else { "Run" },
-                            if stop { Stop } else { Run },
-                        ),
-                    ]
+                        if stop { ("Stop", Stop) } else { ("Run", Run) },
+                    ]);
+                    items
                 }
             }
             Mode::Menu(m) if m.items.len() > self.page() => {
@@ -267,6 +297,7 @@ impl Editor {
                     format!("Open input · {}", self.draft.missing[0])
                 }
                 Mode::Canvas if self.graph().nodes.is_empty() => "Tap Add or press a".into(),
+                Mode::Canvas if v.cols < 28 => "Tap output → input".into(),
                 Mode::Canvas if v.cols < 64 => "Tap output → input · ? help".into(),
                 Mode::Canvas => {
                     "Tab select    Arrows move    Enter inspect    Space menu    ? help    q quit"
@@ -303,7 +334,7 @@ impl Editor {
                 Action::Add => bold(MINT, 0x22363c),
                 _ => bold(INK, 0x243042),
             };
-            let pad = u16::from(w >= 6 && i + 1 < n);
+            let pad = u16::from(w as usize > label.len() && i + 1 < n);
             g.fill(x as i32, y, w - pad, 2, st);
             center(g, x as i32, y, w - pad, label, st);
         }
@@ -385,7 +416,7 @@ impl Editor {
             x + 2,
             y + 1,
             c.w - 4,
-            &node.id,
+            &preview(&node.id, c.w - 4),
             bold(if suffix { INK } else { c.accent }, bg),
         );
         if suffix {
@@ -407,7 +438,7 @@ impl Editor {
                 x + 2,
                 py + v.y,
                 scene::INPUT_WIDTH,
-                name,
+                &preview(name, scene::INPUT_WIDTH),
                 style(if open { GOLD } else { MUTED }, bg),
             );
         }
@@ -420,20 +451,17 @@ impl Editor {
         };
         let desc = if label == "ready" {
             match &node.task {
-                Task::Primitive(Primitive::Shell(s)) => {
-                    s.command.lines().next().unwrap_or("").to_owned()
-                }
-                Task::Use { name } => format!("use {name}"),
-                Task::Primitive(p) => p.instruction().lines().next().unwrap_or("").to_owned(),
+                Task::Use { name } => Cow::Owned(format!("use {name}")),
+                Task::Primitive(p) => Cow::Borrowed(p.instruction()),
             }
         } else {
-            label.to_owned()
+            Cow::Borrowed(label)
         };
         g.text(
             x + 2,
             y + h - 2,
             c.w - 4,
-            &desc,
+            &preview(&desc, c.w - 4),
             style(state_color(label), bg),
         );
     }
@@ -518,13 +546,26 @@ impl Editor {
                     } else {
                         w - 5
                     };
-                    g.text(
-                        x + 4,
-                        y,
-                        available,
-                        name,
-                        bold(if focus { MINT } else { INK }, bg),
-                    );
+                    // Use the second half of the tap target for long names.
+                    // Keep the suffix where similar IDs and ports often differ.
+                    let label = bold(if focus { MINT } else { INK }, bg);
+                    let (first, rest) = split_label(name, available);
+                    g.text(x + 4, y, available, first, label);
+                    let width = w - 5;
+                    if rest.width() <= usize::from(width) {
+                        g.text(x + 4, y + 1, width, rest, label);
+                    } else {
+                        let mut remaining = usize::from(width - 1);
+                        let mut cut = rest.len();
+                        for (i, g) in rest.grapheme_indices(true).rev() {
+                            let Some(space) = remaining.checked_sub(g.width()) else {
+                                break;
+                            };
+                            remaining = space;
+                            cut = i;
+                        }
+                        g.text(x + 4, y + 1, width, &format!("…{}", &rest[cut..]), label);
+                    }
                 }
             }
             Mode::Edit(_, input) => {
@@ -572,7 +613,7 @@ impl Editor {
                 )],
             );
         };
-        let mut blocks: Vec<(u32, std::borrow::Cow<'_, str>)> =
+        let mut blocks: Vec<(u32, Cow<'_, str>)> =
             vec![(accent(n), format!("{}   /   {}", n.id, kind(n)).into())];
         let state = self.live.label(&n.id);
         blocks.push((state_color(state), state.into()));
@@ -609,7 +650,7 @@ impl Editor {
             let error = if rec.state.label() == "running" {
                 self.live.preview(id, Stream::Stderr).into()
             } else {
-                std::borrow::Cow::Borrowed(rec.stderr.as_str())
+                Cow::Borrowed(rec.stderr.as_str())
             };
             if !error.is_empty() {
                 blocks.extend([(GOLD, "\nDIAGNOSTICS".into()), (INK, error)]);
@@ -634,11 +675,7 @@ impl Editor {
         paragraphs(g, area, bg, scroll, &blocks)
     }
 
-    fn instructions<'a>(
-        &'a self,
-        blocks: &mut Vec<(u32, std::borrow::Cow<'a, str>)>,
-        task: &'a Task,
-    ) {
+    fn instructions<'a>(&'a self, blocks: &mut Vec<(u32, Cow<'a, str>)>, task: &'a Task) {
         let p = match task {
             Task::Primitive(p) => p,
             Task::Use { name } => match &self.graph().definitions[name] {
@@ -681,7 +718,7 @@ fn paragraphs(
     (x, y, w, h): (i32, i32, u16, u16),
     bg: u32,
     scroll: usize,
-    blocks: &[(u32, std::borrow::Cow<'_, str>)],
+    blocks: &[(u32, Cow<'_, str>)],
 ) -> usize {
     // Keep wrapping bounded to the visible window. The last page is retained
     // so End can seek without allocating a copy of every row.
