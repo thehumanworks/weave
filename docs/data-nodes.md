@@ -1,0 +1,23 @@
+# Native values, files and recovery
+
+A useful counterexample is a 200 MiB video copied through a shell. Its output directory is missing. Tomorrow the user fixes that directory and replaces the original video. Retrying just the writer must publish yesterday’s bytes. A fresh run must read today’s. A concurrent reader must never see half of either copy. The same rules apply to a short prompt and a JSON object with a 30-digit ID.
+
+## Decisions
+
+Keep the workflow declarative. Store inline text and JSON objects in the task, and store literal paths and port types for file tasks. Loading, validating, laying out or previewing the workflow never opens its data files. Run paths are relative to the recorded working directory. Text and JSON fit the existing bounded values in SQLite. A binary stream can exceed memory, the SQLite single-value limit or both. Keep media in private immutable files alongside the run journal and commit only their descriptors in the existing result transaction. No additional service, base64 conversion or media decoder is needed. A media type describes the bytes the author promises, without decoding or verifying a codec.
+
+| Invariant | Counterexample | Enforcement | Check |
+|---|---|---|---|
+| Literal data survives a phone → agent → editor round trip. | A JSON key named `kind` looks like a node, a big number is rounded, or a token in a prompt becomes active. | Separate object data from workflow parsing. Preserve number spelling. Reject duplicate keys. Text and JSON inputs never interpolate. | Save, lay out and run nested arrays, large numbers, unusual keys, whitespace and braces. |
+| Graph validation decides compatibility before any effects. | An image becomes prompt text, two outputs race to the same named path or a sink starts without input. | Sources have zero inputs. Writers require one typed `in` and forward the original value on `out`. Agents accept text and JSON. Media requires a raw stream. Validate the expanded plan, including writer destinations. | Use an independent sentinel and incompatible taps, packages and hand-edited files. |
+| A successful file input fixes its value for this run. | A retry opens a changed source or an earlier run’s file. | Read once per attempt. Flush the complete private file and its directory before committing a successful media descriptor. Dependants read only that run’s committed artifact. An ephemeral run owns temporary storage. | Change or remove the source before a selective retry and compare a fresh run. Test fan-out, deletion and missing artifacts. |
+| No partial file is published. | An invalid JSON value, I/O failure, interruption or competing creator truncates an existing destination. | Check the type first. Stage a private file beside the destination. Sync and atomically create, or replace only when opted in. Sync the directory. Reject nonregular destinations. | Competing no-clobber writes, pre-existing file, symlink, large streams, cancellation and invalid data. |
+| A media result cannot enter a command, terminal preview or text log. | Non-UTF-8 bytes trip a text limit or send terminal control sequences. | A tagged value distinguishes text from media. Stream to a bounded buffer or file. Only explicit textual stdout and stderr are previewed. | Real images, audio and video, binary shell pipes, size and diagnostic checks. |
+
+## Progress and failure boundaries
+
+The scheduler still owns all transitions. A worker either returns a complete typed value or fails. Failure blocks consumers, including after a retry. Regular-file operations check cancellation and timeouts between chunks. Progress assumes a responsive local filesystem, enough space, advancing clocks and fair worker scheduling. File operations can block inside the OS. Use ordinary files and avoid concurrent mutation of the same input during a read. Path comparisons cannot detect all filesystem aliases or arbitrary shell effects.
+
+A file rename and a SQLite transaction cannot form one atomic commit. A crash before a journal acknowledgement leaves an unknown attempt. Inspect the destination before resolving it or retrying. A sync failure after publication must say that the destination may already be visible. Automatic rollback only runs configured hooks. Weave never silently deletes or restores user files. Unreferenced private files can remain after a crash. Forgetting a run removes its private media after dropping its journal references. Cleanup assumes exclusive ownership of the state directory.
+
+Check the publication order with a bounded crash model. The abstract commit, retry and readiness rules for the other nodes are covered by the scheduler and recovery models. Filesystem and process guarantees require separate implementation tests.
