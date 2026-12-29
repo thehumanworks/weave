@@ -52,14 +52,7 @@ impl Trace {
 }
 
 fn condition(input: &str, pointer: &str) -> Result<Trace> {
-    document::check_json(input).map_err(|_| anyhow!("If needs JSON with unique object keys"))?;
-    let data: serde_json::Value =
-        serde_json::from_str(input).map_err(|_| anyhow!("If needs valid JSON"))?;
-    let value = data
-        .pointer(pointer)
-        .context("If pointer does not exist in the input")?
-        .as_bool()
-        .context("If expects a JSON boolean")?;
+    let value = crate::structured::boolean_at(input, pointer)?;
     Ok(Trace {
         model: None,
         scores: BTreeMap::new(),

@@ -140,30 +140,57 @@ pub(crate) fn check_output(example: &JsonObject, text: &str) -> Result<()> {
         .context("response does not match output_example")
 }
 
+// Decision::validate has checked RFC 6901 syntax. Decode ~1 first so
+// that a field named "~1" (encoded as "~01") never becomes a slash.
+fn tokens(pointer: &str) -> impl Iterator<Item = String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+}
+
+fn array_index(token: &str) -> Result<usize> {
+    token
+        .parse::<usize>()
+        .ok()
+        .filter(|i| i.to_string() == token)
+        .with_context(|| format!("invalid array index {token:?}"))
+}
+
+pub(crate) fn boolean_at(input: &str, pointer: &str) -> Result<bool> {
+    document::check_json(input)
+        .map_err(|_| anyhow::anyhow!("If needs JSON with unique object keys"))?;
+    let mut raw = input.trim();
+    for token in tokens(pointer) {
+        raw = match raw.as_bytes()[0] {
+            b'{' => serde_json::from_str::<Object>(raw)?.get(&token).copied(),
+            b'[' => serde_json::from_str::<Vec<&RawValue>>(raw)?
+                .get(array_index(&token)?)
+                .copied(),
+            _ => None,
+        }
+        .context("If pointer does not exist in the input")?
+        .get();
+    }
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("If expects a JSON boolean"),
+    }
+}
+
 /// An array example specifies the item type, never the number of results.
 /// Whether the requested index exists must still be checked at runtime.
 pub fn check_pointer(example: &JsonObject, pointer: &str) -> Result<()> {
     let root = Shape::example(example)?;
     let mut shape = &root;
-    ensure!(
-        pointer.is_empty() || pointer.starts_with('/'),
-        "expected a JSON Pointer"
-    );
-    for token in pointer.split('/').skip(1) {
+    for token in tokens(pointer) {
         shape = match shape {
-            Shape::Object { properties, .. } => {
-                let key = token.replace("~1", "/").replace("~0", "~");
-                properties.get(&key).with_context(|| {
-                    format!("output_example has no field {key:?} for {pointer:?}")
-                })?
-            }
+            Shape::Object { properties, .. } => properties.get(&token).with_context(|| {
+                format!("output_example has no field {token:?} for {pointer:?}")
+            })?,
             Shape::Array { items } => {
-                ensure!(
-                    token
-                        .parse::<usize>()
-                        .is_ok_and(|index| index.to_string() == token),
-                    "invalid array index in {pointer:?}"
-                );
+                array_index(&token)?;
                 items
             }
             _ => bail!("cannot follow {pointer:?} through a scalar in output_example"),
@@ -188,16 +215,38 @@ mod tests {
     fn pointers_follow_item_types_and_escaped_names() {
         let ex = example(r#"{"a/b":[{"~tag":false,"other":42}]}"#);
         check_pointer(&ex, "/a~1b/8/~0tag").unwrap();
+        assert!(boolean_at(ex.as_str(), "/a~1b/8/~0tag").is_err());
         for invalid in [
             "",
             "/a~1b",
             "/a~1b/01/~0tag",
+            "/a~1b/+0/~0tag",
             "/a~1b/0/other",
             "/missing",
             "/a~1b/0/~0tag/x",
         ] {
             assert!(check_pointer(&ex, invalid).is_err(), "{invalid}");
+            assert!(boolean_at(ex.as_str(), invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn if_routes_raw_objects_with_number_like_keys() -> Result<()> {
+        let input = r#"{"$serde_json::private::Number":true,"a/b":[{"~1":false}],"n":1E400}"#;
+        let ex = example(input);
+        for (pointer, expected) in [
+            ("/$serde_json::private::Number", "true"),
+            ("/a~1b/0/~01", "false"),
+        ] {
+            check_pointer(&ex, pointer)?;
+            let config = crate::model::Decision::If {
+                pointer: pointer.into(),
+            };
+            let trace = crate::decision::evidence(&config, input, expected)?;
+            assert_eq!(trace.selected, [expected]);
+            trace.validate(&config, input)?;
+        }
+        Ok(())
     }
 
     #[test]
