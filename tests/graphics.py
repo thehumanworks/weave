@@ -80,7 +80,8 @@ def test(binary, root):
         ui.drag((x + 1, y), (x + 3, y + 1))
         ui.send(b"s")
         moved = json.loads(graph.read_text())
-        assert moved["nodes"][0]["position"] == {"x": 2, "y": 4}
+        pos = original["nodes"][0]["position"]
+        assert moved["nodes"][0]["position"] == {"x": pos["x"] + 2, "y": pos["y"] + 1}
         assert moved["edges"] == original["edges"]
         # An upload failure can arrive after successful discovery.
         count = ui.commands

@@ -157,6 +157,7 @@ def sketch_and_extend(path: Path, binary: Path) -> dict:
         phone.tap("Save", last=True)
         phone.wait_for("Saved")
         original = json.loads(path.read_text())
+        assert original == json.loads((ROOT / "examples/phone.json").read_text())
         diff, claude = original["nodes"]
         assert diff["task"]["command"] == "git diff --staged"
         assert claude["task"]["kind"] == "claude"
@@ -168,6 +169,8 @@ def sketch_and_extend(path: Path, binary: Path) -> dict:
         source = json.loads((ROOT / "examples/review.json").read_text())
         updated["nodes"].extend(source["nodes"][2:])
         updated["edges"].extend(source["edges"][1:])
+        # These documents are the actual phone sketch and agent handoff.
+        assert updated == source
         path.write_text(json.dumps(updated, indent=2) + "\n")
         phone.tap("Save", last=True)
         phone.wait_for("conflict")
