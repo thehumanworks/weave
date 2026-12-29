@@ -1,0 +1,54 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "seed",
+      "task": { "kind": "json_input", "value": { "draft": 0 } },
+      "position": { "x": 0, "y": 0 }
+    },
+    {
+      "id": "round",
+      "task": { "kind": "loop", "format": "json", "max_iterations": 4 },
+      "position": { "x": 28, "y": 0 }
+    },
+    {
+      "id": "generate",
+      "task": {
+        "kind": "shell",
+        "inputs": { "previous": "json" },
+        "command": "n=$(sed -n 's/.*\"draft\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p'); test -n \"$n\" && printf '%s' \"$((n+1))\""
+      },
+      "max_steps": 4,
+      "position": { "x": 56, "y": 0 }
+    },
+    {
+      "id": "review",
+      "task": {
+        "kind": "shell",
+        "inputs": { "draft": "text" },
+        "command": "n=$(cat); ok=false; if test \"$n\" -ge 3; then ok=true; fi; printf '{\"draft\":%s,\"approved\":%s}' \"$n\" \"$ok\"",
+        "output": "json"
+      },
+      "position": { "x": 56, "y": 10 }
+    },
+    {
+      "id": "decide",
+      "task": { "kind": "decision", "mode": "if", "pointer": "/approved" },
+      "position": { "x": 28, "y": 10 }
+    },
+    {
+      "id": "publish",
+      "task": { "kind": "json_output" },
+      "position": { "x": 0, "y": 10 }
+    }
+  ],
+  "edges": [
+    { "from": "seed.out", "to": "round.seed" },
+    { "from": "round.out", "to": "generate.previous" },
+    { "from": "generate.out", "to": "review.draft" },
+    { "from": "review.out", "to": "decide.in" },
+    { "from": "decide.false", "to": "round.again" },
+    { "from": "decide.true", "to": "publish.in" }
+  ]
+}

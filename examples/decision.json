@@ -1,0 +1,69 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "brief",
+      "task": { "kind": "text_input", "value": "Convert all public examples and the onboarding tutorial to use the new API." },
+      "position": { "x": 0, "y": 12 }
+    },
+    {
+      "id": "route",
+      "task": {
+        "kind": "decision",
+        "mode": "model",
+        "arms": [
+          { "id": "docs", "name": "Documentation", "description": "Existing instructions or examples need to change.", "threshold": 0.6 },
+          { "id": "testing", "name": "Tests", "description": "Automated tests need to change.", "threshold": 0.7 },
+          { "id": "api", "name": "Public API", "description": "A public programming interface is involved.", "threshold": 0.75 },
+          { "id": "triage", "name": "Manual triage", "description": "The brief needs human clarification.", "threshold": 0.8 }
+        ],
+        "top_k": 2,
+        "fallback": "triage"
+      },
+      "position": { "x": 28, "y": 10 }
+    },
+    {
+      "id": "draft",
+      "task": { "kind": "shell", "inputs": { "brief": "text" }, "command": "printf 'Update examples for '; cat" },
+      "position": { "x": 56, "y": 0 }
+    },
+    {
+      "id": "tests",
+      "task": { "kind": "shell", "inputs": { "brief": "text" }, "command": "printf 'Check test coverage for '; cat" },
+      "position": { "x": 56, "y": 8 }
+    },
+    {
+      "id": "versions",
+      "task": { "kind": "shell", "inputs": { "brief": "text" }, "command": "printf 'Check version policy for '; cat" },
+      "position": { "x": 56, "y": 16 }
+    },
+    {
+      "id": "human",
+      "task": { "kind": "shell", "inputs": { "brief": "text" }, "command": "printf 'Clarify scope of '; cat" },
+      "position": { "x": 56, "y": 24 }
+    },
+    {
+      "id": "checklist",
+      "task": { "kind": "join", "inputs": { "docs": "text", "tests": "text", "api": "text", "triage": "text" } },
+      "position": { "x": 84, "y": 10 }
+    },
+    {
+      "id": "result",
+      "task": { "kind": "json_output" },
+      "position": { "x": 112, "y": 12 }
+    }
+  ],
+  "edges": [
+    { "from": "brief.out", "to": "route.in" },
+    { "from": "route.docs", "to": "draft.brief" },
+    { "from": "route.testing", "to": "tests.brief" },
+    { "from": "route.api", "to": "versions.brief" },
+    { "from": "route.triage", "to": "human.brief" },
+    { "from": "draft.out", "to": "checklist.docs" },
+    { "from": "tests.out", "to": "checklist.tests" },
+    { "from": "versions.out", "to": "checklist.api" },
+    { "from": "human.out", "to": "checklist.triage" },
+    { "from": "checklist.out", "to": "result.in" }
+  ]
+}

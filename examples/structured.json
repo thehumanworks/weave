@@ -1,0 +1,42 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "change",
+      "task": { "kind": "text_input", "value": "Replace abs(x) < 1 with x < 1 for signed integers." },
+      "position": { "x": 0, "y": 4 }
+    },
+    {
+      "id": "review",
+      "task": {
+        "kind": "codex",
+        "inputs": { "proposal": "text" },
+        "prompt": "Approve only if the proposed change is equivalent for all inputs. Explain your answer briefly. Give confidence from 0 to 1.",
+        "output_example": { "approved": true, "confidence": 0.92, "reason": "All checks passed" }
+      },
+      "position": { "x": 28, "y": 4 }
+    },
+    {
+      "id": "if_approved",
+      "task": { "kind": "decision", "mode": "if", "pointer": "/approved" },
+      "position": { "x": 56, "y": 4 }
+    },
+    {
+      "id": "approved",
+      "task": { "kind": "json_output" },
+      "position": { "x": 84, "y": 0 }
+    },
+    {
+      "id": "revise",
+      "task": { "kind": "json_output" },
+      "position": { "x": 84, "y": 9 }
+    }
+  ],
+  "edges": [
+    { "from": "change.out", "to": "review.proposal" },
+    { "from": "review.out", "to": "if_approved.in" },
+    { "from": "if_approved.true", "to": "approved.in" },
+    { "from": "if_approved.false", "to": "revise.in" }
+  ]
+}

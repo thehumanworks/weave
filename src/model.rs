@@ -316,6 +316,9 @@ pub enum Primitive {
     Claude(Agent),
     Codex(Agent),
     Pi(Agent),
+    // The nested mode tag is a oneOf. The outer kind and chosen mode
+    // together account for all legal fields in Draft 2020-12.
+    #[schemars(extend("unevaluatedProperties" = false))]
     Decision(Decision),
     /// Collect only selected text or JSON inputs into a JSON object keyed by port.
     Join {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Workflow",
-  "description": "A complete graph. Edges bind a named output to a required input.\nVersion 1 has one output, named \"out\", on every node.",
+  "description": "A complete graph. Edges bind a named output to a required input.\nDecision arms are named outputs. Other nodes expose one \"out\".",
   "type": "object",
   "properties": {
     "$schema": {
@@ -47,6 +47,38 @@
     "edges"
   ],
   "$defs": {
+    "Arm": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "What must be true of this decision's input to take this action?",
+          "type": "string",
+          "maxLength": 4096,
+          "minLength": 1
+        },
+        "id": {
+          "description": "Stable output port. Changing the label does not affect wires.",
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "threshold": {
+          "description": "The predicate probability must be at least this high.",
+          "$ref": "#/$defs/Probability"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "description",
+        "threshold"
+      ]
+    },
     "DataType": {
       "type": "string",
       "enum": [
@@ -72,7 +104,7 @@
       "type": "object",
       "properties": {
         "from": {
-          "description": "node.out, or input.port inside a subgraph",
+          "description": "node.out, decision.arm, or input.port inside a subgraph",
           "type": "string"
         },
         "to": {
@@ -92,6 +124,15 @@
         "id": {
           "type": "string",
           "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "max_steps": {
+          "description": "Committed starts of this primitive in one run, including retries and all rounds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         },
         "position": {
           "description": "Canvas cells. Missing coordinates are placed when the editor opens.",
@@ -260,6 +301,14 @@
                 "null"
               ]
             },
+            "output_example": {
+              "description": "An example JSON object. Every field becomes required, recursively.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "prompt": {
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
@@ -313,6 +362,14 @@
                 "string",
                 "null"
               ]
+            },
+            "output_example": {
+              "description": "An example JSON object. Every field becomes required, recursively.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
             },
             "prompt": {
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
@@ -368,6 +425,14 @@
                 "null"
               ]
             },
+            "output_example": {
+              "description": "An example JSON object. Every field becomes required, recursively.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "prompt": {
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
@@ -391,6 +456,144 @@
           "required": [
             "kind",
             "prompt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "decision"
+            }
+          },
+          "oneOf": [
+            {
+              "description": "Local JSON boolean test. Both outputs carry the original input.",
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "const": "if"
+                },
+                "pointer": {
+                  "description": "RFC 6901 JSON Pointer. An empty string tests the root.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            {
+              "description": "Evaluate the arms together using OpenAI Decisions.",
+              "type": "object",
+              "properties": {
+                "arms": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Arm"
+                  },
+                  "maxItems": 32,
+                  "minItems": 1
+                },
+                "fallback": {
+                  "description": "Existing arm to select when no threshold is met.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "format": {
+                  "type": "string",
+                  "default": "text",
+                  "enum": [
+                    "text",
+                    "json"
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "const": "model"
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "maximum": 86400000,
+                  "minimum": 1
+                },
+                "top_k": {
+                  "description": "Maximum qualifying arms to select. Omit to select all.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint",
+                  "maximum": 32,
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "mode",
+                "arms"
+              ]
+            }
+          ],
+          "required": [
+            "kind"
+          ],
+          "unevaluatedProperties": false
+        },
+        {
+          "description": "Collect only selected text or JSON inputs into a JSON object keyed by port.",
+          "type": "object",
+          "properties": {
+            "inputs": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/DataType"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "join"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "inputs"
+          ]
+        },
+        {
+          "description": "First pass reads seed. Later passes read the preceding decision's feedback.",
+          "type": "object",
+          "properties": {
+            "format": {
+              "type": "string",
+              "default": "text",
+              "enum": [
+                "text",
+                "json"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "loop"
+            },
+            "max_iterations": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "max_iterations"
           ]
         },
         {
@@ -594,6 +797,13 @@
           ]
         }
       ]
+    },
+    "Probability": {
+      "description": "Closed unit interval. Reject non-finite values before ordering or replay.",
+      "type": "number",
+      "format": "double",
+      "maximum": 1,
+      "minimum": 0
     },
     "Task": {
       "anyOf": [
