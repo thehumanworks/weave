@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+
+case "$*" in
+    ""|--update|--traces) ;;
+    *) echo "usage: ./formal/check [--update|--traces]" >&2; exit 2 ;;
+esac
+
+if ! command -v tlc >/dev/null; then
+    exec nix shell --extra-experimental-features 'nix-command flakes' \
+        github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6#tlaplus \
+        --command sh ./check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Diamond.tla ./*.cfg "$work/"
+(
+    cd "$work"
+    run_model() {
+        name=$1 expected=$2 message=$3
+        shift 3
+        code=0
+        tlc -workers 1 -fp 0 -config "$name" "$@" Diamond > "$name.log" 2>&1 || code=$?
+        if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+            cat "$name.log" >&2
+            exit 1
+        fi
+        printf '%s  ' "$name"
+        if [ "$expected" = 0 ]; then
+            grep '^[0-9]* states generated' "$name.log"
+        else
+            printf 'Expected counterexample found. %s\n' "$message"
+        fi
+    }
+    run_model Safety 0 'No error has been found.' -userFile edges
+    run_model Liveness 0 'No error has been found.'
+    run_model Stale 12 'Invariant FreshInputs is violated.'
+    run_model Pending 13 'Temporal properties were violated.'
+    if [ "$*" = --traces ]; then cat Stale.log Pending.log; fi
+
+    # Convert TLC's <<"before", "action", "node", "after">> tuples to TSV.
+    awk -F '"' 'BEGIN {OFS="\t"} NF != 9 {exit 1} {print $2,$4,$6,$8}' edges > rows
+    test -s rows
+    sort -u rows > transitions.tsv
+)
+if [ "$*" = --update ]; then
+    cp "$work/transitions.tsv" transitions.tsv
+else
+    diff -u transitions.tsv "$work/transitions.tsv"
+fi
+awk '{states[$1]++} END {print length(states), "projected states,", NR, "transitions"}' transitions.tsv
