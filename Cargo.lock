@@ -923,6 +923,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "crc32fast",
  "ctrlc",
  "libc",
  "proptest",

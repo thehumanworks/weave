@@ -2,12 +2,14 @@
 //! the journal commits the descriptor returned by Store::finish.
 use std::{
     fs::{self, File, Permissions},
-    io::ErrorKind,
+    io::{self, ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
+use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use tempfile::{Builder, NamedTempFile, TempDir};
 
@@ -43,8 +45,7 @@ fn destination_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn sync_staged(file: &mut NamedTempFile) -> Result<u64> {
-    file.as_file().sync_all()?;
+fn staged_len(file: &mut NamedTempFile) -> Result<u64> {
     // Both persist and keep use a name. Check that the name still identifies
     // the bytes we synced, and do not clean up somebody else's replacement.
     let synced = file.as_file().metadata()?;
@@ -61,15 +62,17 @@ pub(crate) fn publish(
     path: &Path,
     overwrite: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
+    before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    publish_with_sync(path, overwrite, write, File::sync_all)
+    publish_with_sync(path, overwrite, write, before_commit, File::sync_all)
 }
 
 fn publish_with_sync(
     path: &Path,
     overwrite: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
-    sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+    before_commit: impl FnOnce() -> Result<()>,
+    sync: impl Fn(&File) -> io::Result<()>,
 ) -> Result<()> {
     let parent = path
         .parent()
@@ -83,12 +86,15 @@ fn publish_with_sync(
     );
     let mut staged = NamedTempFile::new_in(parent)?;
     write(staged.as_file_mut())?;
-    sync_staged(&mut staged)?;
+    sync(staged.as_file())?;
+    staged_len(&mut staged)?;
 
     // Recheck after the potentially lengthy copy. Never follow a link or
     // truncate an inode held by another reader. Use exclusive creation for
     // absent destinations even when replacement is allowed.
-    let result = if overwrite && destination_exists(path)? {
+    let replace = overwrite && destination_exists(path)?;
+    before_commit()?;
+    let result = if replace {
         staged.persist(path)
     } else {
         staged.persist_noclobber(path)
@@ -96,7 +102,7 @@ fn publish_with_sync(
     result
         .map_err(|e| e.error)
         .with_context(|| format!("cannot publish {}", path.display()))?;
-    sync_dir(&dir).with_context(|| {
+    sync(&dir).with_context(|| {
         format!(
             "{} was published but directory sync failed. Durability is uncertain",
             path.display()
@@ -112,6 +118,7 @@ pub struct Media {
     pub format: DataType,
     pub bytes: u64,
     id: String,
+    crc32: u32,
 }
 
 impl Media {
@@ -130,6 +137,27 @@ fn validate_id(id: &str) -> Result<()> {
         "invalid media ID"
     );
     Ok(())
+}
+
+/// Hash exactly the bytes accepted by the file, including short writes.
+/// The checksum detects accidental changes to retained media on recovery.
+pub(crate) struct Snapshot {
+    file: NamedTempFile,
+    bytes: u64,
+    checksum: Hasher,
+}
+
+impl Write for Snapshot {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.bytes += n as u64;
+        self.checksum.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 #[derive(Debug)]
@@ -166,7 +194,7 @@ impl Store {
         }
     }
 
-    pub(crate) fn create(&self) -> Result<NamedTempFile> {
+    pub(crate) fn create(&self) -> Result<Snapshot> {
         let path = self.path()?;
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
             && e.kind() != ErrorKind::AlreadyExists
@@ -174,13 +202,22 @@ impl Store {
             return Err(e.into());
         }
         private_dir(&path)?;
-        Ok(Builder::new()
-            .prefix("")
-            .rand_bytes(ID_LEN)
-            .tempfile_in(path)?)
+        Ok(Snapshot {
+            file: Builder::new()
+                .prefix("")
+                .rand_bytes(ID_LEN)
+                .tempfile_in(path)?,
+            bytes: 0,
+            checksum: Hasher::new(),
+        })
     }
 
-    pub(crate) fn finish(&self, mut file: NamedTempFile, format: DataType) -> Result<Media> {
+    pub(crate) fn finish(&self, snapshot: Snapshot, format: DataType) -> Result<Media> {
+        let Snapshot {
+            mut file,
+            bytes,
+            checksum,
+        } = snapshot;
         let path = self.path()?;
         let dir = private_dir(&path)?;
         let id = file
@@ -192,7 +229,11 @@ impl Store {
         validate_id(&id)?;
         file.as_file()
             .set_permissions(Permissions::from_mode(0o400))?;
-        let bytes = sync_staged(&mut file)?;
+        file.as_file().sync_all()?;
+        ensure!(
+            staged_len(&mut file)? == bytes,
+            "staged media file size changed"
+        );
         file.keep().map_err(|e| e.error)?;
         dir.sync_all()?;
         // A concurrent creator or a previous failed attempt could have made
@@ -200,7 +241,12 @@ impl Store {
         if let Self::Run(state, _) = self {
             File::open(state)?.sync_all()?;
         }
-        Ok(Media { format, bytes, id })
+        Ok(Media {
+            format,
+            bytes,
+            id,
+            crc32: checksum.finalize(),
+        })
     }
 
     pub(crate) fn open(&self, media: &Media) -> Result<File> {
@@ -217,6 +263,31 @@ impl Store {
         );
         ensure!(meta.len() == media.bytes, "media file size changed");
         Ok(file)
+    }
+
+    /// Check retained inputs before resuming work. Ordinary fan-out and
+    /// previews can keep using the cheap descriptor and metadata checks.
+    pub(crate) fn verify(&self, media: &Media, cancel: &AtomicBool) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        let mut file = self.open(media)?.take(media.bytes.saturating_add(1));
+        let mut checksum = Hasher::new();
+        let mut bytes = 0;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            checksum.update(&buf[..n]);
+        }
+        ensure!(bytes == media.bytes, "media file size changed");
+        ensure!(
+            checksum.finalize() == media.crc32,
+            "media checksum mismatch"
+        );
+        Ok(())
     }
 
     /// Only after deleting the journal references, under the run lock.
@@ -251,13 +322,7 @@ fn private_dir(path: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        ffi::CString,
-        io::{Read, Write},
-        os::unix::fs::symlink,
-        sync::Barrier,
-        thread,
-    };
+    use std::{ffi::CString, os::unix::fs::symlink, sync::Barrier, thread};
 
     #[test]
     fn concurrent_creators_publish_one_complete_file() -> Result<()> {
@@ -265,11 +330,16 @@ mod tests {
         let path = dir.path().join("out");
         let staged = Barrier::new(2);
         let compete = |bytes: &[u8]| {
-            publish(&path, false, |f| {
-                f.write_all(bytes)?;
-                staged.wait();
-                Ok(())
-            })
+            publish(
+                &path,
+                false,
+                |f| {
+                    f.write_all(bytes)?;
+                    staged.wait();
+                    Ok(())
+                },
+                || Ok(()),
+            )
         };
         let (left, right) = thread::scope(|s| {
             let left = s.spawn(|| compete(b"first"));
@@ -292,12 +362,17 @@ mod tests {
         let path = dir.path().join("out");
         fs::write(&path, b"old")?;
         let mut reader = open_input(&path)?;
-        assert!(publish(&path, false, |_| panic!()).is_err());
+        assert!(publish(&path, false, |_| panic!(), || panic!()).is_err());
         assert!(
-            publish(&path, true, |f| {
-                f.write_all(b"partial")?;
-                anyhow::bail!("cancelled")
-            })
+            publish(
+                &path,
+                true,
+                |f| {
+                    f.write_all(b"partial")?;
+                    anyhow::bail!("cancelled")
+                },
+                || panic!()
+            )
             .is_err()
         );
         assert_eq!(fs::read(&path)?, b"old");
@@ -308,7 +383,14 @@ mod tests {
                 f.write_all(b"new")?;
                 Ok(())
             },
-            |_| Err(std::io::Error::other("sync failed")),
+            || Ok(()),
+            |f| {
+                if f.metadata()?.is_dir() {
+                    Err(io::Error::other("sync failed"))
+                } else {
+                    f.sync_all()
+                }
+            },
         )
         .unwrap_err();
         assert!(error.to_string().contains("was published"));
@@ -321,6 +403,34 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_sync_preserves_old_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("out");
+        fs::write(&path, b"old")?;
+        let cancelled = AtomicBool::new(false);
+        let error = publish_with_sync(
+            &path,
+            true,
+            |f| Ok(f.write_all(b"new")?),
+            || {
+                ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
+                Ok(())
+            },
+            |f| {
+                assert!(f.metadata()?.is_file());
+                f.sync_all()?;
+                cancelled.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn refuses_links_directories_and_fifos() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let link = dir.path().join("link");
@@ -328,17 +438,22 @@ mod tests {
         let target = dir.path().join("target");
         fs::write(&target, b"keep")?;
         assert!(
-            publish(&link, true, |_| {
-                symlink(&target, &link)?;
-                Ok(())
-            })
+            publish(
+                &link,
+                true,
+                |_| {
+                    symlink(&target, &link)?;
+                    Ok(())
+                },
+                || Ok(())
+            )
             .is_err()
         );
         let name = CString::new(fifo.as_os_str().as_encoded_bytes())?;
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         for item in [dir.path(), &link, &fifo] {
             assert!(open_input(item).is_err());
-            assert!(publish(item, true, |_| panic!()).is_err());
+            assert!(publish(item, true, |_| panic!(), || panic!()).is_err());
         }
         assert!(link.is_symlink());
         assert_eq!(fs::read(target)?, b"keep");
@@ -389,10 +504,10 @@ mod tests {
     fn checks_descriptor_and_private_file_on_every_open() -> Result<()> {
         let store = Store::temporary()?;
         let dir = store.path()?;
-        let mut file = store.create()?;
-        file.write_all(b"original")?;
-        let path = file.path().to_owned();
-        let media = store.finish(file, DataType::Video)?;
+        let mut snapshot = store.create()?;
+        snapshot.write_all(b"original")?;
+        let path = snapshot.file.path().to_owned();
+        let media = store.finish(snapshot, DataType::Video)?;
         store.open(&media)?;
         for id in [
             "",
@@ -435,16 +550,53 @@ mod tests {
     }
 
     #[test]
+    fn verification_detects_same_length_replacement_and_honors_cancellation() -> Result<()> {
+        let store = Store::temporary()?;
+        let mut snapshot = store.create()?;
+        let mut bytes = vec![7; 64 * 1024 + 1];
+        for chunk in bytes.chunks(5000) {
+            snapshot.write_all(chunk)?;
+        }
+        let media = store.finish(snapshot, DataType::Video)?;
+        assert_eq!(media.crc32, crc32fast::hash(&bytes));
+        let cancel = AtomicBool::new(false);
+        store.verify(&media, &cancel)?;
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            store.verify(&media, &cancel).unwrap_err().to_string(),
+            "cancelled"
+        );
+        cancel.store(false, Ordering::Relaxed);
+
+        // Replace only the last byte, just beyond the first read buffer.
+        *bytes.last_mut().unwrap() ^= 1;
+        let replacement = store.path()?.join("replacement");
+        fs::write(&replacement, bytes)?;
+        fs::set_permissions(&replacement, Permissions::from_mode(0o400))?;
+        fs::rename(replacement, store.path()?.join(&media.id))?;
+        store.open(&media)?;
+        assert_eq!(
+            store.verify(&media, &cancel).unwrap_err().to_string(),
+            "media checksum mismatch"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn missing_or_replaced_staging_file_never_yields_a_descriptor() -> Result<()> {
         let store = Store::temporary()?;
-        let file = store.create()?;
-        fs::remove_file(file.path())?;
-        assert!(store.finish(file, DataType::Video).is_err());
-        let file = store.create()?;
-        fs::rename(file.path(), store.path()?.join("previous"))?;
-        let replacement = file.path().to_owned();
+        let mut snapshot = store.create()?;
+        snapshot.write_all(b"original")?;
+        snapshot.file.as_file().set_len(1)?;
+        assert!(store.finish(snapshot, DataType::Video).is_err());
+        let snapshot = store.create()?;
+        fs::remove_file(snapshot.file.path())?;
+        assert!(store.finish(snapshot, DataType::Video).is_err());
+        let snapshot = store.create()?;
+        fs::rename(snapshot.file.path(), store.path()?.join("previous"))?;
+        let replacement = snapshot.file.path().to_owned();
         fs::write(&replacement, b"other")?;
-        assert!(store.finish(file, DataType::Video).is_err());
+        assert!(store.finish(snapshot, DataType::Video).is_err());
         assert_eq!(fs::read(replacement)?, b"other");
         Ok(())
     }
