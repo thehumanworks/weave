@@ -203,6 +203,14 @@ impl Check {
     }
 }
 
+/// Check untrusted runtime JSON without collapsing duplicate object keys.
+pub fn check_json(s: &str) -> Result<()> {
+    let mut de = serde_json::Deserializer::from_str(s);
+    Check::Literal.deserialize(&mut de)?;
+    de.end()?;
+    Ok(())
+}
+
 pub(crate) fn check_literal(s: &str) -> Result<()> {
     Check::Literal.object(s.as_bytes())
 }
@@ -218,7 +226,7 @@ impl<'de> Visitor<'de> for Check {
         let mut keys = HashSet::new();
 
         while let Some(key) = map.next_key::<String>()? {
-            let list = matches!(key.as_str(), "nodes" | "edges");
+            let list = matches!(key.as_str(), "nodes" | "edges" | "arms");
             let child = match (self, key.as_str()) {
                 // RawValue rejects this key in first position. Keep acceptance
                 // independent of how another editor orders the object's keys.
@@ -229,7 +237,7 @@ impl<'de> Visitor<'de> for Check {
                 }
                 (Check::Literal, _) => Some(Check::Literal),
                 (Check::Fields, "definitions") => Some(Check::Definitions),
-                (Check::Fields, "value") => None,
+                (Check::Fields, "value" | "output_example") => None,
                 _ => Some(Check::Fields),
             };
             if let Some(key) = keys.replace(key) {
@@ -243,7 +251,7 @@ impl<'de> Visitor<'de> for Check {
             };
             let value = map.next_value_seed(child)?;
             if self != Check::Literal && matches!(value, Shape::Array) && !list {
-                return Err(M::Error::custom("only nodes and edges take arrays"));
+                return Err(M::Error::custom("only nodes, edges and arms take arrays"));
             }
         }
         Ok(Shape::Object)
@@ -252,7 +260,9 @@ impl<'de> Visitor<'de> for Check {
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Shape, S::Error> {
         while let Some(item) = seq.next_element_seed(self)? {
             if self != Check::Literal && !matches!(item, Shape::Object) {
-                return Err(S::Error::custom("nodes and edges must contain objects"));
+                return Err(S::Error::custom(
+                    "nodes, edges and arms must contain objects",
+                ));
             }
         }
         Ok(Shape::Array)

@@ -95,6 +95,7 @@ fn linked_nodes(links: &Links) -> Workflow {
         graph.nodes.push(Node {
             id,
             task: Task::Primitive(Primitive::Shell(shell)),
+            max_steps: None,
             position: None,
         });
     }
@@ -299,6 +300,7 @@ fn validate_hooks_in_unused_definitions_and_count_each_expansion() {
             task: Task::Use {
                 name: "unused".into(),
             },
+            max_steps: None,
             position: None,
         });
     }

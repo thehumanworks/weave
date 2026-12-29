@@ -1,4 +1,7 @@
 //! The complete file format. No execution state or viewport lives here.
+mod decision;
+pub use decision::{Arm, Decision, Probability};
+
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use crate::literal::JsonObject;
@@ -6,6 +9,13 @@ use crate::literal::JsonObject;
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_PORTS: usize = 32;
+
+fn flow_format_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type":"string","enum":["text","json"],"default":"text"})
+}
 
 pub const WORLD_LIMIT: i32 = 1_000_000;
 pub(crate) const MAX_COMMAND_BYTES: usize = 96 * 1024;
@@ -116,7 +126,7 @@ pub struct Position {
 macro_rules! workflow {
     ($fields:tt) => {
         /// A complete graph. Edges bind a named output to a required input.
-        /// Version 1 has one output, named "out", on every node.
+        /// Decision arms are named outputs. Other nodes expose one "out".
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
         pub struct Workflow $fields
@@ -186,8 +196,32 @@ impl Workflow {
             && self
                 .nodes
                 .iter()
-                .map(|n| (&n.id, &n.task))
-                .eq(other.nodes.iter().map(|n| (&n.id, &n.task)))
+                .map(|n| (&n.id, &n.task, n.max_steps))
+                .eq(other.nodes.iter().map(|n| (&n.id, &n.task, n.max_steps)))
+    }
+
+    pub fn primitive<'a>(&'a self, task: &'a Task) -> Option<&'a Primitive> {
+        match task {
+            Task::Primitive(p) => Some(p),
+            Task::Use { name } => match self.definitions.get(name)? {
+                Definition::Preset(p) => Some(p),
+                Definition::Graph(_) => None,
+            },
+        }
+    }
+
+    pub fn output_names<'a>(&'a self, task: &'a Task) -> Vec<&'a str> {
+        match self.primitive(task) {
+            Some(Primitive::Decision(d)) => d.output_names(),
+            _ => vec!["out"],
+        }
+    }
+
+    pub fn feedback(&self, edge: &Edge) -> bool {
+        edge.to
+            .strip_suffix(".again")
+            .and_then(|id| self.node(id))
+            .is_some_and(|n| matches!(self.primitive(&n.task), Some(Primitive::Loop { .. })))
     }
 
     pub fn inputs<'a>(&'a self, task: &'a Task) -> Option<&'a Ports> {
@@ -204,6 +238,10 @@ pub struct Node {
     #[schemars(regex(pattern = r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"))]
     pub id: String,
     pub task: Task,
+    /// Committed starts of this primitive in one run, including retries and all rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_steps: Option<u32>,
     /// Canvas cells. Missing coordinates are placed when the editor opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,
@@ -212,7 +250,7 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
-    /// node.out, or input.port inside a subgraph
+    /// node.out, decision.arm, or input.port inside a subgraph
     pub from: String,
     /// node.port
     pub to: String,
@@ -278,6 +316,19 @@ pub enum Primitive {
     Claude(Agent),
     Codex(Agent),
     Pi(Agent),
+    Decision(Decision),
+    /// Collect only selected text or JSON inputs into a JSON object keyed by port.
+    Join {
+        inputs: Ports,
+    },
+    /// First pass reads seed. Later passes read the preceding decision's feedback.
+    Loop {
+        #[serde(default, skip_serializing_if = "DataType::is_text")]
+        #[schemars(schema_with = "flow_format_schema")]
+        format: DataType,
+        #[schemars(range(min = 1, max = 256))]
+        max_iterations: u32,
+    },
     /// Literal text. Braces and whitespace are data.
     TextInput {
         value: String,
@@ -377,6 +428,10 @@ pub struct Shell {
 pub struct Agent {
     /// Instruction sent with the named inputs to a fresh non-interactive session.
     pub prompt: String,
+    /// An example JSON object. Every field becomes required, recursively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
+    pub output_example: Option<JsonObject>,
     /// Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
@@ -461,6 +516,13 @@ impl Primitive {
         }
     }
 
+    pub fn agent(&self) -> Option<&Agent> {
+        match self {
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => Some(a),
+            _ => None,
+        }
+    }
+
     pub fn model(&self) -> Option<&str> {
         match self {
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.model.as_deref(),
@@ -474,6 +536,9 @@ impl Primitive {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
             Self::Pi(_) => "pi",
+            Self::Decision(_) => "decision",
+            Self::Loop { .. } => "loop",
+            Self::Join { .. } => "join",
             Self::TextInput { .. } => "text_input",
             Self::JsonInput { .. } => "json_input",
             Self::FileInput(_) => "file_input",
@@ -487,6 +552,16 @@ impl Primitive {
         static EMPTY: Ports = Ports::new();
         match self {
             Self::Shell(s) => &s.inputs,
+            Self::Join { inputs } => inputs,
+            Self::Loop { format, .. } => {
+                static PORTS: LazyLock<BTreeMap<DataType, Ports>> = LazyLock::new(|| {
+                    DataType::ALL
+                        .into_iter()
+                        .map(|ty| (ty, Ports::from([("seed".into(), ty), ("again".into(), ty)])))
+                        .collect()
+                });
+                &PORTS[format]
+            }
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.inputs,
             Self::TextInput { .. } | Self::JsonInput { .. } | Self::FileInput(_) => &EMPTY,
             _ => self.output().sink(),
@@ -496,6 +571,7 @@ impl Primitive {
     pub fn inputs_mut(&mut self) -> Option<&mut Ports> {
         match self {
             Self::Shell(s) => Some(&mut s.inputs),
+            Self::Join { inputs } => Some(inputs),
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => Some(&mut a.inputs),
             _ => None,
         }
@@ -504,6 +580,12 @@ impl Primitive {
     pub fn output(&self) -> DataType {
         match self {
             Self::Shell(s) => s.output,
+            Self::Decision(d) => d.format(),
+            Self::Join { .. } => DataType::Json,
+            Self::Loop { format, .. } => *format,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) if a.output_example.is_some() => {
+                DataType::Json
+            }
             Self::JsonInput { .. } | Self::JsonOutput(_) => DataType::Json,
             Self::FileInput(f) => f.format,
             Self::FileOutput(f) => f.format,
@@ -514,6 +596,7 @@ impl Primitive {
     pub fn set_timeout_ms(&mut self, timeout: Option<u64>) {
         match self {
             Self::Shell(s) => s.timeout_ms = timeout,
+            Self::Decision(Decision::Model { timeout_ms, .. }) => *timeout_ms = timeout,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.timeout_ms = timeout,
             Self::FileInput(f) => f.timeout_ms = timeout,
             Self::FileOutput(f) => f.timeout_ms = timeout,
@@ -525,13 +608,14 @@ impl Primitive {
     pub fn timeout_ms(&self) -> u64 {
         match self {
             Self::Shell(s) => s.timeout_ms,
+            Self::Decision(Decision::Model { timeout_ms, .. }) => *timeout_ms,
             Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.timeout_ms,
             Self::FileInput(f) => f.timeout_ms,
             Self::FileOutput(f) => f.timeout_ms,
             Self::TextOutput(t) | Self::JsonOutput(t) => t.timeout_ms,
             _ => None,
         }
-        .unwrap_or(300_000)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
     }
 
     pub fn instruction(&self) -> &str {

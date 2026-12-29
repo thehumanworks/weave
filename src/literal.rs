@@ -1,5 +1,6 @@
 use crate::model::{
-    Agent, Definition, FileInput, FileOutput, Primitive, ResultOutput, Shell, Task,
+    Agent, DataType, Decision, Definition, FileInput, FileOutput, Ports, Primitive, ResultOutput,
+    Shell, Task,
 };
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -93,7 +94,18 @@ fn primitive(raw: &RawValue) -> serde_json::Result<Primitive> {
         Codex(Agent),
         Claude(Agent),
         Pi(Agent),
-        TextInput { value: String },
+        Decision(Decision),
+        Join {
+            inputs: Ports,
+        },
+        Loop {
+            #[serde(default)]
+            format: DataType,
+            max_iterations: u32,
+        },
+        TextInput {
+            value: String,
+        },
         FileInput(FileInput),
         TextOutput(ResultOutput),
         JsonOutput(ResultOutput),
@@ -112,6 +124,31 @@ fn primitive(raw: &RawValue) -> serde_json::Result<Primitive> {
         return Ok(Primitive::JsonInput {
             value: serde_json::from_str(input.value.get())?,
         });
+    }
+    // A tagged enum buffers nested JSON as Serde content. Dispatch agents
+    // with an example from their original JSON so the example remains exact.
+    #[derive(Deserialize)]
+    struct Tag<'a> {
+        kind: String,
+        #[serde(default, borrow)]
+        output_example: Option<&'a RawValue>,
+    }
+    let tag: Tag = serde_json::from_str(raw.get())?;
+    if tag.output_example.is_some() {
+        let constructor: fn(Agent) -> Primitive = match tag.kind.as_str() {
+            "claude" => Primitive::Claude,
+            "codex" => Primitive::Codex,
+            "pi" => Primitive::Pi,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "only coding agents have output_example",
+                ));
+            }
+        };
+        let mut fields: std::collections::BTreeMap<String, &RawValue> =
+            serde_json::from_str(raw.get())?;
+        fields.remove("kind");
+        return serde_json::from_slice(&serde_json::to_vec(&fields)?).map(constructor);
     }
     Command::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
 }
