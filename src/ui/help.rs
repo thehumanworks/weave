@@ -1,5 +1,5 @@
-//! Short pages share the inspector's wrapping and scrolling. Both alternative
-//! pages are always one tap away, including on the smallest usable terminal.
+//! Help shares the inspector's wrapping and scrolling. Two page buttons
+//! fit alongside Back and the scroll controls on a 22-column terminal.
 use super::view::{INK, MINT, SKY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,15 +7,23 @@ pub(super) enum Guide {
     Wires,
     Data,
     Keys,
+    Flow,
 }
 
 impl Guide {
-    pub fn others(self) -> [Self; 2] {
-        match self {
-            Self::Wires => [Self::Data, Self::Keys],
-            Self::Data => [Self::Keys, Self::Wires],
-            Self::Keys => [Self::Wires, Self::Data],
+    pub fn turn(self, backward: bool) -> Self {
+        use Guide::*;
+        match (self, backward) {
+            (Wires, false) | (Keys, true) => Data,
+            (Data, false) | (Flow, true) => Keys,
+            (Keys, false) | (Wires, true) => Flow,
+            (Flow, false) | (Data, true) => Wires,
         }
+    }
+
+    pub fn others(self) -> [Self; 2] {
+        let next = self.turn(false);
+        [next, next.turn(false)]
     }
 
     pub fn label(self) -> &'static str {
@@ -23,6 +31,7 @@ impl Guide {
             Self::Wires => "I/O",
             Self::Data => "Data",
             Self::Keys => "Keys",
+            Self::Flow => "Flow",
         }
     }
 
@@ -31,6 +40,7 @@ impl Guide {
             Self::Wires => "Inputs & outputs",
             Self::Data => "Text, JSON & files",
             Self::Keys => "Keyboard shortcuts",
+            Self::Flow => "Decisions & loops",
         }
     }
 
@@ -39,6 +49,7 @@ impl Guide {
             Self::Wires => WIRES,
             Self::Data => DATA,
             Self::Keys => KEYS,
+            Self::Flow => FLOW,
         }
     }
 }
@@ -89,11 +100,11 @@ const WIRES: &[(u32, &str)] = &[
     (MINT, "\nWhat leaves a node"),
     (
         INK,
-        "out carries a successful value. A shell sends stdout. Agent replies are text. A package exposes its chosen result. Port types must match. See Data for files and media.",
+        "out carries a successful value. A shell sends stdout. Agents send text or validated JSON with e o. Decisions forward the input on selected arms. Press H for examples. A package exposes its chosen result. Port types must match. See Data for files and media.",
     ),
     (
         INK,
-        "Redirecting with > leaves stdout empty. stderr is a separate log. Press Enter to inspect it. Every wired input must succeed, even if the command ignores it.",
+        "Redirecting with > leaves stdout empty. stderr is a separate log. Press Enter to inspect it. A shell requires all wired inputs, even the ones it ignores.",
     ),
     (
         INK,
@@ -157,26 +168,119 @@ const DATA: &[(u32, &str)] = &[
     ),
 ];
 
+const FLOW: &[(u32, &str)] = &[
+    (MINT, "A local decision   a b"),
+    (
+        INK,
+        "New Decisions use If. Wire a JSON value to in. Leave e e blank for a true or false value. For an object, enter approved or /review/approved. A string like \"false\" fails.",
+    ),
+    (SKY, "Review → If → Publish or Revise"),
+    (
+        INK,
+        "Wire true to Publish and false to Revise. The selected port forwards the whole input unchanged. The other path skips. If runs locally without a key.",
+    ),
+    (MINT, "\nAgent shape   e o"),
+    (
+        INK,
+        "On Claude, Codex or Pi, set a JSON example before wiring. Type approved for a single boolean field or paste an object.",
+    ),
+    (
+        SKY,
+        "{\"approved\":true,\"confidence\":0.92,\"reason\":\"All checks passed\"}",
+    ),
+    (
+        INK,
+        "The example defines required fields and types. Values may differ. For a list, include one example item. No nulls, empty example lists or extra fields. Weave checks replies before sending them on. Clear e o to return to text.",
+    ),
+    (MINT, "\nModel arms   e m"),
+    (
+        INK,
+        "Choose model mode to send the input and arm descriptions to OpenAI Decisions. Use e f for text or JSON. In e e add an arm or select one to edit its name, description, threshold and port ID. Wire each port separately.",
+    ),
+    (
+        SKY,
+        "Docs .8   Tests .8   API .4\nThreshold .6   Top K 1 → Docs",
+    ),
+    (
+        INK,
+        "Each condition gets an estimated probability. A score at or above the arm threshold qualifies. Blank e K takes all qualifying arms. Otherwise the highest K win. Ties go to earlier arms. Scores need not sum to one.",
+    ),
+    (
+        INK,
+        "When none qualify, e a can choose an existing fallback. Otherwise all arms skip. Missing scores or refusals fail. Press Enter on the Decision for scores, selections and reasons.",
+    ),
+    (MINT, "\nParallel results   a J"),
+    (SKY, "Docs + Tests → Join → Summary"),
+    (
+        INK,
+        "Join waits for every selected input and sends a JSON object keyed by input name. No active inputs means skip. A failed active input blocks it. Other nodes require every wired input.",
+    ),
+    (MINT, "\nLoop   a l"),
+    (
+        SKY,
+        "Seed → Loop → Generate → Review → If\nfalse → Loop.again\ntrue → Publish",
+    ),
+    (
+        INK,
+        "Set e f to JSON on Loop. Wire an initial object into seed. Read Loop.out in Generate. Have Review return a new object with approved. Test approved on If. Wire false to again last. The next round uses that new object.",
+    ),
+    (
+        INK,
+        "Only If or a model with Top K 1 can feed again. Other inputs from outside the loop stay fixed. Leave through the deciding node. Keep file writers after the exit. Nested loops are unsupported.",
+    ),
+    (MINT, "\nLimits and retry"),
+    (
+        INK,
+        "Loop e e counts rounds including the first. With 3 rounds, a third retry signal stops at the limit. The expanded graph can have at most 256 steps.",
+    ),
+    (
+        INK,
+        "e l caps starts of a primitive across all rounds of this run. Failed, cancelled and retried starts count. Skips and rollback cost zero. Only a fresh run resets the budget.",
+    ),
+    (
+        INK,
+        "u opens runs. Retry keeps completed decisions and starts eligible failures. After an interruption, verify unknown effects before resolving them. A fresh run evaluates decisions again.",
+    ),
+    (MINT, "\nOpenAI key   K"),
+    (
+        INK,
+        "Set OPENAI_API_KEY before launch or use K to check, save, replace or remove a key. The environment wins. Storage needs macOS Keychain or Linux Secret Service. If unavailable, use the environment.",
+    ),
+    (
+        INK,
+        "Opening a model workflow keeps its mode. To work offline, disconnect incompatible wires with x and switch with e m. Keep keys out of commands and prompts.",
+    ),
+];
+
 const KEYS: &[(u32, &str)] = &[
     (MINT, "Canvas"),
     (
         INK,
-        "a   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\nArrows   Move one cell\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\nf   Frame graph or center selection\nt   Toggle text / Kitty",
+        "a   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\n#   Jump to a number, then Enter. Numbers follow file order from 1. Moving preserves them. Deleting closes gaps.\nF   Focus selected\nArrows   Move one cell\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\np   Tap to pan\nWheel   Pan vertically. Shift for horizontal.\nf   Frame graph or center selection\nt   Toggle text / Kitty",
     ),
     (MINT, "\nWiring"),
     (
         INK,
-        "w   Choose a target\nx   Disconnect a wire\nDrag from out to an input or tap each port. Tap the card to use a free input. Shells and agents can add inputs.",
+        "w   Choose a target\nx   Disconnect a wire\nW   Choose a source\nDrag between ports in either direction or tap them one at a time. Tap the card to use a free input. Shells and agents can add inputs.",
     ),
     (MINT, "\nEditing"),
     (
         INK,
         "e   Edit configuration or make preset\ne e   Edit the main field\ne f   File or shell format\ne w   Toggle overwrite for a path\ng   Package a subgraph ending here\nd   Delete node and attached wires\nz / y   Undo / redo\ns / o   Save / reload\nSpace   All actions, including Save copy\nCtrl+U   Clear field\nCtrl+N   New line\nTab   Insert a variable in a command or prompt",
     ),
+    (MINT, "\nWorkflow files   b"),
+    (
+        INK,
+        "b n   New. Type a name or a path such as ../plans/review.json\nb o   Open a file or folder\nb o p   Enter a path\nb r   Recent\nb m   Rename\nb c   Duplicate the draft\nb d   Review deletion, then confirm",
+    ),
+    (
+        INK,
+        "Save edits with s. If the file changed outside Weave, save a copy with Space c or reload with o. A rename keeps existing runs at the old path. Use u a to find all runs.",
+    ),
     (MINT, "\nExecution"),
     (
         INK,
-        "v   Validate\nr   Run or stop\nEnter   Inspect result and logs\nTab   Change node while inspecting\nu   Runs & recovery",
+        "a b   Decision · If or model\na l   Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nTab   Change node while inspecting\nu   Runs & recovery",
     ),
     (MINT, "\nRecovery"),
     (

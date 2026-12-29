@@ -502,6 +502,8 @@ def wire_variables(binary, root):
         ui.tap("Keys")
         ui.find("Keyboard shortcuts")
         ui.send(b"\t")
+        ui.find("Decisions & loops")
+        ui.send(b"\t")
         ui.find("One wire into a shell")
         ui.tap("Back")
         for key in b"as\ree":
@@ -635,6 +637,9 @@ def native_nodes(binary, root):
         ui.find("Text, JSON & files")
         ui.tap("Keys", last=True)
         ui.find("Keyboard shortcuts")
+        ui.tap("Flow", last=True)
+        ui.find("Decisions & loops")
+        ui.tap("Down", last=True)
         ui.tap("I/O", last=True)
         ui.find("Inputs & outputs")
         ui.tap("Back")

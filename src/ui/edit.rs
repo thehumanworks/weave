@@ -162,6 +162,7 @@ impl Action {
             Key::Char('t') => ToggleRenderer,
             Key::Char(' ') => Menu,
             Key::Char('?') => Help(Guide::Wires),
+            Key::Char('H') => Help(Guide::Flow),
             Key::Char('q') => Quit,
             _ => return None,
         })
@@ -680,6 +681,7 @@ impl Editor {
             "OpenAI API key",
             Credential(credential::Credential::Menu),
         );
+        m.add('H', "Decisions & loops", Help(Guide::Flow));
         m.add('z', "Undo", Undo);
         m.add('y', "Redo", Redo);
         m.add('v', "Validate", Validate);

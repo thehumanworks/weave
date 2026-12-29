@@ -320,7 +320,7 @@ impl Editor {
                 }
             }
             Mode::Help(guide) if matches!(key, Key::Tab | Key::BackTab) => {
-                let next = guide.others()[usize::from(key == Key::BackTab)];
+                let next = guide.turn(key == Key::BackTab);
                 self.action(Action::Help(next), view)?;
             }
             Mode::Inspect | Mode::Help(_) | Mode::Review(_) => match key {
