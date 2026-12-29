@@ -236,3 +236,32 @@ fn malformed_enum_representations_never_execute() {
         assert!(!dir.path().join("alarm").exists());
     }
 }
+
+// Darwin can briefly expose a new pipe between pipe(2) and fcntl(2).
+// An inherited writer has previously left a concurrent reviewer waiting on EOF.
+#[cfg(target_os = "macos")]
+#[test]
+fn sibling_pipes_do_not_survive_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        for fd in /dev/fd/*; do
+            case "$fd" in /dev/fd/[012]) continue ;; esac
+            if test -p "$fd"; then echo "inherited $fd" >&2; exit 17; fi
+        done
+    "#;
+    let nodes: Vec<_> = (0..128)
+        .map(|i| shell(&format!("job_{i}"), script, json!({})))
+        .collect();
+    let graph = json!({"version":1,"nodes":nodes,"edges":[]});
+    fs::write(dir.path().join("many.json"), graph.to_string()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_weave"))
+        .current_dir(dir.path())
+        .args(["run", "many.json", "-j", "32"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

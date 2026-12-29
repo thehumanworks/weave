@@ -206,3 +206,19 @@ fn cancels_and_reaps_the_leader_and_stops_descendants_holding_pipes() {
     std::thread::sleep(Duration::from_secs(1));
     assert!(!marker.exists());
 }
+
+#[test]
+fn successful_command_does_not_leave_background_work_in_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("late");
+    let result = run(
+        shell(r#"(sleep 0.15; touch "$1") </dev/null >/dev/null 2>&1 & printf done"#).arg(&marker),
+        b"",
+        TIMEOUT,
+        &AtomicBool::new(false),
+        |_, _| {},
+    );
+    assert_eq!(result.stdout.unwrap(), "done");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!marker.exists());
+}

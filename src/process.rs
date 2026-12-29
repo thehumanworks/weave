@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -64,9 +65,11 @@ struct Group {
 
 impl Group {
     fn reap(&mut self, abort: bool) -> io::Result<ExitStatus> {
+        // No background jobs from this step should survive it, even if they
+        // closed their pipes. A command must wait for work it wants to keep.
+        // SAFETY: The unreaped leader pins this PGID, including on callback panic.
+        unsafe { libc::killpg(self.child.id() as _, libc::SIGKILL) };
         if abort {
-            // SAFETY: The unreaped leader pins this PGID, including on callback panic.
-            unsafe { libc::killpg(self.child.id() as _, libc::SIGKILL) };
             // The command itself may have joined a different process group.
             let _ = self.child.kill();
         }
@@ -92,22 +95,26 @@ fn execute(
     mut on_chunk: impl FnMut(Stream, &[u8]),
     tail: &mut VecDeque<u8>,
 ) -> Result<String> {
-    let start = Instant::now();
-    let remaining = |complete: bool| {
+    // On Darwin a pipe and its close-on-exec flag are set by separate
+    // syscalls. A concurrent spawn can inherit a sibling's writer and
+    // prevent EOF. Only creation is serialized. Children run in parallel.
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let start;
+    let child = {
+        let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        let left = timeout.saturating_sub(start.elapsed());
-        ensure!(complete || !left.is_zero(), "timed out after {timeout:?}");
-        Ok(left)
-    };
-    remaining(false)?;
-    let mut group = Group {
-        child: command
+        ensure!(!timeout.is_zero(), "timed out after {timeout:?}");
+        start = Instant::now();
+        command
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("starting command")?,
+            .context("starting command")?
+    };
+    let mut group = Group {
+        child,
         reaped: false,
     };
     let child = &mut group.child;
@@ -128,9 +135,11 @@ fn execute(
         if exited.is_none() {
             exited = observe_exit(pid)?;
         }
-        // A final wait may have crossed the deadline after the child exited.
+        // Publication requires observing the exit and EOF before the deadline.
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        let left = timeout.saturating_sub(start.elapsed());
+        ensure!(!left.is_zero(), "timed out after {timeout:?}");
         let drained = pipes[1].fd < 0 && pipes[2].fd < 0;
-        let left = remaining(drained && exited.is_some())?;
         if let Some((when, ok)) = exited
             && (drained || when.elapsed() >= DRAIN_GRACE)
         {
