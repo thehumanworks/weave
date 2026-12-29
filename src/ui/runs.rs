@@ -17,6 +17,7 @@ pub(super) struct Review {
 pub(super) enum Decision {
     Execute(Op, Box<Preview>),
     Resolve(String, Check),
+    Delete,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,14 +28,18 @@ pub(super) enum Check {
 }
 
 impl Editor {
-    pub(super) fn runs(&mut self) -> Result<()> {
+    pub(super) fn runs(&mut self, all: bool) -> Result<()> {
         ensure!(!self.live.running(), "Stop the run first");
-        let mut menu = Menu::new("Saved runs · newest");
+        let mut menu = Menu::new(if all {
+            "All runs · newest"
+        } else {
+            "Saved runs · newest"
+        });
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        for run in recovery::list(Some(self.doc.path()))? {
+        for run in recovery::list((!all).then_some(self.doc.path()))? {
             let secs = now.saturating_sub(run.created).max(0);
             let age = match secs {
                 0..60 => format!("{secs}s"),
@@ -46,11 +51,23 @@ impl Editor {
             let short = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
             menu.add(
                 ' ',
-                format!("{} · {age} ago · {short}", run.status.label()),
+                if all {
+                    format!(
+                        "{} · {} · {id}",
+                        browser::label(Path::new(run.source.file_name().unwrap_or_default())),
+                        run.status.label()
+                    )
+                } else {
+                    format!("{} · {age} ago · {short}", run.status.label())
+                },
                 Action::OpenRun(run.run_id),
             );
         }
-        ensure!(!menu.items.is_empty(), "No saved runs");
+        if !all {
+            menu.add('a', "All runs", Action::AllRuns);
+        } else {
+            ensure!(!menu.items.is_empty(), "No saved runs");
+        }
         self.menu(menu);
         Ok(())
     }
@@ -58,6 +75,13 @@ impl Editor {
     pub(super) fn open_run(&mut self, id: &str) -> Result<()> {
         let saved = recovery::show(id)?;
         let status = saved.info.status;
+        let details = format!(
+            "Run {id}\n{} · revision {}\nWorkflow\n{}\nDirectory\n{}",
+            status.label(),
+            saved.info.revision,
+            browser::label(&saved.info.source),
+            browser::label(&saved.info.cwd)
+        );
         let mismatch = if self.graph().validate().ok().as_ref() != Some(&saved.plan) {
             Some("Workflow changed")
         } else if saved.info.check_directory().is_err() {
@@ -67,8 +91,7 @@ impl Editor {
         };
         if let Some(title) = mismatch {
             self.review(title, format!(
-                "Read only. Restore the same workflow and directory to recover here.\n\nRun {id}\n{} · revision {}\n{}\n\nInspect results\nweave show {id}\n\nView saved workflow\nweave show {id} --workflow",
-                status.label(), saved.info.revision, saved.info.cwd.display()), None);
+                "Read only. Restore the same workflow and directory to recover here.\n\n{details}\n\nInspect results\nweave show {id}\n\nView saved workflow\nweave show {id} --workflow"), None);
             return Ok(());
         }
 
@@ -125,11 +148,12 @@ impl Editor {
             }
             menu.add('f', "Fresh run", Action::Plan(Op::Fresh));
         }
+        menu.add('p', "Source & run ID", Action::RunSource(details));
         self.menu(menu);
         Ok(())
     }
 
-    fn review(&mut self, title: &'static str, body: String, decision: Option<Decision>) {
+    pub(super) fn review(&mut self, title: &'static str, body: String, decision: Option<Decision>) {
         self.mode = Mode::Review(Review {
             title,
             body,
@@ -138,7 +162,17 @@ impl Editor {
         self.scroll = 0;
     }
 
+    fn check_current_path(&self, op: &Op) -> Result<()> {
+        // Recovery separately guards the original source. After a rename,
+        // a native output could point at the open workflow instead.
+        if !matches!(op, Op::Rollback) {
+            self.graph().validate()?.check_at(Some(self.doc.path()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn review_plan(&mut self, op: Op) -> Result<()> {
+        self.check_current_path(&op)?;
         let plan = recovery::preview(&self.live.run_id, Some(self.live.revision), &op)?;
         let title = match &op {
             Op::Retry(None) => "Retry unfinished",
@@ -200,8 +234,8 @@ impl Editor {
         writeln!(
             body,
             "\nWorkflow\n{}\nWorking directory\n{}",
-            plan.source.display(),
-            plan.cwd.display()
+            browser::label(&plan.source),
+            browser::label(&plan.cwd)
         )?;
         self.review(title, body, Some(Decision::Execute(op, Box::new(plan))));
         Ok(())
@@ -254,7 +288,9 @@ impl Editor {
     pub(super) fn confirm(&mut self) -> Result<()> {
         if let Mode::Review(review) = &self.mode {
             match &review.decision {
+                Some(Decision::Delete) => self.delete_workflow()?,
                 Some(Decision::Execute(op, plan)) => {
+                    self.check_current_path(op)?;
                     self.live.recover(plan, op.clone(), self.jobs)?;
                     self.escape();
                 }

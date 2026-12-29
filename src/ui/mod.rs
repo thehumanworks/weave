@@ -1,5 +1,6 @@
 //! The editor operates on the same document that the CLI reads. A preview
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
+mod browser;
 mod control;
 mod edit;
 mod grid;
@@ -271,9 +272,10 @@ impl Editor {
         }
         if let Event::Paste(text) = event {
             match &mut self.mode {
-                Mode::Edit(Field::Text | Field::FilePath | Field::ResultPath, input) => {
-                    input.insert(&text)
-                }
+                Mode::Edit(
+                    Field::Text | Field::FilePath | Field::ResultPath | Field::Workflow(_),
+                    input,
+                ) => input.insert(&text),
                 Mode::Edit(_, input) => input.paste(&text),
                 _ => (),
             }
@@ -573,6 +575,9 @@ fn arrow(key: Key) -> Option<Point> {
 pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Result<()> {
     let mut editor = Editor::open(path, jobs)?;
     let mut term = Terminal::open(!text)?;
+    if editor.doc.is_published() {
+        editor.after_commit(Ok(()), weave::recent::record(editor.doc.path(), None));
+    }
     let mut pixels = Pixels::default();
     let mut last: Option<Grid> = None;
     let mut size = Size {

@@ -1,0 +1,341 @@
+//! Browser actions carry exact paths. Labels are only for display. A switch
+//! never replaces the editor until a complete, checked destination is ready.
+use super::*;
+use std::{fs, path::PathBuf};
+use weave::recent;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathField {
+    Open,
+    New,
+    Duplicate,
+    Rename,
+    SaveAs,
+}
+
+impl PathField {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Open => "Open file or folder",
+            Self::New => "New workflow",
+            Self::Duplicate => "Duplicate draft",
+            Self::Rename => "Rename file",
+            Self::SaveAs => "Save a copy · new path",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Destination {
+    Open(PathBuf),
+    Recent(PathBuf),
+    New(PathBuf),
+    Reload,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum File {
+    Home,
+    Browse(PathBuf),
+    Recent,
+    Forget(PathBuf),
+    Switch(Destination),
+    SaveThen(Destination),
+    DiscardThen(Destination),
+    Delete,
+    Scroll(Key),
+}
+
+fn field(kind: PathField) -> Action {
+    Action::Field(Field::Workflow(kind))
+}
+
+// Preserve valid Unicode and expose control characters, backslashes and
+// non-UTF8 bytes. Never use a lossy rendering to perform an operation.
+pub(super) fn label(path: &Path) -> String {
+    let quoted = format!("{path:?}");
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
+impl Editor {
+    fn files(&mut self) {
+        let mut menu = Menu::new(format!("Files · {}", label(self.doc.path())));
+        menu.add('n', "New", field(PathField::New));
+        menu.add(
+            'o',
+            "Open",
+            Action::File(File::Browse(
+                self.doc.path().parent().unwrap_or(Path::new("")).into(),
+            )),
+        );
+        menu.add('r', "Recent", Action::File(File::Recent));
+        menu.add('c', "Duplicate", field(PathField::Duplicate));
+        if self.doc.is_published() {
+            menu.add('m', "Rename", field(PathField::Rename));
+            menu.add('d', "Delete", Action::File(File::Delete));
+        }
+        self.menu(menu);
+    }
+
+    fn browse(&mut self, dir: &Path) -> Result<()> {
+        let dir = std::path::absolute(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        })?;
+        let mut menu = Menu::new(format!("Open · {}", label(&dir)));
+        menu.add('p', "Enter path", field(PathField::Open));
+        menu.add('r', "Recent", Action::File(File::Recent));
+        if let Some(parent) = dir.parent() {
+            menu.add('u', ".. Parent", Action::File(File::Browse(parent.into())));
+        }
+        // Keep path entry available even if the current folder disappeared.
+        self.menu(menu);
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() || kind.is_file() {
+                entries.push((kind.is_file(), entry.path()));
+            }
+        }
+        entries.sort_unstable();
+        let Mode::Menu(menu) = &mut self.mode else {
+            unreachable!()
+        };
+        for (regular, path) in entries {
+            let name = label(Path::new(path.file_name().unwrap()));
+            if regular {
+                menu.add(
+                    ' ',
+                    name,
+                    Action::File(File::Switch(Destination::Open(path))),
+                );
+            } else {
+                menu.add(' ', format!("{name}/"), Action::File(File::Browse(path)));
+            }
+        }
+        Ok(())
+    }
+
+    fn recents(&mut self) -> Result<()> {
+        let mut menu = Menu::new("Recent");
+        for path in recent::list()? {
+            menu.add(
+                ' ',
+                label(&path),
+                Action::File(File::Switch(Destination::Recent(path))),
+            );
+        }
+        if menu.items.is_empty() {
+            menu.add('b', "No recent files", Action::File(File::Home));
+        }
+        self.menu(menu);
+        Ok(())
+    }
+
+    pub(super) fn file_action(&mut self, file: File, view: View) -> Result<()> {
+        ensure!(!self.live.running(), "Stop the run first");
+        match file {
+            File::Home => self.files(),
+            File::Browse(dir) => self.browse(&dir)?,
+            File::Recent => self.recents()?,
+            File::Forget(path) => {
+                recent::remove(&path)?;
+                self.recents()?;
+            }
+            File::Scroll(key) => {
+                if let Mode::Edit(Field::Workflow(_), input) = &mut self.mode {
+                    input.key(key, view.field_width());
+                }
+            }
+            File::Switch(to) if self.dirty() => {
+                let mut menu = Menu::new("Unsaved edits");
+                menu.add('b', "Back", Action::Back);
+                menu.add(
+                    's',
+                    "Save & continue",
+                    Action::File(File::SaveThen(to.clone())),
+                );
+                menu.add(
+                    'd',
+                    "Discard & continue",
+                    Action::File(File::DiscardThen(to)),
+                );
+                self.menu(menu);
+            }
+            File::SaveThen(to) => {
+                self.save_workflow()?;
+                self.switch(to, view)?;
+            }
+            File::Switch(to) | File::DiscardThen(to) => self.switch(to, view)?,
+            File::Delete => {
+                ensure!(self.doc.is_published(), "Save the file first");
+                let title = if self.dirty() {
+                    "Delete + lose edits?"
+                } else {
+                    "Delete workflow?"
+                };
+                let path = std::path::absolute(self.doc.path())?;
+                self.review(
+                    title,
+                    format!("{}\n\nCannot undo.", label(&path)),
+                    Some(runs::Decision::Delete),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn path_input(&self, kind: PathField) -> Result<String> {
+        ensure!(!self.live.running(), "Stop the run first");
+        let base = match kind {
+            PathField::Open | PathField::SaveAs => return Ok(String::new()),
+            PathField::Duplicate => "copy",
+            PathField::Rename => "renamed",
+            PathField::New => "workflow",
+        };
+        for i in 1..=10000 {
+            let name = if i == 1 {
+                format!("{base}.json")
+            } else {
+                format!("{base}-{i}.json")
+            };
+            let path = self.doc.path().with_file_name(name);
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(path.to_str().unwrap_or_default().to_owned());
+                }
+                Ok(_) => (),
+                Err(_) => break,
+            }
+        }
+        Ok(String::new())
+    }
+
+    pub(super) fn apply_path(&mut self, kind: PathField, path: PathBuf, view: View) -> Result<()> {
+        ensure!(!self.live.running(), "Stop the run first");
+        ensure!(!path.as_os_str().is_empty(), "Enter a file name");
+        match kind {
+            PathField::Open if path.is_dir() => self.browse(&path),
+            PathField::Open => self.file_action(File::Switch(Destination::Open(path)), view),
+            PathField::New => self.file_action(File::Switch(Destination::New(path)), view),
+            PathField::Duplicate | PathField::SaveAs => {
+                let mut copy = Document::create(&path, self.graph().clone());
+                let result = copy.save();
+                if !copy.is_published() {
+                    return result;
+                }
+                self.doc = copy;
+                self.saved = self.current.clone();
+                self.live = Live::default();
+                self.escape();
+                self.published("Saved", None, result);
+                Ok(())
+            }
+            PathField::Rename => {
+                let old = self.doc.path().to_owned();
+                let result = self.doc.rename_to(&path);
+                if self.doc.path() == old {
+                    return result;
+                }
+                self.live = Live::default();
+                self.escape();
+                self.published("Renamed", Some(&old), result);
+                Ok(())
+            }
+        }
+    }
+
+    fn switch(&mut self, to: Destination, view: View) -> Result<()> {
+        let (mut next, verb) = match &to {
+            Destination::New(path) => {
+                let doc = Document::create(path, Workflow::default());
+                (Self::load(doc, self.jobs)?, "Created")
+            }
+            Destination::Open(path) | Destination::Recent(path) => {
+                let loaded = Document::open(path).and_then(|doc| Self::load(doc, self.jobs));
+                if loaded.is_err() && matches!(to, Destination::Recent(_)) {
+                    let mut menu = Menu::new("Could not open");
+                    menu.add('b', "Back", Action::Back);
+                    menu.add(
+                        'x',
+                        format!("Forget {}", label(path)),
+                        Action::File(File::Forget(path.clone())),
+                    );
+                    self.menu(menu);
+                }
+                (loaded?, "Opened")
+            }
+            Destination::Reload => {
+                let mut fresh = Self::load(Document::open(self.doc.path())?, self.jobs)?;
+                fresh.selected = self
+                    .selected()
+                    .ok()
+                    .and_then(|n| {
+                        fresh
+                            .graph()
+                            .nodes
+                            .iter()
+                            .position(|other| n.id == other.id)
+                    })
+                    .unwrap_or(0);
+                (fresh, "Reloaded")
+            }
+        };
+        let result = if matches!(to, Destination::New(_)) {
+            let result = next.doc.save();
+            if !next.doc.is_published() {
+                return result;
+            }
+            result
+        } else {
+            Ok(())
+        };
+        next.renderer = self.renderer;
+        next.fit(view);
+        *self = next;
+        self.published(verb, None, result);
+        Ok(())
+    }
+
+    pub(super) fn delete_workflow(&mut self) -> Result<()> {
+        ensure!(!self.live.running(), "Stop the run first");
+        let path = self.doc.path().to_owned();
+        let mut fresh = Self::load(Document::create(&path, Workflow::default()), self.jobs)?;
+        fresh.renderer = self.renderer;
+        self.files();
+        let result = self.doc.delete();
+        if self.doc.is_published() {
+            return result;
+        }
+        *self = fresh;
+        self.files();
+        self.notice("Deleted");
+        self.after_commit(result, recent::remove(&path));
+        Ok(())
+    }
+
+    pub(super) fn save_workflow(&mut self) -> Result<()> {
+        self.doc.save()?;
+        self.saved = self.current.clone();
+        self.escape();
+        self.published("Saved", None, Ok(()));
+        Ok(())
+    }
+
+    fn published(&mut self, verb: &str, previous: Option<&Path>, result: Result<()>) {
+        self.notice(format!("{verb} {}", label(self.doc.path())));
+        self.after_commit(result, recent::record(self.doc.path(), previous));
+    }
+
+    pub(super) fn after_commit(&mut self, result: Result<()>, cache: Result<()>) {
+        if let Err(err) = result {
+            self.notice(format!("Sync failed · {err:#}"));
+            self.error = true;
+        } else if let Err(err) = cache {
+            self.notice(format!("Recent unavailable · {err:#}"));
+            self.error = true;
+        }
+    }
+}

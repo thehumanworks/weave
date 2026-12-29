@@ -149,6 +149,13 @@ impl View {
                 ("Vars", Variables),
                 ("Apply", Apply),
             ],
+            Mode::Edit(edit::Field::Workflow(_), _) => vec![
+                ("Back", Back),
+                ("Up", File(browser::File::Scroll(Key::Up))),
+                ("Down", File(browser::File::Scroll(Key::Down))),
+                ("Clr", Clear),
+                ("Apply", Apply),
+            ],
             Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
             Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
             Mode::Wire { .. } => vec![("Cancel", Back), ("Targets", Targets)],
@@ -156,7 +163,14 @@ impl View {
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
                 ("Down", Scroll(self.page() as isize)),
-                ("Apply", Confirm),
+                (
+                    if matches!(r.decision, Some(runs::Decision::Delete)) {
+                        "Delete"
+                    } else {
+                        "Apply"
+                    },
+                    Confirm,
+                ),
             ],
             Mode::Help(guide) => {
                 let [first, second] = guide.others();
@@ -354,6 +368,9 @@ impl Editor {
                     }
                 }
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
+                Mode::Review(r) if matches!(r.decision, Some(runs::Decision::Delete)) => {
+                    "y delete · Esc back".into()
+                }
                 Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
                 Mode::Help(_) => "↑↓ scroll · Tab page".into(),
                 Mode::Inspect | Mode::Review(_) => "↑↓ scroll · Esc back".into(),

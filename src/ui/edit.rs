@@ -33,7 +33,7 @@ pub(super) enum Field {
     Preset,
     Package(BTreeSet<String>),
     Jump,
-    SaveAs,
+    Workflow(browser::PathField),
 }
 
 impl Field {
@@ -62,7 +62,7 @@ impl Field {
             Self::Package(_) => "Name this reusable subgraph",
             Self::Preset => "Name this reusable preset",
             Self::Jump => "Jump to node number",
-            Self::SaveAs => "Save a copy · new path",
+            Self::Workflow(kind) => kind.title(),
         }
     }
 }
@@ -123,7 +123,9 @@ pub(super) enum Action {
     Stop,
     Validate,
     Reload,
-    Read,
+    File(browser::File),
+    AllRuns,
+    RunSource(String),
     Quit,
     Discard,
 }
@@ -132,6 +134,7 @@ impl Action {
     pub fn shortcut(key: Key) -> Option<Self> {
         use Action::*;
         Some(match key {
+            Key::Char('b') => File(browser::File::Home),
             Key::Char('a' | '+') => Add,
             Key::Char('n') => Nodes,
             Key::Char('w') => Wire,
@@ -459,7 +462,13 @@ impl Editor {
                     input.key(Key::Ctrl('u'), 1);
                 }
             }
-            Apply => self.apply(view)?,
+            Apply => {
+                if let Mode::Edit(edit::Field::Workflow(kind), input) = &self.mode {
+                    self.apply_path(*kind, input.value().into(), view)?;
+                } else {
+                    self.apply(view)?;
+                }
+            }
             Format => {
                 let current = self.draft.outputs[&self.selected()?.id];
                 let mut m = edit::Menu::new("Format");
@@ -562,10 +571,7 @@ impl Editor {
                 self.fit(view);
             }
             Save | SaveQuit => {
-                self.doc.save()?;
-                self.saved = self.current.clone();
-                self.escape();
-                self.notice(format!("Saved {}", self.doc.path().display()));
+                self.save_workflow()?;
                 self.quit = matches!(action, SaveQuit);
             }
             Validate => {
@@ -579,7 +585,9 @@ impl Editor {
                 self.live = Live::start(self.doc.path(), self.graph(), self.jobs)?;
                 self.escape();
             }
-            Runs => self.runs()?,
+            File(file) => self.file_action(file, view)?,
+            Runs | AllRuns => self.runs(matches!(action, AllRuns))?,
+            RunSource(details) => self.review("Saved workflow", details, None),
             OpenRun(id) => self.open_run(&id)?,
             Plan(op) => self.review_plan(op)?,
             Confirm => self.confirm()?,
@@ -611,25 +619,8 @@ impl Editor {
                     Renderer::TextOnly => anyhow::bail!("Kitty graphics unavailable"),
                 };
             }
-            Reload if !self.dirty() => self.action(Read, view)?,
             Reload => {
-                let mut m = edit::Menu::new("Discard edits and reload?");
-                m.add('b', "Back", Back);
-                m.add('o', "Reload from disk", Read);
-                self.menu(m);
-            }
-            Read => {
-                ensure!(!self.live.running(), "Stop the run before reloading");
-                let mut fresh = Self::load(Document::open(self.doc.path())?, self.jobs)?;
-                fresh.renderer = self.renderer;
-                fresh.selected = self
-                    .selected()
-                    .ok()
-                    .and_then(|current| fresh.graph().nodes.iter().position(|n| n.id == current.id))
-                    .unwrap_or(0);
-                *self = fresh;
-                self.fit(view);
-                self.notice("Reloaded");
+                self.file_action(browser::File::Switch(browser::Destination::Reload), view)?
             }
             Quit if self.dirty() || self.live.running() => {
                 let mut m = edit::Menu::new(if self.live.running() {
@@ -662,6 +653,7 @@ impl Editor {
         let mut m = edit::Menu::new("Workflow");
         m.add('u', "Runs & recovery", Runs);
         m.add('?', "Help · I/O, data & keys", Help(Guide::Wires));
+        m.add('B', "Files", File(browser::File::Home));
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
@@ -691,7 +683,11 @@ impl Editor {
             m.add('t', "Switch text / Kitty", ToggleRenderer);
         }
         m.add('o', "Reload file", Reload);
-        m.add('c', "Save a copy", Field(edit::Field::SaveAs));
+        m.add(
+            'c',
+            "Save a copy",
+            Field(edit::Field::Workflow(browser::PathField::SaveAs)),
+        );
         m.add('q', "Quit", Quit);
         self.menu(m);
     }
@@ -1127,8 +1123,8 @@ impl Editor {
             let value = setting.value(self.selected()?)?;
             self.notice(setting.hint());
             value
-        } else if matches!(field, SaveAs) {
-            String::new()
+        } else if let Workflow(kind) = field {
+            self.path_input(kind)?
         } else {
             let node = self.selected()?;
             match (&node.task, &field) {
@@ -1197,22 +1193,6 @@ impl Editor {
             return Ok(());
         }
         let mut next = self.graph().clone();
-        if matches!(field, SaveAs) {
-            ensure!(!value.trim().is_empty(), "Enter a file name");
-            let mut copy = Document::create(Path::new(value), next);
-            ensure!(!self.live.running(), "Stop before saving a copy");
-            let result = copy.save();
-            if !copy.is_published() {
-                return result;
-            }
-            self.live = Live::default();
-            self.doc = copy;
-            self.saved = self.current.clone();
-            self.escape();
-            result.map_err(|err| anyhow::anyhow!("Published · s to sync · {err:#}"))?;
-            self.notice(format!("Saved {}", self.doc.path().display()));
-            return Ok(());
-        }
         if matches!(field, Preset | Package(_)) {
             identifier(value)?;
             ensure!(
