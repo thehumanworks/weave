@@ -421,82 +421,129 @@ proptest::proptest! {
         budget in 1u32..=14,
         exit in 0u8..3,
     ) {
-        let cap=script.len() as u32;
-        let plan=iteration(cap,budget);
-        let mut run=Run::new(&plan,2);
-        native(&mut run,"seed");
-        native(&mut run,"context");
-        let mut previous=serde_json::json!({"seed":true});
-        for (index,(reverse,fail,restart)) in script.into_iter().enumerate() {
-            let round=index as u32 + 1;
-            let id=|base:&str| format!("{base}/@{round}");
-            native(&mut run,&id("loop"));
-            let generate=step(&run,&id("generate"));
-            if round>budget {
-                assert!(matches!(run.dispatch(generate),Dispatch::Limited(_)));
-                assert_eq!(run.records[generate].attempt,0);
-                break;
-            }
-            assert!(run.start(generate));
-            let raw=run.inputs(generate);
-            assert_eq!(serde_json::from_str::<serde_json::Value>(raw["previous"].text().unwrap()).unwrap(),previous);
-            let draft=format!("draft-{round}");
-            finish(&mut run,generate,&draft,false);
-            let mut reviewers=[launch(&mut run,&id("left")),launch(&mut run,&id("right"))];
-            if reverse { reviewers.reverse(); }
-            let join=step(&run,&id("join"));
-            for (j,i) in reviewers.into_iter().enumerate() {
-                assert!(!run.start(join));
-                assert_eq!(run.inputs(i)["in"].text(),Some(draft.as_str()));
-                let value=format!("{}:1",plan.steps[i].id);
-                finish(&mut run,i,&value,j+1==fail as usize);
-            }
-            if fail!=0 {
-                assert!(matches!(run.records[join].state,State::Blocked{..}));
-                let i=reviewers[fail as usize-1];
-                let other=reviewers[2-fail as usize];
-                let sibling=run.records[other].clone();
-                run.retry(Some(&plan.steps[i].id)).unwrap();
-                assert!(run.start(i));
-                assert_eq!(run.inputs(i)["in"].text(),Some(draft.as_str()));
-                finish(&mut run,i,&format!("{}:2",plan.steps[i].id),false);
-                assert_eq!(run.records[other],sibling);
-            }
-            native(&mut run,&id("join"));
-            let expected = |name:&str| {
-                let i=step(&run,&id(name));
-                let retried=fail!=0 && i==reviewers[fail as usize-1];
-                format!("{}:{}",id(name),if retried {2}else{1})
-            };
-            previous=json!({"left":expected("left"),"right":expected("right")});
-            let d=launch(&mut run,&id("decide"));
-            let inputs=run.inputs(d);
-            let input=inputs["in"].text().unwrap();
-            assert_eq!(serde_json::from_str::<serde_json::Value>(input).unwrap(),previous);
-            // Run real evidence validation so replay is covered as well.
-            let reply=json!({"model":"gpt-6-luna","answers":[
-                {"name":"again","type":"predicate","probability":if round<cap||exit==2 {1}else{0}},
-                {"name":"publish","type":"predicate","probability":if round==cap&&exit==1 {1}else{0}}
-            ]});
-            let Primitive::Decision(config)=&plan.steps[d].task else{unreachable!()};
-            let trace=decision::evidence(config,input,&reply.to_string()).unwrap();
-            run.complete(d,Outcome{stdout:Ok(inputs["in"].clone()),stderr:String::new()},Some(trace),0,false);
-            if restart {
-                let data=serde_json::to_vec(&run.records).unwrap();
-                run=Run::restore(&plan,2,serde_json::from_slice(&data).unwrap());
-                run.check_evidence().unwrap();
-            }
-        }
-        let publish=step(&run,"publish");
-        if budget>=cap && exit==1 {
-            native(&mut run,"publish");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(run.records[publish].state.output().unwrap()).unwrap(),previous);
-        } else {
-            assert!(!run.start(publish));
-            assert_eq!(run.records[publish].attempt,0);
-        }
-        run.check_evidence().unwrap();
-        assert!(!run.records.iter().any(|r|matches!(r.state,State::Pending|State::Running)));
-        assert_eq!(Report::from_records(&plan,run.records).success, budget>=cap && exit!=2);
+        run_schedule(script,budget,exit);
     }
+}
+
+fn check_parallel_reviews(
+    run: &mut Run<'_>,
+    round: u32,
+    draft: &str,
+    reverse: bool,
+    fail: u8,
+) -> serde_json::Value {
+    let plan = run.plan;
+    let id = |base: &str| format!("{base}/@{round}");
+    let mut reviewers = [launch(run, &id("left")), launch(run, &id("right"))];
+    if reverse {
+        reviewers.reverse();
+    }
+    let join = step(run, &id("join"));
+    for (j, i) in reviewers.into_iter().enumerate() {
+        assert!(!run.start(join));
+        assert_eq!(run.inputs(i)["in"].text(), Some(draft));
+        let value = format!("{}:1", plan.steps[i].id);
+        finish(run, i, &value, j + 1 == fail as usize);
+    }
+    if fail != 0 {
+        assert!(matches!(run.records[join].state, State::Blocked { .. }));
+        let i = reviewers[fail as usize - 1];
+        let other = reviewers[2 - fail as usize];
+        let sibling = run.records[other].clone();
+        run.retry(Some(&plan.steps[i].id)).unwrap();
+        assert!(run.start(i));
+        assert_eq!(run.inputs(i)["in"].text(), Some(draft));
+        finish(run, i, &format!("{}:2", plan.steps[i].id), false);
+        assert_eq!(run.records[other], sibling);
+    }
+    native(run, &id("join"));
+    let expected = |name: &str| {
+        let i = step(run, &id(name));
+        let retried = fail != 0 && i == reviewers[fail as usize - 1];
+        format!("{}:{}", id(name), if retried { 2 } else { 1 })
+    };
+    json!({"left":expected("left"),"right":expected("right")})
+}
+
+fn run_schedule(script: Vec<(bool, u8, bool)>, budget: u32, exit: u8) {
+    let cap = script.len() as u32;
+    let plan = iteration(cap, budget);
+    let mut run = Run::new(&plan, 2);
+    native(&mut run, "seed");
+    native(&mut run, "context");
+    let mut previous = serde_json::json!({"seed":true});
+    for (index, (reverse, fail, restart)) in script.into_iter().enumerate() {
+        let round = index as u32 + 1;
+        let id = |base: &str| format!("{base}/@{round}");
+        native(&mut run, &id("loop"));
+        let generate = step(&run, &id("generate"));
+        if round > budget {
+            assert!(matches!(run.dispatch(generate), Dispatch::Limited(_)));
+            assert_eq!(run.records[generate].attempt, 0);
+            break;
+        }
+        assert!(run.start(generate));
+        let raw = run.inputs(generate);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(raw["previous"].text().unwrap()).unwrap(),
+            previous
+        );
+        let draft = format!("draft-{round}");
+        finish(&mut run, generate, &draft, false);
+
+        previous = check_parallel_reviews(&mut run, round, &draft, reverse, fail);
+        let d = launch(&mut run, &id("decide"));
+        let inputs = run.inputs(d);
+        let input = inputs["in"].text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(input).unwrap(),
+            previous
+        );
+        // Run real evidence validation so replay is covered as well.
+        let reply = json!({"model":"gpt-6-luna","answers":[
+            {"name":"again","type":"predicate","probability":if round<cap||exit==2 {1}else{0}},
+            {"name":"publish","type":"predicate","probability":if round==cap&&exit==1 {1}else{0}}
+        ]});
+        let Primitive::Decision(config) = &plan.steps[d].task else {
+            unreachable!()
+        };
+        let trace = decision::evidence(config, input, &reply.to_string()).unwrap();
+        run.complete(
+            d,
+            Outcome {
+                stdout: Ok(inputs["in"].clone()),
+                stderr: String::new(),
+            },
+            Some(trace),
+            0,
+            false,
+        );
+        if restart {
+            let data = serde_json::to_vec(&run.records).unwrap();
+            run = Run::restore(&plan, 2, serde_json::from_slice(&data).unwrap());
+            run.check_evidence().unwrap();
+        }
+    }
+    let publish = step(&run, "publish");
+    if budget >= cap && exit == 1 {
+        native(&mut run, "publish");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(run.records[publish].state.output().unwrap())
+                .unwrap(),
+            previous
+        );
+    } else {
+        assert!(!run.start(publish));
+        assert_eq!(run.records[publish].attempt, 0);
+    }
+    run.check_evidence().unwrap();
+    assert!(
+        !run.records
+            .iter()
+            .any(|r| matches!(r.state, State::Pending | State::Running))
+    );
+    assert_eq!(
+        Report::from_records(&plan, run.records).success,
+        budget >= cap && exit != 2
+    );
 }
