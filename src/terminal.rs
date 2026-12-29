@@ -120,6 +120,14 @@ impl Terminal {
         Ok(self.input.events.pop_front())
     }
 
+    /// Never wait or cross a key, press, or release to batch motion.
+    pub fn queued_drag(&mut self) -> Option<Event> {
+        match self.input.events.front()? {
+            Event::Mouse(Mouse::Drag, ..) => self.input.events.pop_front(),
+            _ => None,
+        }
+    }
+
     fn wait(&mut self, timeout: Duration, probing: bool) -> io::Result<()> {
         let start = Instant::now();
         let mut fd = libc::pollfd {

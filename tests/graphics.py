@@ -77,7 +77,16 @@ def test(binary, root):
         assert ui.image is None
         ui.send(b"\x1b")
         assert ui.image is not None
-        ui.drag((x + 1, y), (x + 3, y + 1))
+        ui.pointer(x + 1, y)
+        # Multiple SGR drags can arrive in a single read over SSH. Require
+        # the last preview without replaying every obsolete bitmap.
+        count = ui.commands
+        moves = [x + 1 + (i % 9) for i in range(72)]
+        burst = b"".join(f"\x1b[<32;{px + 1};{y + 1}M".encode() for px in moves)
+        ui.send(burst + f"\x1b[<32;{x + 4};{y + 2}M".encode())
+        ui.wait_for(lambda t: t.splitlines()[y + 1].find("diff         shell") == x + 2)
+        assert 0 < ui.commands - count < len(moves)
+        ui.pointer(x + 3, y + 1, "up")
         ui.send(b"s")
         moved = json.loads(graph.read_text())
         pos = original["nodes"][0]["position"]

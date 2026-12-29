@@ -553,7 +553,12 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
         }
         // Size changes may arrive during a blocking read. Discard any old
         // drag before interpreting a queued release against the new viewport.
-        if let Some(event) = pending.take() {
+        while let Some(event) = pending.take() {
+            // A PTY can deliver many motions in one packet. Apply each for
+            // gesture cancellation, but paint only the newest preview.
+            if matches!(event, Event::Mouse(Mouse::Drag, ..)) {
+                pending = term.queued_drag();
+            }
             if let Err(err) = editor.event(event, view) {
                 editor.notice(err.root_cause().to_string());
                 editor.error = true;
