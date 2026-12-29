@@ -1,6 +1,7 @@
 //! Validation is compilation. Only a complete check can produce an executable Plan.
 //! Packages become ordinary steps with qualified names and explicit dependencies.
 mod files;
+mod flow;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,18 +24,43 @@ pub struct Plan {
     pub(crate) outputs: BTreeMap<String, usize>,
 }
 
+/// All candidates of a binding are mutually exclusive. Only wires leaving
+/// a loop have multiple candidates, one per iteration in ascending order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Binding(pub Vec<Candidate>);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Candidate {
+    pub index: usize,
+    pub arm: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
     pub id: String,
     pub task: Primitive,
     pub template: Option<crate::template::Template>,
-    pub inputs: BTreeMap<String, usize>,
+    pub inputs: BTreeMap<String, Binding>,
+    pub max_steps: Option<u32>,
+    pub last_feedback: Option<String>,
+    pub may_skip: bool,
     // A subgraph starts as a unit. No internal root may run before *all*
     // its external inputs arrive, even if it consumes just a subset.
+    pub gates: Vec<Binding>,
     pub dependencies: BTreeSet<usize>,
 }
 
 impl Step {
+    /// Iterations share one launch budget, distinct from other instances of
+    /// the same preset. User identifiers cannot contain the '@' marker.
+    pub(crate) fn logical_id(&self) -> String {
+        self.id
+            .split('/')
+            .filter(|part| !part.starts_with('@'))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     pub(crate) fn needs_undo(&self) -> bool {
         self.task.is_process()
             || self.task.destination().is_some()
@@ -89,11 +115,28 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Source {
-    // Only absent while checking an uninstantiated definition.
-    step: Option<usize>,
+    // Empty only for a placeholder input while checking a package definition.
+    binding: Binding,
     ty: DataType,
+}
+
+impl Source {
+    fn placeholder(ty: DataType) -> Self {
+        Self {
+            binding: Binding(Vec::new()),
+            ty,
+        }
+    }
+
+    fn arm(&self, name: &str) -> Self {
+        let mut source = self.clone();
+        for candidate in &mut source.binding.0 {
+            candidate.arm = Some(name.to_owned());
+        }
+        source
+    }
 }
 
 type Sources = BTreeMap<String, Source>;
@@ -122,7 +165,7 @@ impl Workflow {
             steps: compiler.steps,
             outputs: outputs
                 .into_iter()
-                .map(|(id, source)| (id, source.step.unwrap()))
+                .map(|(id, source)| (id, source.binding.0.last().unwrap().index))
                 .collect(),
         })
     }
@@ -157,11 +200,11 @@ impl Workflow {
             let placeholder = def
                 .inputs()
                 .iter()
-                .map(|(k, &ty)| (k.clone(), Source { step: None, ty }))
+                .map(|(k, &ty)| (k.clone(), Source::placeholder(ty)))
                 .collect();
             let mut definition = compiler();
             definition
-                .instantiate(name, def, name, &placeholder, &BTreeSet::new())
+                .instantiate(name, def, name, &placeholder, &BTreeSet::new(), None)
                 .and_then(|_| definition.unique_destinations())
                 .with_context(|| format!("definition {name}"))?;
         }
@@ -225,146 +268,23 @@ fn check_instruction(text: &str, shell: bool) -> Result<()> {
 }
 
 impl Compiler<'_> {
-    fn scope(
-        &mut self,
-        nodes: &[Node],
-        edges: &[Edge],
-        prefix: &str,
-        external: &Sources,
-        gates: &BTreeSet<usize>,
-    ) -> Result<Sources> {
-        ensure!(nodes.len() <= MAX_STEPS, "more than {MAX_STEPS} nodes");
-        let mut remaining = BTreeMap::new();
-        let mut incoming = BTreeMap::new();
-        for n in nodes {
-            identifier(&n.id)?;
-            ensure!(n.id != "input", "the node name 'input' is reserved");
-            ensure!(
-                remaining.insert(n.id.as_str(), n).is_none(),
-                "duplicate node {}",
-                n.id
-            );
-            if let Some(pos) = n.position {
-                ensure!(
-                    [pos.x, pos.y]
-                        .iter()
-                        .all(|v| (-WORLD_LIMIT..=WORLD_LIMIT).contains(v)),
-                    "{} position is outside ±{WORLD_LIMIT}",
-                    n.id
-                );
-            }
-            let ports = self
-                .workflow
-                .inputs(&n.task)
-                .with_context(|| format!("{} uses an unknown definition", n.id))?;
-            check_ports(ports)?;
-            incoming.insert(n.id.as_str(), BTreeMap::new());
-        }
-
-        for edge in edges {
-            let (dest, port) = endpoint(&edge.to)?;
-            let target = remaining
-                .get(dest)
-                .with_context(|| format!("unknown destination {}", edge.to))?;
-            ensure!(
-                self.workflow
-                    .inputs(&target.task)
-                    .unwrap()
-                    .contains_key(port),
-                "unknown input {}",
-                edge.to
-            );
-            let (src, output) = endpoint(&edge.from)?;
-            if src == "input" {
-                ensure!(
-                    external.contains_key(output),
-                    "unknown package input {}",
-                    edge.from
-                );
-            } else {
-                ensure!(
-                    remaining.contains_key(src) && output == "out",
-                    "unknown output {}",
-                    edge.from
-                );
-            }
-            ensure!(
-                incoming
-                    .get_mut(dest)
-                    .unwrap()
-                    .insert(port, (src, output))
-                    .is_none(),
-                "multiple sources for {}",
-                edge.to
-            );
-        }
-
-        let mut done = Sources::new();
-        while !remaining.is_empty() {
-            // The bound on graph size keeps this simple scan small. Order is by
-            // stable ID, including when the JSON arrays have been reordered.
-            let Some((&id, _)) = remaining.iter().find(|(name, _)| {
-                incoming[**name]
-                    .values()
-                    .all(|(src, _)| *src == "input" || done.contains_key(*src))
-            }) else {
-                bail!(
-                    "dependency cycle involving {}",
-                    remaining.keys().copied().collect::<Vec<_>>().join(", ")
-                );
-            };
-            let node = remaining.remove(id).unwrap();
-            let mut bindings = Sources::new();
-            for (port, &want) in self.workflow.inputs(&node.task).unwrap() {
-                let Some(&(src, out)) = incoming[id].get(port.as_str()) else {
-                    ensure!(
-                        prefix.is_empty(),
-                        "unconnected package input {prefix}{id}.{port}"
-                    );
-                    self.missing.push(format!("{id}.{port}"));
-                    continue;
-                };
-                let source = if src == "input" {
-                    external[out]
-                } else {
-                    done[src]
-                };
-                ensure!(
-                    source.ty == want,
-                    "incompatible {src}.{out} ({:?}) → {id}.{port} ({want:?})",
-                    source.ty
-                );
-                bindings.insert(port.clone(), source);
-            }
-            let path = format!("{prefix}{id}");
-            let source = match &node.task {
-                Task::Primitive(p) => self.primitive(&path, p, &bindings, gates),
-                Task::Use { name } => self.instantiate(
-                    name,
-                    &self.workflow.definitions[name],
-                    &path,
-                    &bindings,
-                    gates,
-                ),
-            }
-            .with_context(|| format!("node {path}"))?;
-            done.insert(id.into(), source);
-        }
-        Ok(done)
-    }
-
     fn instantiate(
         &mut self,
         name: &str,
         def: &Definition,
         path: &str,
         bindings: &Sources,
-        gates: &BTreeSet<usize>,
+        gates: &BTreeSet<Binding>,
+        max_steps: Option<u32>,
     ) -> Result<Source> {
         let g = match def {
-            Definition::Preset(p) => return self.primitive(path, p, bindings, gates),
+            Definition::Preset(p) => return self.primitive(path, p, bindings, gates, max_steps),
             Definition::Graph(g) => g,
         };
+        ensure!(
+            max_steps.is_none(),
+            "set max_steps on individual nodes inside a package"
+        );
         ensure!(
             !self.stack.iter().any(|s| s == name),
             "recursive definition {name}"
@@ -372,20 +292,28 @@ impl Compiler<'_> {
         ensure!(self.stack.len() < 16, "package nesting exceeds 16");
         self.stack.push(name.into());
         let mut all = gates.clone();
-        all.extend(bindings.values().filter_map(|v| v.step));
+        all.extend(
+            bindings
+                .values()
+                .filter(|v| !v.binding.0.is_empty())
+                .map(|v| v.binding.clone()),
+        );
         let mut inputs = bindings.clone();
         // During a draft check, a missing outer binding is not a missing
         // internal edge. Preserve its declared type through nested scopes.
         for (key, &ty) in &g.inputs {
-            inputs
-                .entry(key.clone())
-                .or_insert(Source { step: None, ty });
+            inputs.entry(key.clone()).or_insert(Source::placeholder(ty));
         }
         let outputs = self.scope(&g.nodes, &g.edges, &format!("{path}/"), &inputs, &all)?;
         self.stack.pop();
         let (id, port) = endpoint(&g.output)?;
         ensure!(
-            port == "out" && outputs.contains_key(id),
+            port == "out"
+                && g.nodes.iter().any(|n| n.id == id
+                    && !matches!(
+                        self.workflow.primitive(&n.task),
+                        Some(Primitive::Decision(_))
+                    )),
             "unknown package output {}",
             g.output
         );
@@ -396,15 +324,32 @@ impl Compiler<'_> {
                 "unused package input {key}"
             );
         }
-        // In a finite DAG a unique sink depends on every vertex.
+        // The feedback edge alone cannot connect a repeated region to
+        // the package's sink. Check the forward DAG only.
+        let senders: BTreeSet<_> = g
+            .edges
+            .iter()
+            .filter(|edge| {
+                let (dest, port) = edge.to.split_once('.').unwrap();
+                port != "again"
+                    || !g.nodes.iter().any(|n| {
+                        n.id == dest
+                            && matches!(
+                                self.workflow.primitive(&n.task),
+                                Some(Primitive::Loop { .. })
+                            )
+                    })
+            })
+            .map(|edge| edge.from.split_once('.').unwrap().0)
+            .collect();
         for node in outputs.keys() {
             ensure!(
-                node == id || used.contains(format!("{node}.out").as_str()),
+                node == id || senders.contains(node.as_str()),
                 "{node} does not feed {}",
                 g.output
             );
         }
-        Ok(outputs[id])
+        Ok(outputs[id].clone())
     }
 
     // Instances of a writer preset can share a path in the editor until
@@ -421,8 +366,41 @@ impl Compiler<'_> {
         path: &str,
         p: &Primitive,
         bindings: &Sources,
-        gates: &BTreeSet<usize>,
+        gates: &BTreeSet<Binding>,
+        max_steps: Option<u32>,
     ) -> Result<Source> {
+        match p {
+            Primitive::Decision(decision) => {
+                decision.validate()?;
+                self.config_bytes += serde_json::to_vec(decision)?.len();
+                if let Decision::If { pointer } = decision
+                    && let Some(source) = bindings.get("in")
+                {
+                    self.check_pointer(&source.binding, pointer)?;
+                }
+            }
+            Primitive::Loop {
+                format,
+                max_iterations,
+            } => {
+                ensure!(!format.is_media(), "Loop requires text or JSON");
+                ensure!(
+                    (1..=MAX_STEPS as u32).contains(max_iterations),
+                    "max_iterations must be 1..{MAX_STEPS}"
+                );
+            }
+            Primitive::Join { inputs } => {
+                ensure!(
+                    inputs.values().all(|ty| !ty.is_media()),
+                    "Join requires text or JSON"
+                );
+            }
+            _ => {}
+        }
+        if let Some(example) = p.agent().and_then(|agent| agent.output_example.as_ref()) {
+            crate::structured::validate(example)?;
+            self.config_bytes += example.as_str().len();
+        }
         let text = p.instruction();
         if let Some(file) = file_path(p) {
             ensure!(
@@ -486,19 +464,56 @@ impl Compiler<'_> {
         );
         let inputs: BTreeMap<_, _> = bindings
             .iter()
-            .filter_map(|(k, v)| Some((k.clone(), v.step?)))
+            .filter(|(_, v)| !v.binding.0.is_empty())
+            .map(|(k, v)| (k.clone(), v.binding.clone()))
             .collect();
-        let dependencies = gates.iter().chain(inputs.values()).copied().collect();
+        let candidates = gates.iter().chain(inputs.values()).flat_map(|b| &b.0);
+        let dependencies = candidates.clone().map(|c| c.index).collect();
+        let may_skip = candidates
+            .into_iter()
+            .any(|c| c.arm.is_some() || self.steps[c.index].may_skip);
         self.steps.push(Step {
             id: path.to_owned(),
             template: crate::template::Template::compile(p)?,
             task: p.clone(),
             inputs,
+            max_steps,
+            last_feedback: None,
+            may_skip,
+            gates: gates.iter().cloned().collect(),
             dependencies,
         });
         Ok(Source {
-            step: Some(index),
+            binding: Binding(vec![Candidate { index, arm: None }]),
             ty: p.output(),
         })
+    }
+
+    // Forwarding nodes and package boundaries preserve the exact value.
+    // Check every statically known origin, including all loop exits.
+    fn check_pointer(&self, binding: &Binding, pointer: &str) -> Result<()> {
+        let mut pending = vec![binding];
+        let mut seen = BTreeSet::new();
+        while let Some(binding) = pending.pop() {
+            for candidate in &binding.0 {
+                if !seen.insert(candidate.index) {
+                    continue;
+                }
+                let step = &self.steps[candidate.index];
+                if let Some(example) = step.task.agent().and_then(|a| a.output_example.as_ref()) {
+                    crate::structured::check_pointer(example, pointer)
+                        .with_context(|| format!("input from {}", step.id))?;
+                } else if matches!(
+                    step.task,
+                    Primitive::Decision(_)
+                        | Primitive::Loop { .. }
+                        | Primitive::JsonOutput(_)
+                        | Primitive::FileOutput(_)
+                ) {
+                    pending.extend(step.inputs.values());
+                }
+            }
+        }
+        Ok(())
     }
 }

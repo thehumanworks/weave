@@ -65,6 +65,7 @@ fn capture_shares_typed_inputs_preserves_nodes_and_omits_outgoing_edges() {
             name: "pair".into(),
         },
         position: None,
+        max_steps: None,
     });
     graph.edges.push(Edge::new("diff", "again", "diff"));
     let reopened = parse(&encode(&graph).unwrap()).unwrap();
