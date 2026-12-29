@@ -480,7 +480,8 @@ Wiring
 w   Choose a target for selected output
 x   Disconnect a wire
 Drag output to input or tap each port.
-Tap a card body to create a new input.
+Tap a card body to use its free input
+or create a new one on a primitive.
 
 Editing
 e   Edit configuration or make preset
@@ -671,6 +672,10 @@ impl Editor {
                 .map_or("unconnected", |e| e.from.as_str());
             blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
         }
+        blocks.push((
+            MUTED,
+            format!("\nPORT · out ({:?})", self.draft.outputs[&n.id]).into(),
+        ));
         self.instructions(&mut blocks, &n.task);
         paragraphs(g, area, bg, scroll, &blocks)
     }
@@ -688,6 +693,9 @@ impl Editor {
                             format!("\n{} / {}", child.id, kind(child)).into(),
                         ));
                         self.instructions(blocks, &child.task);
+                    }
+                    for edge in &pkg.edges {
+                        blocks.push((MUTED, format!("{} → {}", edge.from, edge.to).into()));
                     }
                     blocks.push((SKY, format!("Returns {}", pkg.output).into()));
                     return;

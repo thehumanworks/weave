@@ -475,6 +475,40 @@ def gestures(binary, root):
     print("PASS narrow toolbar, long port labels and connected input edits")
 
 
+def presets(binary, root):
+    path = root / "preset.json"
+    with Screen([binary, "edit", path], root, cols=36, rows=22) as ui:
+        for key in b"as\rep\r":
+            ui.send(bytes([key]))
+        ui.send(b"a")
+        ui.tap("Use shell_preset")
+        ui.send(b"\r")
+        ui.tap("Save", last=True)
+        preset = json.loads(path.read_bytes())
+        assert preset["nodes"][1]["task"] == {"use": "shell_preset"}
+        assert preset["definitions"]["shell_preset"] == preset["nodes"][0]["task"]
+        ui.send(b"e")
+        ui.tap("Detach and edit")
+        ui.tap("Command")
+        ui.tap("Clear")
+        ui.send(b"\x1b[200~printf custom\x1b[201~")
+        ui.tap("Apply")
+        ui.send(b"r")
+        ui.wait_for("Run complete")
+        ui.send(b"i")
+        ui.find("custom")
+        ui.send(b"\x1b")
+        ui.send(b"s")
+        changed = json.loads(path.read_bytes())
+        assert changed["definitions"] == preset["definitions"]
+        assert changed["nodes"][1]["task"]["command"] == "printf custom"
+        assert changed["nodes"][1]["position"] == preset["nodes"][1]["position"]
+        for key in b"zzs":
+            ui.send(bytes([key]))
+        assert json.loads(path.read_bytes()) == preset
+    print("PASS preset creation, instance editing and undo")
+
+
 def reuse(binary, root):
     path = root / "reuse.json"
     path.write_bytes((ROOT / "examples/local.json").read_bytes())
@@ -590,5 +624,6 @@ if __name__ == "__main__":
         root = Path(directory)
         exercise(binary, root)
         gestures(binary, root)
+        presets(binary, root)
         reuse(binary, root)
         delayed_observer(binary, root)

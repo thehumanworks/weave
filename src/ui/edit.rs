@@ -50,6 +50,7 @@ pub(super) enum Action {
     Cut(usize),
     Menu,
     Edit,
+    Detach,
     Group,
     Include(usize, bool),
     Capture,
@@ -319,6 +320,19 @@ impl Editor {
                 self.notice(format!("Removed {} · z undo", node.id));
             }
             Edit => self.fields()?,
+            Detach => {
+                let Task::Use { name } = &self.selected()?.task else {
+                    anyhow::bail!("Select a preset instance");
+                };
+                let Definition::Preset(preset) = &self.graph().definitions[name] else {
+                    anyhow::bail!("Select a primitive preset");
+                };
+                let mut next = self.graph().clone();
+                next.nodes[self.selected].task = Task::Primitive(preset.clone());
+                self.commit(next, self.selected)?;
+                self.fields()?;
+                self.notice("Detached · edit this copy");
+            }
             Group => {
                 let output = &self.selected()?.id;
                 let mut menu = edit::Menu::new(format!("Package → {output}.out"));
@@ -700,6 +714,10 @@ impl Editor {
                 );
             }
             m.add('p', "Make reusable preset", Action::Field(Preset));
+        } else if let Task::Use { name } = &node.task
+            && matches!(self.graph().definitions[name], Definition::Preset(_))
+        {
+            m.add('e', "Detach and edit this copy", Action::Detach);
         }
         m.add('n', "Rename node", Action::Field(Id));
         m.add('g', "Make reusable subgraph", Action::Group);
