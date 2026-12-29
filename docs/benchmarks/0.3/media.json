@@ -1,5 +1,5 @@
 {
-  "sha256": "7bc2ed03bbfea0569cc6ff34b0de8857d3ff784f9c3f8b0b203865adf7b28f6a",
+  "sha256": "55fa90e3e106af495a807b7e996809e697cb1aff906bc30f079e675658d5d3ec",
   "platform": "darwin",
   "cases": [
     {
@@ -7,14 +7,14 @@
       "bytes": 78535,
       "sha256": "95161a5a22bacea23c68f112442a1037cac6dd6d192fed56fedaf4d1616a6baa",
       "run": {
-        "elapsed_ms": 111.6,
-        "cpu_ms": 21.66,
-        "peak_rss_bytes": 8355840
+        "elapsed_ms": 108.67,
+        "cpu_ms": 28.59,
+        "peak_rss_bytes": 8372224
       },
       "retry_after_deleting_source": {
-        "elapsed_ms": 47.61,
-        "cpu_ms": 9.15,
-        "peak_rss_bytes": 8126464
+        "elapsed_ms": 47.63,
+        "cpu_ms": 10.41,
+        "peak_rss_bytes": 8110080
       }
     },
     {
@@ -22,14 +22,14 @@
       "bytes": 192044,
       "sha256": "e294409b36a8ac1893b23336eeab5202d3e84ce4f66c7572aa1589c43d43c1ff",
       "run": {
-        "elapsed_ms": 87.35,
-        "cpu_ms": 22.59,
-        "peak_rss_bytes": 8372224
+        "elapsed_ms": 91.47,
+        "cpu_ms": 28.44,
+        "peak_rss_bytes": 8290304
       },
       "retry_after_deleting_source": {
-        "elapsed_ms": 45.02,
-        "cpu_ms": 8.2,
-        "peak_rss_bytes": 8192000
+        "elapsed_ms": 45.47,
+        "cpu_ms": 7.78,
+        "peak_rss_bytes": 8093696
       }
     },
     {
@@ -37,14 +37,14 @@
       "bytes": 20610388,
       "sha256": "e8a3cbbcedf67b4018aafbb51a175a7513a71e04edbcf201a9a5176b62d34b64",
       "run": {
-        "elapsed_ms": 132.42,
-        "cpu_ms": 54.45,
-        "peak_rss_bytes": 8323072
+        "elapsed_ms": 136.77,
+        "cpu_ms": 68.65,
+        "peak_rss_bytes": 8355840
       },
       "retry_after_deleting_source": {
-        "elapsed_ms": 53.56,
-        "cpu_ms": 13.99,
-        "peak_rss_bytes": 8224768
+        "elapsed_ms": 62.22,
+        "cpu_ms": 17.13,
+        "peak_rss_bytes": 8159232
       }
     }
   ]
