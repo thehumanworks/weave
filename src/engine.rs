@@ -610,8 +610,15 @@ impl Report {
     pub(crate) fn from_records(plan: &Plan, records: Vec<Record>) -> Self {
         let mut latest = BTreeMap::new();
         for (step, record) in plan.steps.iter().zip(&records) {
-            if !matches!(record.state, State::Skipped { .. } | State::Pending) {
-                latest.insert(step.logical_id(), step.id.as_str());
+            // A blocked or unused suffix must not hide the value, failure or
+            // limit that actually ended the loop. Without an active occurrence
+            // report where the node was first prevented from running.
+            let id = latest.entry(step.logical_id()).or_insert(step.id.as_str());
+            if !matches!(
+                record.state,
+                State::Skipped { .. } | State::Pending | State::Blocked { .. }
+            ) {
+                *id = &step.id;
             }
         }
         let outputs = plan
@@ -619,7 +626,7 @@ impl Report {
             .iter()
             .map(|(name, &i)| {
                 let step = &plan.steps[i];
-                let id = latest.get(&step.logical_id()).copied().unwrap_or(&step.id);
+                let id = latest[&step.logical_id()];
                 (name.clone(), id.to_owned())
             })
             .collect();

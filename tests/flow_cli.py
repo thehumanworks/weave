@@ -246,6 +246,8 @@ def attempt_limit():
     failed = cli(*RUN, code=1)
     run = failed["run_id"]
     assert failed["nodes"]["generate/@1"]["status"] == "failed"
+    assert failed["outputs"]["generate"] == "generate/@1"
+    assert failed["outputs"]["left"] == "left/@1"
     saved = cli("retry", run, "--from", "generate/@1", code=1)
     nodes = saved["nodes"]
     assert nodes["generate/@1"]["attempt"] == 2 and nodes["generate/@2"]["attempt"] == 1
@@ -256,6 +258,8 @@ def attempt_limit():
 def check_limit(saved):
     run = saved["run_id"]
     refused = saved["nodes"]["generate/@3"]
+    assert saved["outputs"]["generate"] == "generate/@3"
+    assert saved["outputs"]["join"] == "join/@2"
     assert refused["status"] == "limited" and refused["attempt"] == 0
     assert not Path(f"{run}.in.3.1").exists() and not Path(f"{run}.published").exists()
     cli("retry", run, code=2)
