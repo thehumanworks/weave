@@ -254,6 +254,9 @@ fn observe(json: bool) -> impl Fn(Update<'_>) + Sync {
             Update::Run(id) => eprintln!("Run {}", printable(id)),
             Update::Status(id, record) => {
                 eprintln!("[{}] {}", record.state.label(), printable(id));
+                if let Some(routes) = record.routing_summary() {
+                    eprintln!("{}", printable(&routes));
+                }
                 if let Some(error) = record.state.error() {
                     eprintln!("  {}", printable(error));
                     if !record.stderr.is_empty() {
@@ -299,19 +302,31 @@ fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
 fn results(report: &Report) -> Result<()> {
     if report.results.is_empty() {
         outputs(&report.nodes, "");
-    } else if !report.success && !io::stdout().is_terminal() {
-        // Do not send a partial or already compensated result down a pipe.
         return Ok(());
-    } else if report.results.len() == 1 && !io::stdout().is_terminal() {
-        // Enable byte-exact shell pipelines. Never emit raw controls to a TTY.
-        if let Some(text) = report.nodes[&report.results[0]].state.output() {
+    }
+    let pipe = !io::stdout().is_terminal();
+    if !report.success && pipe {
+        // Do not send partial or already compensated results down a pipe.
+        return Ok(());
+    }
+    // Count only active explicit results. An all-skipped set must never fall
+    // back to publishing intermediate data.
+    let active = report
+        .results
+        .iter()
+        .filter(|id| report.nodes[*id].state.value().is_some())
+        .collect::<Vec<_>>();
+    if let [id] = active.as_slice()
+        && pipe
+    {
+        if let Some(text) = report.nodes[*id].state.output() {
             let mut out = io::stdout().lock();
             out.write_all(text.as_bytes())
                 .and_then(|()| out.flush())
                 .context("writing result to stdout")?;
         }
     } else {
-        for id in &report.results {
+        for id in active {
             output(id, &report.nodes[id], "");
         }
     }
@@ -353,6 +368,9 @@ fn record(step: &str, record: &Record) {
         record.attempt,
         record.elapsed_ms
     );
+    if let Some(routes) = record.routing_summary() {
+        println!("{}", printable(&routes));
+    }
     if let Some(error) = record.state.error() {
         println!("  {}", printable(error));
     }

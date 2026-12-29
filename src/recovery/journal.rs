@@ -193,12 +193,14 @@ fn snapshot(conn: &Connection, info: &Summary) -> Result<Snapshot> {
         records.push(rec);
     }
     ensure!(forward.is_empty(), "unexpected step in journal");
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
         workflow,
         plan,
         records,
         rollback,
-    })
+    };
+    snapshot.change(1, |run| run.check_evidence())?;
+    Ok(snapshot)
 }
 
 pub fn show(id: &str) -> Result<super::Saved> {

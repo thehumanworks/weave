@@ -178,6 +178,24 @@ pub(crate) struct Invocation<'a> {
     pub attempt: u64,
 }
 
+/// Pure control nodes produce a single verifiable value from committed inputs.
+/// Resolution of an interrupted worker must apply the same rule.
+pub(crate) fn control_value(task: &Primitive, inputs: &Inputs<'_>) -> Result<Value> {
+    match task {
+        Primitive::Loop { .. } => {
+            ensure!(inputs.len() == 1, "loop needs one active input");
+            Ok(inputs.first_key_value().unwrap().1.clone())
+        }
+        Primitive::Join { .. } => {
+            ensure!(!inputs.is_empty(), "join needs an active input");
+            let mut bytes = Vec::new();
+            encode_fields(&mut bytes, task, text_fields(inputs)?)?;
+            Ok(String::from_utf8(bytes)?.into())
+        }
+        _ => unreachable!("only Loop and Join have computed control values"),
+    }
+}
+
 impl Invocation<'_> {
     fn identify(&self, cmd: &mut Command, phase: &str) {
         cmd.env_remove("OPENAI_API_KEY")
@@ -208,16 +226,7 @@ impl Invocation<'_> {
                     Value::from(task.instruction())
                 }
                 Primitive::Decision(_) => unreachable!("engine evaluates decisions"),
-                Primitive::Loop { .. } => {
-                    ensure!(inputs.len() == 1, "loop needs one active input");
-                    inputs.first_key_value().unwrap().1.clone()
-                }
-                Primitive::Join { .. } => {
-                    ensure!(!inputs.is_empty(), "join needs an active input");
-                    let mut bytes = Vec::new();
-                    encode_fields(&mut bytes, task, text_fields(inputs)?)?;
-                    String::from_utf8(bytes)?.into()
-                }
+                Primitive::Loop { .. } | Primitive::Join { .. } => control_value(task, inputs)?,
                 Primitive::FileInput(f) => transfer
                     .read(Path::new(&f.path), f.format)
                     .with_context(|| format!("reading {}", f.path))?,

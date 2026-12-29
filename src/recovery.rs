@@ -67,7 +67,7 @@ impl Status {
             Self::Running
         } else if records.iter().any(|r| matches!(r.state, State::Cancelled)) {
             Self::Cancelled
-        } else if records.iter().all(|r| r.state.value().is_some()) {
+        } else if records.iter().all(|r| r.state.ok()) {
             Self::Succeeded
         } else {
             Self::Failed
@@ -278,7 +278,11 @@ impl Snapshot {
         if !undo {
             for (step, record) in self.plan.steps.iter().zip(&self.records) {
                 if matches!(record.state, State::Pending) {
-                    needed.extend(step.inputs.values().copied());
+                    needed.extend(
+                        step.inputs
+                            .values()
+                            .flat_map(|binding| binding.0.iter().map(|c| c.index)),
+                    );
                 }
             }
         }
@@ -433,6 +437,9 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
                 instruction: match &step.task {
+                    Primitive::Decision(_) | Primitive::Join { .. } | Primitive::Loop { .. } => {
+                        serde_json::to_string(&step.task)?
+                    }
                     Primitive::FileInput(input) => {
                         format!("read {} {:?}", input.format.name(), input.path)
                     }
@@ -460,10 +467,17 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 .undo_if_failed
                 .insert(step.id.clone(), command.to_owned());
         }
-        if !undo && matches!(record.state, State::Failed { .. } | State::Cancelled) {
+        if !undo
+            && matches!(
+                record.state,
+                State::Failed { .. } | State::Limited { .. } | State::Cancelled
+            )
+        {
             result.retained_failures.push(step.id.clone());
         } else if matches!(record.state, State::Blocked { .. }) {
             result.blocked.push(step.id.clone());
+        } else if !undo && matches!(record.state, State::Skipped { .. }) {
+            result.skipped.push(step.id.clone());
         } else if !undo && record.state.value().is_some() {
             result.kept.push(step.id.clone());
         }
@@ -535,9 +549,12 @@ fn drive(
                 |action, changed, records| {
                     // Retained failures block their dependants, but must not undo
                     // a successful repair of a different branch.
-                    new_failure |= changed
-                        .iter()
-                        .any(|&i| matches!(records[i].state, State::Failed { .. }));
+                    new_failure |= changed.iter().any(|&i| {
+                        matches!(
+                            records[i].state,
+                            State::Failed { .. } | State::Limited { .. }
+                        )
+                    });
                     let mut status = Status::forward(records);
                     if new_failure
                         && status != Status::Running
@@ -665,39 +682,60 @@ pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Res
             matches!(data.records[i].state, State::Unknown),
             "only unknown attempts can be resolved"
         );
-        data.records[i].state = match decision {
-            Resolution::Failed => failed(),
-            Resolution::Output(path) => {
-                journal.check_evidence(&path)?;
-                let step = &data.plan.steps[i];
-                let task = &step.task;
-                let store = journal.store();
-                let cancel = AtomicBool::new(false);
-                let transfer = Transfer::new(&store, task, &cancel);
-                let output = if task.is_writer() {
-                    let source = data.records[step.inputs["in"]]
-                        .state
-                        .value()
-                        .context("writer has no committed input")?;
-                    transfer.confirm(&path, source)?;
-                    source.clone()
-                } else if matches!(
-                    task,
-                    Primitive::TextInput { .. } | Primitive::JsonInput { .. }
-                ) {
-                    let literal = Value::from(task.instruction());
-                    transfer.confirm(&path, &literal)?;
-                    literal
-                } else {
-                    transfer.read(&path, task.output())?
-                };
-                adapter::check_output(task, &output)?;
-                State::Succeeded { output }
+        let changed = data.change(1, |run| {
+            let mut trace = None;
+            run.records[i].state = match decision {
+                Resolution::Failed => failed(),
+                Resolution::Output(path) => {
+                    journal.check_evidence(&path)?;
+                    let task = &run.plan.steps[i].task;
+                    let inputs = run.inputs(i);
+                    let store = journal.store();
+                    let cancel = AtomicBool::new(false);
+                    let transfer = Transfer::new(&store, task, &cancel);
+                    let output = match task {
+                        Primitive::Decision(config) => {
+                            let input = inputs
+                                .get("in")
+                                .context("decision has no committed input")?;
+                            let proof = transfer.read(&path, crate::model::DataType::Json)?;
+                            trace = Some(crate::decision::evidence(
+                                config,
+                                input.text().context("expected decision input text")?,
+                                proof.text().context("expected JSON evidence")?,
+                            )?);
+                            input.clone()
+                        }
+                        Primitive::Loop { .. } | Primitive::Join { .. } => {
+                            let value = adapter::control_value(task, &inputs)?;
+                            transfer.confirm(&path, &value)?;
+                            value
+                        }
+                        t if t.is_writer() => {
+                            let source =
+                                inputs.get("in").context("writer has no committed input")?;
+                            transfer.confirm(&path, source)?;
+                            source.clone()
+                        }
+                        Primitive::TextInput { .. } | Primitive::JsonInput { .. } => {
+                            let literal = Value::from(task.instruction());
+                            transfer.confirm(&path, &literal)?;
+                            literal
+                        }
+                        _ => transfer.read(&path, task.output())?,
+                    };
+                    adapter::check_output(task, &output)?;
+                    State::Succeeded { output }
+                }
+                Resolution::Undone => bail!("use --output or --failed for a forward step"),
+            };
+            if let Some(trace) = trace {
+                run.record_decision(i, trace);
             }
-            Resolution::Undone => bail!("use --output or --failed for a forward step"),
-        };
-        let mut changed = vec![i];
-        changed.extend(data.change(1, |run| Ok(run.settle(i + 1, false)))?);
+            let mut changed = vec![i];
+            changed.extend(run.settle(i + 1, false));
+            Ok(changed)
+        })?;
         let status = match Status::forward(&data.records) {
             Status::Running => Status::Interrupted,
             status => status,

@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -294,6 +294,70 @@ impl<'a> Run<'a> {
             .collect()
     }
 
+    /// Validate stored control results without starting workers or making requests.
+    /// A corrupted selection must never enable a different arm on resume.
+    pub(crate) fn check_evidence(&self) -> Result<()> {
+        for (i, (step, record)) in self.plan.steps.iter().zip(&self.records).enumerate() {
+            let value = record.state.value();
+            let trace = record.decision.as_ref();
+            if value.is_some()
+                || trace.is_some()
+                || matches!(record.state, State::Unknown | State::Running)
+            {
+                ensure!(
+                    matches!(self.readiness(i), Readiness::Ready),
+                    "missing or inactive prerequisite for saved step {}",
+                    step.id
+                );
+            }
+            let Primitive::Decision(d) = &step.task else {
+                ensure!(
+                    trace.is_none(),
+                    "unexpected decision evidence for {}",
+                    step.id
+                );
+                if let Some(saved) = value
+                    && matches!(step.task, Primitive::Loop { .. } | Primitive::Join { .. })
+                {
+                    ensure!(
+                        saved == &adapter::control_value(&step.task, &self.inputs(i))?,
+                        "incorrect saved value for {}",
+                        step.id
+                    );
+                }
+                continue;
+            };
+            if trace.is_none() && value.is_none() {
+                continue;
+            }
+            let trace =
+                trace.with_context(|| format!("missing decision evidence for {}", step.id))?;
+            let inputs = self.inputs(i);
+            let input = inputs.get("in").context("missing decision input")?;
+            trace
+                .validate(d, input.text().context("expected decision input text")?)
+                .with_context(|| format!("invalid saved decision {}", step.id))?;
+            if step
+                .last_feedback
+                .as_ref()
+                .is_some_and(|a| trace.selected.contains(a))
+            {
+                ensure!(
+                    matches!(record.state, State::Limited { .. }),
+                    "saved feedback exceeds max_iterations for {}",
+                    step.id
+                );
+            } else {
+                ensure!(
+                    value == Some(input),
+                    "saved decision {} must forward its original input",
+                    step.id
+                );
+            }
+        }
+        Ok(())
+    }
+
     // Also used to reconcile an interrupted decision. Apply the same cap
     // before exposing either the output or the selection to successors.
     pub(crate) fn record_decision(&mut self, i: usize, trace: Trace) {
@@ -555,6 +619,28 @@ impl Report {
 }
 
 impl Record {
+    /// Shared plain-text detail for a live update, saved run or editor inspector.
+    pub fn routing_summary(&self) -> Option<String> {
+        if let State::Skipped { reason } = &self.state {
+            return Some(reason.clone());
+        }
+        let trace = self.decision.as_ref()?;
+        let selected = if trace.selected.is_empty() {
+            "none".into()
+        } else {
+            trace.selected.join(", ")
+        };
+        let mut lines = vec![format!("Selected {selected}")];
+        for (arm, reason) in &trace.reasons {
+            let score = trace
+                .scores
+                .get(arm)
+                .map_or_else(String::new, |n| format!(" {n}"));
+            lines.push(format!("{arm}{score} · {reason}"));
+        }
+        Some(lines.join("\n"))
+    }
+
     pub(crate) fn begin(&mut self) {
         *self = Self {
             attempt: self.attempt + 1,

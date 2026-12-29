@@ -251,6 +251,8 @@ impl Live {
                     State::Blocked { .. } => return "blocked",
                     State::Succeeded { .. } => undone = true,
                     State::Pending => waiting = true,
+                    State::Skipped { .. } => (),
+                    State::Limited { .. } => return "limited",
                 }
             }
         }
