@@ -270,8 +270,13 @@ fn layout_cli_fills_only_absent_positions_then_leaves_the_file_untouched() -> Re
 }
 
 #[test]
-fn a_maximum_sized_compact_file_may_omit_shell_output() -> Result<()> {
-    let raw = r#"{"version":1,"nodes":[{"id":"x","task":{"kind":"shell","command":"echo hello"}}],"edges":[],"$schema":""}"#;
+fn a_maximum_sized_compact_file_may_omit_default_types() -> Result<()> {
+    let raw = concat!(
+        r#"{"version":1,"nodes":[{"id":"x","task":{"kind":"shell","command":"echo hello"}},"#,
+        r#"{"id":"src","task":{"kind":"file_input","path":"in"}},"#,
+        r#"{"id":"dst","task":{"kind":"file_output","path":"out"}}],"#,
+        r#""edges":[{"from":"src.out","to":"dst.in"}],"$schema":""}"#,
+    );
     let input = raw.replace(
         r#""$schema":"""#,
         &format!(r#""$schema":"{}""#, "x".repeat(8 * 1024 * 1024 - raw.len())),

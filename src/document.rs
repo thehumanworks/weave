@@ -174,7 +174,6 @@ fn replace(
 enum Shape {
     Object,
     Array,
-    Number,
     Scalar,
 }
 
@@ -219,29 +218,32 @@ impl<'de> Visitor<'de> for Check {
         let mut keys = HashSet::new();
 
         while let Some(key) = map.next_key::<String>()? {
-            // A definition named "value" is still workflow syntax. In a
-            // literal, even "kind", "nodes" and "edges" are ordinary data.
-            let child = match (self, key.as_str()) {
-                (Check::Literal, _) | (Check::Fields, "value") => Check::Literal,
-                (Check::Fields, "definitions") => Check::Definitions,
-                _ => Check::Fields,
-            };
             let list = matches!(key.as_str(), "nodes" | "edges");
-            let tag = key == "kind";
+            let child = match (self, key.as_str()) {
+                // RawValue rejects this key in first position. Keep acceptance
+                // independent of how another editor orders the object's keys.
+                (Check::Literal, "$serde_json::private::RawValue") => {
+                    return Err(M::Error::custom(
+                        "reserved JSON key $serde_json::private::RawValue",
+                    ));
+                }
+                (Check::Literal, _) => Some(Check::Literal),
+                (Check::Fields, "definitions") => Some(Check::Definitions),
+                (Check::Fields, "value") => None,
+                _ => Some(Check::Fields),
+            };
             if let Some(key) = keys.replace(key) {
                 return Err(M::Error::custom(format!("duplicate key {key:?}")));
             }
-            let value = map.next_value_seed(child)?;
-            if self == Check::Literal {
+            let Some(child) = child else {
+                // JsonObject checks its own keys and depth independently of the
+                // enclosing package. Other fields named "value" require strings.
+                map.next_value::<serde::de::IgnoredAny>()?;
                 continue;
-            }
-            if matches!(value, Shape::Array) && !list {
+            };
+            let value = map.next_value_seed(child)?;
+            if self != Check::Literal && matches!(value, Shape::Array) && !list {
                 return Err(M::Error::custom("only nodes and edges take arrays"));
-            }
-            // When buffering internally tagged enums, Serde will also
-            // accept a numeric ordinal. v1 tool tags are always strings.
-            if tag && matches!(value, Shape::Number) {
-                return Err(M::Error::custom("kind must be a string"));
             }
         }
         Ok(Shape::Object)
@@ -263,13 +265,13 @@ impl<'de> Visitor<'de> for Check {
         Ok(Shape::Scalar)
     }
     fn visit_i64<E>(self, _: i64) -> Result<Shape, E> {
-        Ok(Shape::Number)
+        Ok(Shape::Scalar)
     }
     fn visit_u64<E>(self, _: u64) -> Result<Shape, E> {
-        Ok(Shape::Number)
+        Ok(Shape::Scalar)
     }
     fn visit_f64<E>(self, _: f64) -> Result<Shape, E> {
-        Ok(Shape::Number)
+        Ok(Shape::Scalar)
     }
     fn visit_str<E>(self, _: &str) -> Result<Shape, E> {
         Ok(Shape::Scalar)

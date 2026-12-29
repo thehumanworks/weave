@@ -302,7 +302,8 @@ pub enum Primitive {
 pub struct FileInput {
     #[schemars(length(min = 1))]
     pub path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DataType::is_text")]
+    #[schemars(extend("default" = DataType::default()))]
     pub format: DataType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400000))]
@@ -332,7 +333,8 @@ pub struct ResultOutput {
 pub struct FileOutput {
     #[schemars(length(min = 1))]
     pub path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DataType::is_text")]
+    #[schemars(extend("default" = DataType::default()))]
     pub format: DataType,
     /// Replace an existing regular file at the configured path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
