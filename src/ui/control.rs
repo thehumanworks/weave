@@ -570,3 +570,182 @@ fn positive(value: &str) -> Result<u32> {
         .filter(|n| *n > 0)
         .ok_or_else(|| anyhow::anyhow!("Use a whole number ≥1"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use weave::document::{encode, parse};
+
+    fn tiny() -> View {
+        View::new(Size {
+            cols: 22,
+            rows: 9,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+    }
+
+    fn editor(graph: Workflow) -> Editor {
+        Editor::load(Document::create(Path::new("unused.json"), graph), 1).unwrap()
+    }
+
+    fn keys(e: &mut Editor, s: &str) {
+        for c in s.chars() {
+            let key = match c {
+                '\n' => Key::Enter,
+                '\t' => Key::Tab,
+                '\x15' => Key::Ctrl('u'),
+                '\x1b' => Key::Esc,
+                _ => Key::Char(c),
+            };
+            e.event(Event::Key(key), tiny()).unwrap();
+        }
+    }
+
+    fn task(e: &Editor) -> Value {
+        serde_json::to_value(&e.selected().unwrap().task).unwrap()
+    }
+
+    #[test]
+    fn local_by_default_and_model_offline_round_trip() {
+        let mut e = editor(Workflow::default());
+        keys(&mut e, "ab\n");
+        assert_eq!(task(&e), json!({"kind":"decision","mode":"if"}));
+        keys(&mut e, "eea/b~c\n");
+        assert_eq!(task(&e)["pointer"], "/a~1b~0c");
+        keys(&mut e, "ee\x15/review/approved\n");
+        assert_eq!(task(&e)["pointer"], "/review/approved");
+        keys(
+            &mut e,
+            "emefteK\x15\net\x155000\neeaInspect\ne\x15Needs review\nt\x150.75\ni\x15review\n\x1bea3",
+        );
+        let result = task(&e);
+        assert_eq!(result["mode"], "model");
+        assert!(result.get("format").is_none());
+        assert!(result.get("top_k").is_none());
+        assert_eq!(result["timeout_ms"], 5000);
+        assert_eq!(result["fallback"], "review");
+        assert_eq!(
+            result["arms"][2],
+            json!({"id":"review","name":"Inspect","description":"Needs review","threshold":0.75})
+        );
+        let mut reopened = editor(parse(&encode(e.graph()).unwrap()).unwrap());
+        assert_eq!(task(&reopened), result);
+        keys(&mut reopened, "ee3");
+        assert!(reopened.event(Event::Key(Key::Char('d')), tiny()).is_err());
+        keys(&mut reopened, "\x1bea0ee3d\x1b");
+        assert_eq!(task(&reopened)["arms"].as_array().unwrap().len(), 2);
+        keys(&mut reopened, "emi");
+        assert_eq!(task(&reopened)["mode"], "if");
+        keys(&mut reopened, "zzz");
+        assert_eq!(task(&reopened), result);
+    }
+
+    #[test]
+    fn invalid_values_keep_the_field_and_do_not_consume_undo() {
+        let mut e = editor(Workflow::default());
+        keys(&mut e, "ab\nem");
+        let original = e.current.clone();
+        for input in [
+            "ee1t\x15NaN",
+            "ee1t\x151.01",
+            "eK\x153",
+            "el0",
+            "ee1i\x15bad id",
+        ] {
+            keys(&mut e, input);
+            assert!(e.event(Event::Key(Key::Enter), tiny()).is_err(), "{input}");
+            assert!(matches!(e.mode, Mode::Edit(..)));
+            assert_eq!(e.current, original);
+            keys(&mut e, "\x1b");
+        }
+        keys(&mut e, "z");
+        assert_eq!(task(&e)["mode"], "if");
+    }
+
+    #[test]
+    fn structured_examples_loop_limits_and_preset_instance_limits() {
+        let mut e = editor(Workflow::default());
+        keys(&mut e, "ax\neoapproved\n");
+        assert_eq!(task(&e)["output_example"], json!({"approved":true}));
+        keys(&mut e, "eo\x15{\"tags\":[\"ok\"]}\n");
+        assert_eq!(task(&e)["output_example"], json!({"tags":["ok"]}));
+        keys(&mut e, "eo\x15\n");
+        assert!(task(&e).get("output_example").is_none());
+        keys(&mut e, "al\nee\x157\neftel5\n");
+        assert_eq!(task(&e)["max_iterations"], 7);
+        assert_eq!(e.selected().unwrap().max_steps, Some(5));
+        assert_eq!(
+            e.graph().inputs(&e.selected().unwrap().task).unwrap()["again"],
+            DataType::Text
+        );
+        keys(&mut e, "el\x15\n");
+        assert!(e.selected().unwrap().max_steps.is_none());
+        keys(&mut e, "as\nep\n");
+        e.action(Action::Create("@shell_preset".into()), tiny())
+            .unwrap();
+        keys(&mut e, "\nel2\n");
+        assert_eq!(e.selected().unwrap().max_steps, Some(2));
+        assert!(matches!(e.selected().unwrap().task, Task::Use { .. }));
+    }
+
+    // Reach a real button through its on-screen cells, paging by touch only.
+    fn tap(e: &mut Editor, action: Action) {
+        let v = tiny();
+        for _ in 0..32 {
+            let target = (0..i32::from(v.rows)).find_map(|y| {
+                (0..i32::from(v.cols)).find_map(|x| {
+                    (v.button_at(e, (x, y)).as_ref() == Some(&action)).then_some((x, y))
+                })
+            });
+            let pos = target.unwrap_or((20, 7));
+            if target.is_none() {
+                assert!(matches!(v.button_at(e, pos), Some(Action::Page(1))));
+            }
+            e.mouse(Mouse::Down, pos, v).unwrap();
+            e.mouse(Mouse::Up, pos, v).unwrap();
+            if target.is_some() {
+                return;
+            }
+        }
+        panic!("Button unreachable");
+    }
+
+    #[test]
+    fn tiny_touch_path_to_controls_and_join_fields() {
+        let mut e = editor(Workflow::default());
+        for kind in ["decision", "loop", "join"] {
+            tap(&mut e, Action::Add);
+            tap(&mut e, Action::Create(kind.into()));
+            tap(&mut e, Action::Place);
+            assert_eq!(task(&e)["kind"], kind);
+        }
+        tap(&mut e, Action::Menu);
+        tap(&mut e, Action::Edit);
+        tap(&mut e, Action::Control(Control::Inputs));
+        tap(
+            &mut e,
+            edit(Setting::Input {
+                previous: None,
+                format: DataType::Json,
+            }),
+        );
+        e.event(Event::Paste("left".into()), tiny()).unwrap();
+        tap(&mut e, Action::Apply);
+        tap(&mut e, Action::Control(Control::Input("left".into())));
+        tap(
+            &mut e,
+            edit(Setting::Input {
+                previous: Some("left".into()),
+                format: DataType::Json,
+            }),
+        );
+        tap(&mut e, Action::Clear);
+        e.event(Event::Paste("review".into()), tiny()).unwrap();
+        tap(&mut e, Action::Apply);
+        assert_eq!(task(&e)["inputs"], json!({"review":"json"}));
+        keys(&mut e, "tsecond\n2d");
+        assert_eq!(task(&e)["inputs"], json!({"review":"json"}));
+    }
+}
