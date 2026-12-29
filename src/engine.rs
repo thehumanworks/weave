@@ -620,3 +620,6 @@ fn failure(error: String) -> Outcome<Value> {
 
 #[cfg(test)]
 mod conformance;
+
+#[cfg(test)]
+mod control;

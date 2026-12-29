@@ -5,7 +5,7 @@ use super::*;
 use crate::{document::parse, plan::Candidate};
 
 impl Run<'_> {
-    fn start(&mut self, i: usize) -> bool {
+    pub(super) fn start(&mut self, i: usize) -> bool {
         matches!(self.dispatch(i), Dispatch::Started)
     }
 }

@@ -1,0 +1,321 @@
+//! TLC comparisons drive the actual compiler, scheduler and native joins.
+//! The decision provider is abstracted to a set of selected arm IDs, as in TLC.
+use super::*;
+use crate::document::parse;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+fn plan(graph: serde_json::Value) -> Plan {
+    parse(&serde_json::to_vec(&graph).unwrap())
+        .unwrap()
+        .validate()
+        .unwrap()
+}
+
+fn step(run: &Run<'_>, name: &str) -> usize {
+    run.plan
+        .steps
+        .iter()
+        .position(|s| s.id == name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn launch(run: &mut Run<'_>, id: &str) -> usize {
+    let i = step(run, id);
+    assert!(run.start(i), "not ready: {id}");
+    i
+}
+
+fn finish(run: &mut Run<'_>, i: usize, value: &str, failed: bool) {
+    let result = if failed {
+        failure("failure".into())
+    } else {
+        Outcome {
+            stdout: Ok(value.into()),
+            stderr: String::new(),
+        }
+    };
+    assert!(run.complete(i, result, None, 0, false).contains(&i));
+}
+
+fn native(run: &mut Run<'_>, id: &str) {
+    let i = launch(run, id);
+    let result = adapter::Invocation {
+        run_id: None,
+        step: id,
+        attempt: run.records[i].attempt,
+    }
+    .execute(
+        &run.plan.steps[i],
+        &run.inputs(i),
+        &Store::NoMedia,
+        &AtomicBool::new(false),
+        |_, _| {},
+    );
+    run.complete(i, result, None, 0, false);
+    assert!(run.records[i].state.value().is_some(), "{id}");
+}
+
+fn decide(run: &mut Run<'_>, i: usize, selected: &[&str]) {
+    let trace = Trace {
+        selected: selected.iter().map(|s| s.to_string()).collect(),
+        scores: Default::default(),
+        reasons: Default::default(),
+        model: None,
+    };
+    let result = Outcome {
+        stdout: Ok(run.inputs(i)["in"].clone()),
+        stderr: String::new(),
+    };
+    run.complete(i, result, Some(trace), 0, false);
+}
+
+fn branch() -> Plan {
+    plan(json!({"version":1,"nodes":[
+        {"id":"seed","task":{"kind":"text_input","value":"seed"}},
+        {"id":"d","task":{"kind":"decision","mode":"model","format":"text","arms":[
+            {"id":"l","name":"Left","description":"Try left","threshold":0.5},
+            {"id":"r","name":"Right","description":"Try right","threshold":0.5}]}},
+        {"id":"u","task":{"kind":"shell","command":"true"}},
+        {"id":"l","task":{"kind":"shell","command":"cat","inputs":{"d":"text","u":"text"}}},
+        {"id":"r","task":{"kind":"shell","command":"cat","inputs":{"d":"text"}}},
+        {"id":"j","task":{"kind":"join","inputs":{"l":"text","r":"text"}}},
+        {"id":"t","task":{"kind":"json_output"}}
+    ],"edges":[
+        {"from":"seed.out","to":"d.in"},{"from":"d.l","to":"l.d"},
+        {"from":"d.r","to":"r.d"},{"from":"u.out","to":"l.u"},
+        {"from":"l.out","to":"j.l"},{"from":"r.out","to":"j.r"},{"from":"j.out","to":"t.in"}
+    ]}))
+}
+
+#[test]
+fn branch_endings_equal_tlc_in_both_delivery_orders() {
+    let plan = branch();
+    let oracle = include_str!("../../formal/branch/endings.tsv")
+        .lines()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for decision_first in [false, true] {
+        for order in [["l", "r"], ["r", "l"]] {
+            let mut actual = BTreeSet::new();
+            for selected in [vec![], vec!["l"], vec!["r"], vec!["l", "r"]] {
+                for failures in 0..8 {
+                    let mut run = Run::new(&plan, 2);
+                    native(&mut run, "seed");
+                    let d = launch(&mut run, "d");
+                    let u = launch(&mut run, "u");
+                    let j = step(&run, "j");
+                    if decision_first {
+                        decide(&mut run, d, &selected);
+                        finish(&mut run, u, "u", failures & 1 != 0);
+                    } else {
+                        finish(&mut run, u, "u", failures & 1 != 0);
+                        assert!(matches!(run.records[step(&run, "l")].state, State::Pending));
+                        decide(&mut run, d, &selected);
+                    }
+                    let mut running = vec![];
+                    for id in order {
+                        let i = step(&run, id);
+                        if run.start(i) {
+                            running.push((i, id));
+                        }
+                    }
+                    for (i, id) in running {
+                        assert!(!run.start(j));
+                        finish(
+                            &mut run,
+                            i,
+                            id,
+                            failures & if id == "l" { 2 } else { 4 } != 0,
+                        );
+                    }
+                    if matches!(run.records[j].state, State::Pending) {
+                        native(&mut run, "j");
+                        let inputs: BTreeMap<String, String> =
+                            serde_json::from_str(run.records[j].state.output().unwrap()).unwrap();
+                        assert_eq!(
+                            inputs.keys().map(String::as_str).collect::<Vec<_>>(),
+                            selected
+                        );
+                        native(&mut run, "t");
+                    }
+                    let mut row = vec![if selected.is_empty() {
+                        "-".into()
+                    } else {
+                        selected.concat()
+                    }];
+                    for name in ["u", "l", "r", "j", "t"] {
+                        let record = &run.records[step(&run, name)];
+                        let code = match record.state {
+                            State::Succeeded { .. } => "S",
+                            State::Failed { .. } => "F",
+                            State::Blocked { .. } => "B",
+                            State::Skipped { .. } => "X",
+                            _ => panic!("unfinished {name}"),
+                        };
+                        assert_eq!(record.attempt, u64::from(matches!(code, "S" | "F")));
+                        row.push(code.to_owned());
+                    }
+                    actual.insert(row.join("\t"));
+                }
+            }
+            assert_eq!(actual, oracle);
+        }
+    }
+}
+
+fn iteration(cap: u32, starts: u32) -> Plan {
+    plan(json!({"version":1,"nodes":[
+        {"id":"seed","task":{"kind":"json_input","value":{"seed":true}}},
+        {"id":"context","task":{"kind":"text_input","value":"fixed"}},
+        {"id":"loop","task":{"kind":"loop","format":"json","max_iterations":cap}},
+        {"id":"generate","max_steps":starts,"task":{"kind":"shell","command":"cat","inputs":{"previous":"json","context":"text"}}},
+        {"id":"left","task":{"kind":"shell","command":"cat","inputs":{"in":"text"}}},
+        {"id":"right","task":{"kind":"shell","command":"cat","inputs":{"in":"text"}}},
+        {"id":"join","task":{"kind":"join","inputs":{"left":"text","right":"text"}}},
+        {"id":"decide","task":{"kind":"decision","mode":"model","format":"json","top_k":1,"arms":[
+            {"id":"again","name":"Again","description":"Try again","threshold":0.5},
+            {"id":"publish","name":"Publish","description":"Publish now","threshold":0.5}]}},
+        {"id":"publish","task":{"kind":"json_output"}}
+    ],"edges":[
+        {"from":"seed.out","to":"loop.seed"},{"from":"decide.again","to":"loop.again"},
+        {"from":"loop.out","to":"generate.previous"},{"from":"context.out","to":"generate.context"},
+        {"from":"generate.out","to":"left.in"},{"from":"generate.out","to":"right.in"},
+        {"from":"left.out","to":"join.left"},{"from":"right.out","to":"join.right"},
+        {"from":"join.out","to":"decide.in"},{"from":"decide.publish","to":"publish.in"}
+    ]}))
+}
+
+fn review(run: &mut Run<'_>, round: u32) -> usize {
+    let g = launch(run, &format!("generate/@{round}"));
+    let input = run.inputs(g);
+    assert_eq!(input["context"].text(), Some("fixed"));
+    if round > 1 {
+        assert_eq!(
+            input["previous"].text(),
+            run.records[step(run, &format!("join/@{}", round - 1))]
+                .state
+                .output()
+        );
+    }
+    let value = round.to_string();
+    finish(run, g, &value, false);
+    let left = launch(run, &format!("left/@{round}"));
+    let right = launch(run, &format!("right/@{round}"));
+    let join = format!("join/@{round}");
+    let j = step(run, &join);
+    for i in [right, left] {
+        assert!(!run.start(j));
+        assert_eq!(run.inputs(i)["in"].text(), Some(value.as_str()));
+        finish(run, i, &value, false);
+    }
+    native(run, &join);
+    launch(run, &format!("decide/@{round}"))
+}
+
+#[test]
+fn loop_transitions_and_exact_payloads_equal_tlc() {
+    let mut actual = BTreeSet::new();
+    for cap in 1..=3 {
+        let plan = iteration(cap, cap);
+        let mut run = Run::new(&plan, 2);
+        native(&mut run, "seed");
+        native(&mut run, "context");
+        native(&mut run, "loop/@1");
+        for round in 1..=cap {
+            let d = review(&mut run, round);
+            for arm in ["again", "publish", "none"] {
+                let mut next = run.clone();
+                decide(
+                    &mut next,
+                    d,
+                    if arm == "none" {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&arm)
+                    },
+                );
+                // A restored scheduler can use the exact committed choice.
+                let mut next = Run::restore(&plan, 2, next.records);
+                let enabled = (0..plan.len())
+                    .filter(|&i| next.start(i))
+                    .collect::<Vec<_>>();
+                let (outcome, target, source) = match &enabled[..] {
+                    [i] => {
+                        let id = &plan.steps[*i].id;
+                        let (name, target) = if let Some(n) = id.strip_prefix("loop/@") {
+                            ("loop", n.parse().unwrap())
+                        } else {
+                            assert_eq!(id, "publish");
+                            ("publish", round)
+                        };
+                        let input = next.inputs(*i);
+                        assert_eq!(input.len(), 1);
+                        let payload: BTreeMap<String, String> =
+                            serde_json::from_str(input.values().next().unwrap().text().unwrap())
+                                .unwrap();
+                        assert_eq!(payload["left"], payload["right"]);
+                        (name, target, payload["left"].parse::<u32>().unwrap())
+                    }
+                    [] => {
+                        let report = Report::from_records(&plan, next.records);
+                        let terminal = if report.success {
+                            assert!(matches!(
+                                report.nodes["publish"].state,
+                                State::Skipped { .. }
+                            ));
+                            "skip"
+                        } else {
+                            let record = &report.nodes[&plan.steps[d].id];
+                            assert!(matches!(record.state, State::Limited { .. }));
+                            assert_eq!(record.decision.as_ref().unwrap().selected, ["again"]);
+                            "limit"
+                        };
+                        (terminal, 0, 0)
+                    }
+                    _ => panic!("more than one enabled successor"),
+                };
+                actual.insert(format!(
+                    "{cap}\t{round}\t{arm}\t{outcome}\t{target}\t{source}"
+                ));
+            }
+            if round < cap {
+                decide(&mut run, d, &["again"]);
+                native(&mut run, &format!("loop/@{}", round + 1));
+            }
+        }
+    }
+    assert_eq!(
+        actual,
+        include_str!("../../formal/iteration/transitions.tsv")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    );
+}
+
+#[test]
+fn repair_and_resume_do_not_refund_a_start_or_replay_decisions() {
+    let plan = iteration(2, 2);
+    let mut run = Run::new(&plan, 2);
+    for id in ["seed", "context", "loop/@1"] {
+        native(&mut run, id);
+    }
+    let g = launch(&mut run, "generate/@1");
+    finish(&mut run, g, "", true);
+    run.retry(Some("generate")).unwrap();
+    let d = review(&mut run, 1);
+    decide(&mut run, d, &["again"]);
+    let mut resumed = Run::restore(&plan, 2, run.records);
+    native(&mut resumed, "loop/@2");
+    let g2 = step(&resumed, "generate/@2");
+    assert!(matches!(resumed.dispatch(g2), Dispatch::Limited(_)));
+    assert_eq!(resumed.records[g2].attempt, 0);
+    assert_eq!(resumed.records[g].attempt, 2);
+    assert_eq!(resumed.records[d].attempt, 1);
+    assert_eq!(
+        resumed.records[d].decision.as_ref().unwrap().selected,
+        ["again"]
+    );
+    assert!(resumed.retry(None).is_err());
+}
