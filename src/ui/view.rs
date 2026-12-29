@@ -40,7 +40,8 @@ fn state_color(label: &str) -> u32 {
         "running" | "undoing" => SKY,
         "unknown" | "undo error" => CORAL,
         "undo done" => VIOLET,
-        "failed" => CORAL,
+        "failed" | "limited" => CORAL,
+        "skipped" => VIOLET,
         "blocked" | "cancelled" | "partial" | "no hook" | "undo wait" => GOLD,
         _ => MUTED,
     }
@@ -347,10 +348,13 @@ impl Editor {
         g.fill(0, y - 1, v.cols, 3, style(INK, PANEL));
         let hint = if !self.message.is_empty() {
             self.message.clone()
+        } else if matches!(self.mode, Mode::Canvas)
+            && let Some(summary) = self.live.summary(v.cols)
+        {
+            summary
         } else {
             match &self.mode {
                 Mode::Canvas if self.live.running() => "Running · Enter shows live output".into(),
-                Mode::Canvas if self.live.summary.is_some() => self.live.summary.clone().unwrap(),
                 Mode::Canvas if !self.draft.missing.is_empty() => {
                     format!("Open input · {}", self.draft.missing[0])
                 }
@@ -392,7 +396,7 @@ impl Editor {
                 Mode::Inspect | Mode::Review(_) => "↑↓ scroll · Esc back".into(),
             }
         };
-        let tone = if self.error || hint.contains(" failed") {
+        let tone = if self.error || hint.contains(" failed") || hint.contains(" limited") {
             CORAL
         } else if self.live.running() || hint.starts_with("Run complete") {
             MINT
@@ -578,6 +582,10 @@ impl Editor {
                 Task::Primitive(Primitive::Join { .. }) => Cow::Borrowed("Join active inputs"),
                 Task::Primitive(p) => Cow::Borrowed(p.instruction()),
             }
+        } else if label != "placing"
+            && let Some(round) = self.live.iteration(&node.id)
+        {
+            Cow::Owned(format!("{label} · @{round}"))
         } else {
             Cow::Borrowed(label)
         };
@@ -727,22 +735,28 @@ impl Editor {
                 )],
             );
         };
+        let separator = if area.2 < 24 { " / " } else { "   /   " };
         let mut blocks: Vec<(u32, Cow<'_, str>)> =
-            vec![(accent(n), format!("{}   /   {}", n.id, kind(n)).into())];
+            vec![(accent(n), format!("{}{separator}{}", n.id, kind(n)).into())];
         let state = self.live.label(&n.id);
-        blocks.push((state_color(state), state.into()));
-        if let Some(rec) = self.live.record(&n.id)
-            && let Some(err) = rec.state.error()
+        let steps = self.live.details(&n.id);
+        if steps
+            .first()
+            .is_none_or(|(_, rec)| rec.state.label() != state)
         {
-            blocks.push((CORAL, err.into()));
+            blocks.push((state_color(state), state.into()));
         }
-        for (id, rec) in self.live.members(&n.id) {
-            if id != n.id {
-                blocks.push((SKY, format!("\n{id} · {}", rec.state.label()).into()));
+        for (i, (id, rec)) in steps.into_iter().enumerate() {
+            if i == 1 {
+                blocks.push((MUTED, "\nOTHER STEPS".into()));
             }
-            if rec.attempt > 0 {
-                blocks.push((MUTED, format!("Attempt {}", rec.attempt).into()));
-            }
+            let label = rec.state.label();
+            let heading = if id == n.id {
+                Cow::Borrowed(label)
+            } else {
+                Cow::Owned(format!("{id} · {label}"))
+            };
+            blocks.push((state_color(label), heading));
             if let Some(undo) = self.live.rollback.get(id) {
                 blocks.push((
                     VIOLET,
@@ -774,10 +788,14 @@ impl Editor {
             } else if self.live.uncompensated.iter().any(|s| s == id) {
                 blocks.push((GOLD, "No rollback command".into()));
             }
-            if let Some(err) = rec.state.error()
-                && id != n.id
-            {
+            if let Some(detail) = rec.routing_summary() {
+                blocks.push((SKY, detail.into()));
+            }
+            if let Some(err) = rec.state.error() {
                 blocks.push((CORAL, err.into()));
+            }
+            if rec.attempt > 0 {
+                blocks.push((MUTED, format!("Attempt {}", rec.attempt).into()));
             }
             if let Some(value) = rec.state.value() {
                 let output = value.display();

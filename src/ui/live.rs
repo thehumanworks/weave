@@ -43,7 +43,22 @@ pub struct Live {
     aliases: BTreeMap<String, String>,
     passive: BTreeSet<String>,
     tails: BTreeMap<String, [Vec<u8>; 2]>,
-    pub summary: Option<String>,
+    summary: Option<Result<Status, String>>,
+}
+
+// The compiler reserves /@N for a single iteration, either on a card,
+// inside its package, or before a package member (box/@2/task).
+fn round(step: &str) -> u32 {
+    step.split_once("/@")
+        .and_then(|(_, suffix)| suffix.split('/').next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+fn same_output(step: &str, output: &str) -> bool {
+    fn path(id: &str) -> impl Iterator<Item = &str> {
+        id.split('/').filter(|part| !part.starts_with('@'))
+    }
+    path(step).eq(path(output))
 }
 
 impl Live {
@@ -122,23 +137,52 @@ impl Live {
         self.records = saved.report.nodes;
         self.rollback = saved.report.rollback;
         self.uncompensated = saved.report.uncompensated;
-        self.summary = Some(match saved.info.status {
-            Status::Succeeded => format!("Run complete · {} succeeded", self.records.len()),
+        self.summary = Some(Ok(saved.info.status));
+    }
+
+    pub fn summary(&self, cols: u16) -> Option<String> {
+        let status = match self.summary.as_ref()? {
+            Ok(status) => status,
+            Err(error) => return Some(error.clone()),
+        };
+        Some(match status {
+            Status::Succeeded => {
+                let skipped = self
+                    .records
+                    .values()
+                    .filter(|r| matches!(r.state, State::Skipped { .. }))
+                    .count();
+                let succeeded = self.records.len() - skipped;
+                if cols < 40 && skipped > 0 {
+                    format!("{succeeded} OK · {skipped} skipped")
+                } else if cols < 30 {
+                    format!("Run complete · {succeeded} OK")
+                } else if skipped == 0 {
+                    format!("Run complete · {succeeded} succeeded")
+                } else {
+                    format!("Run complete · {succeeded} succeeded · {skipped} skipped")
+                }
+            }
             Status::Cancelled => "Run cancelled · u recover".into(),
             Status::Failed => {
                 let failed = self
                     .records
                     .iter()
-                    .find(|(_, r)| matches!(r.state, State::Failed { .. }));
+                    .find(|(_, r)| matches!(r.state, State::Failed { .. } | State::Limited { .. }));
                 let count = self
                     .records
                     .values()
                     .filter(|r| matches!(r.state, State::Blocked { .. }))
                     .count();
-                format!(
-                    "{} failed · {count} blocked · u recover",
-                    failed.map_or("Run", |(id, _)| id)
-                )
+                let (id, state) = failed.map_or(("Run", "failed"), |(id, rec)| {
+                    (id.as_str(), rec.state.label())
+                });
+                let problem = format!("{id} {state}");
+                let detail = format!("{problem} · {count} blocked");
+                [format!("{detail} · u recover"), detail, problem]
+                    .into_iter()
+                    .find(|line| line.chars().count() < usize::from(cols))
+                    .unwrap_or_else(|| format!("Run {state}"))
             }
             Status::RolledBack => {
                 format!("Rolled back · {} without hooks", self.uncompensated.len())
@@ -147,7 +191,7 @@ impl Live {
             Status::RollbackInterrupted => "Rollback interrupted · u recover".into(),
             Status::Interrupted => "Run interrupted · u recover".into(),
             Status::Running | Status::RollingBack => "Snapshot of active run · u refresh".into(),
-        });
+        })
     }
 
     pub fn running(&self) -> bool {
@@ -173,10 +217,10 @@ impl Live {
                     // A failed journal write can leave an unknown intent.
                     // Drop provisional records until a durable read succeeds.
                     *self = Self::default();
-                    self.summary = Some(match result {
+                    self.summary = Some(Err(match result {
                         Ok(Err(err)) => format!("Run error · {err:#}"),
                         _ => "Runner stopped · u recover".into(),
-                    });
+                    }));
                 }
             }
             return true;
@@ -211,55 +255,71 @@ impl Live {
         })
     }
 
-    pub fn record<'a>(&'a self, id: &'a str) -> Option<&'a Record> {
-        let output = self.aliases.get(id)?;
-        if output != id {
-            // A blocked output can hide a member that needs intervention.
-            // Prioritize by outcome, independent of qualified name ordering.
-            let mut important = None;
-            let mut priority = 0;
-            for (_, record) in self.members(id) {
-                let rank = match record.state {
-                    State::Unknown => 4,
-                    State::Failed { .. } => 3,
-                    State::Cancelled => 2,
-                    State::Running => 1,
-                    _ => 0,
-                };
-                if rank > priority {
-                    priority = rank;
-                    important = Some(record);
-                }
-            }
-            if important.is_some() {
-                return important;
-            }
+    // The planned output can be a yet-unused iteration. Recovery may instead
+    // point at an earlier occurrence. Compare all iterations of that output
+    // and any other member that needs attention.
+    fn primary<'a>(&'a self, id: &'a str, undo: bool) -> Option<(&'a str, &'a Record)> {
+        let output = self.aliases.get(id).map_or(id, String::as_str);
+        if !undo && let Some(rec) = self.records.get(id) {
+            return Some((id, rec));
         }
-        self.records.get(output)
+        let records = if undo { &self.rollback } else { &self.records };
+        records
+            .iter()
+            .filter(|(step, _)| step.split('/').next() == Some(id))
+            .filter_map(|(step, rec)| {
+                let rank = match rec.state {
+                    State::Unknown => 7,
+                    State::Failed { .. } | State::Limited { .. } => 6,
+                    State::Cancelled => 5,
+                    State::Running => 4,
+                    _ if !undo && !same_output(step, output) => return None,
+                    State::Succeeded { .. } if !undo => 3,
+                    State::Blocked { .. } => 2,
+                    State::Pending if undo => 1,
+                    State::Skipped { .. } if undo => return None,
+                    State::Skipped { .. } => 1,
+                    State::Pending | State::Succeeded { .. } => 0,
+                };
+                // A chain of inactive rounds points back to its first cause.
+                let n = round(step);
+                let order = if !undo && rank < 3 { u32::MAX - n } else { n };
+                Some(((rank, order), (step.as_str(), rec)))
+            })
+            .max_by_key(|(priority, _)| *priority)
+            .map(|(_, step)| step)
     }
 
-    pub fn label(&self, id: &str) -> &str {
-        let mut undone = false;
-        let mut waiting = false;
-        for (step, rec) in &self.rollback {
-            if step.split('/').next() == Some(id) {
-                match rec.state {
-                    State::Unknown => return "unknown",
-                    State::Failed { .. } => return "undo error",
-                    State::Running => return "undoing",
-                    State::Cancelled => return "cancelled",
-                    State::Blocked { .. } => return "blocked",
-                    State::Succeeded { .. } => undone = true,
-                    State::Pending => waiting = true,
-                    State::Skipped { .. } => (),
-                    State::Limited { .. } => return "limited",
-                }
+    fn focus<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        self.primary(id, true)
+            .or_else(|| self.primary(id, false))
+            .map(|(step, _)| step)
+    }
+
+    pub fn iteration(&self, id: &str) -> Option<u32> {
+        self.focus(id).map(round).filter(|&n| n > 0)
+    }
+
+    // Keep current output and live logs in reach even when an earlier round
+    // printed megabytes. Show the remaining history in numeric round order.
+    pub fn details<'a>(&'a self, id: &'a str) -> Vec<(&'a str, &'a Record)> {
+        let focus = self.focus(id);
+        let mut steps: Vec<_> = self.members(id).collect();
+        steps.sort_by_key(|(step, _)| (Some(*step) != focus, round(step)));
+        steps
+    }
+
+    pub fn label(&self, id: &str) -> &'static str {
+        if let Some((_, rec)) = self.primary(id, true) {
+            match rec.state {
+                State::Unknown => return "unknown",
+                State::Failed { .. } | State::Limited { .. } => return "undo error",
+                State::Running => return "undoing",
+                State::Cancelled => return "cancelled",
+                State::Blocked { .. } => return "blocked",
+                State::Pending => return "undo wait",
+                State::Succeeded { .. } | State::Skipped { .. } => (),
             }
-        }
-        if waiting {
-            return "undo wait";
-        }
-        if undone {
             // A package may contain several distinct effects. One completed
             // undo does not settle an interrupted or partly covered package.
             if self.members(id).any(|(step, forward)| {
@@ -281,9 +341,9 @@ impl Live {
         {
             return "no hook";
         }
-        self.record(id).map_or_else(
+        self.primary(id, false).map_or_else(
             || if self.running() { "pending" } else { "ready" },
-            |r| r.state.label(),
+            |(_, r)| r.state.label(),
         )
     }
 
@@ -365,4 +425,136 @@ fn interrupted_package_undo_stays_partial_until_every_success_is_covered() {
     live.records.insert("box/prompt".into(), done);
     live.passive.insert("box/prompt".into());
     assert_eq!(live.label("box"), "undo done");
+}
+
+#[test]
+fn loop_inspector_keeps_the_active_round_then_lists_numeric_history() {
+    let mut live = Live::default();
+    live.aliases.insert("gen".into(), "gen/@12".into());
+    for i in 1..=12 {
+        let state = match i {
+            1..=9 => State::Succeeded {
+                output: i.to_string().into(),
+            },
+            10 => State::Running,
+            11 => State::Pending,
+            _ => State::Skipped {
+                reason: "inactive".into(),
+            },
+        };
+        live.records.insert(
+            format!("gen/@{i}"),
+            Record {
+                state,
+                ..Record::default()
+            },
+        );
+    }
+    assert_eq!(live.label("gen"), "running");
+    assert_eq!(live.iteration("gen"), Some(10));
+    let details: Vec<_> = live
+        .details("gen")
+        .into_iter()
+        .map(|(id, _)| round(id))
+        .collect();
+    assert_eq!(details, [10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12]);
+    live.records.get_mut("gen/@10").unwrap().state = State::Succeeded {
+        output: "done".into(),
+    };
+    live.records.get_mut("gen/@11").unwrap().state = State::Skipped {
+        reason: "exit".into(),
+    };
+    assert_eq!(live.label("gen"), "succeeded");
+    assert_eq!(live.details("gen")[0].1.state.output(), Some("done"));
+    live.summary = Some(Ok(Status::Succeeded));
+    assert_eq!(live.summary(22).unwrap(), "10 OK · 2 skipped");
+    assert_eq!(
+        live.summary(124).unwrap(),
+        "Run complete · 10 succeeded · 2 skipped"
+    );
+    live.records.get_mut("gen/@10").unwrap().state = State::Limited {
+        error: "max_steps".into(),
+    };
+    live.summary = Some(Ok(Status::Failed));
+    assert_eq!(live.label("gen"), "limited");
+    assert!(live.summary(22).unwrap().starts_with("gen/@10 limited"));
+
+    for record in live.records.values_mut() {
+        record.state = State::Blocked {
+            error: "earlier round unavailable".into(),
+        };
+    }
+    assert_eq!(live.focus("gen"), Some("gen/@1"));
+}
+
+#[test]
+fn repeated_package_preserves_the_output_identity_and_surfaces_limited_members() {
+    let mut live = Live::default();
+    live.aliases.insert("box".into(), "box/@3/end".into());
+    for (step, state) in [
+        (
+            "box/@1/end",
+            State::Succeeded {
+                output: "result".into(),
+            },
+        ),
+        (
+            "box/@2/work",
+            State::Succeeded {
+                output: "intermediate".into(),
+            },
+        ),
+        (
+            "box/@3/end",
+            State::Skipped {
+                reason: "inactive".into(),
+            },
+        ),
+        ("box_extra/@1", State::Unknown),
+    ] {
+        live.records.insert(
+            step.into(),
+            Record {
+                state,
+                ..Record::default()
+            },
+        );
+    }
+    assert_eq!(live.focus("box"), Some("box/@1/end"));
+    live.records.get_mut("box/@2/work").unwrap().state = State::Limited {
+        error: "max_steps".into(),
+    };
+    assert_eq!(live.label("box"), "limited");
+    assert_eq!(live.focus("box"), Some("box/@2/work"));
+}
+
+#[test]
+fn loop_inside_a_package_surfaces_the_specific_hook_that_needs_attention() {
+    let mut live = Live::default();
+    for i in 1..=10 {
+        let step = format!("box/gen/@{i}");
+        let rec = Record {
+            state: State::Succeeded {
+                output: "done".into(),
+            },
+            ..Record::default()
+        };
+        live.records.insert(step.clone(), rec.clone());
+        live.rollback.insert(
+            step,
+            Record {
+                state: match i {
+                    1 => State::Pending,
+                    2 => State::Unknown,
+                    _ => rec.state,
+                },
+                ..Record::default()
+            },
+        );
+    }
+    assert_eq!(live.label("box"), "unknown");
+    assert_eq!(live.details("box")[0].0, "box/gen/@2");
+    live.rollback.get_mut("box/gen/@2").unwrap().state = State::Running;
+    assert_eq!(live.label("box"), "undoing");
+    assert_eq!(live.iteration("box"), Some(2));
 }
