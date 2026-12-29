@@ -230,7 +230,6 @@ mod tests {
 
     fn node(id: &str, inputs: usize) -> Node {
         Node {
-            max_steps: None,
             id: id.into(),
             max_steps: None,
             task: Task::Primitive(Primitive::Shell(Shell {
