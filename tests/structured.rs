@@ -178,6 +178,52 @@ fn malformed_or_untrusted_answers_never_launch_consumers() {
 }
 
 #[test]
+fn rejected_provider_data_stays_out_of_reports_and_history() {
+    for (provider, response, reason) in [
+        (
+            "pi",
+            r#"{"ok":false,"synthetic-private-diagnostic":true}"#,
+            "unexpected field",
+        ),
+        (
+            "codex",
+            r#"{"ok":true,"synthetic-private":1,"\u0073ynthetic-private":2}"#,
+            "unique keys",
+        ),
+        (
+            "pi",
+            r#"{"ok":"synthetic-private"}"#,
+            r#"field "ok": expected boolean"#,
+        ),
+        (
+            "claude",
+            r#"{"type":"result","subtype":"success","is_error":"synthetic-private","structured_output":{"ok":true}}"#,
+            "expected a successful Claude result",
+        ),
+    ] {
+        let folder = fixture(provider);
+        let dir = folder.path();
+        fs::write(
+            dir.join("flow.json"),
+            graph(provider, json!({"ok":true})).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("answer"), response).unwrap();
+        let report = cli(dir, &["run", "flow.json"], 1);
+        let id = report["run_id"].as_str().unwrap();
+        let history = cli(dir, &["show", id, "--history"], 0);
+        let review = &report["nodes"]["review"];
+        let error = review["error"].as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+        let events = history.as_array().unwrap();
+        assert!(events.iter().any(|event| &event["record"] == review));
+        for value in [report, history] {
+            assert!(!value.to_string().contains("synthetic-private"), "{value}");
+        }
+    }
+}
+
+#[test]
 fn ambiguous_examples_and_known_non_boolean_paths_fail_before_dispatch() {
     let folder = fixture("pi");
     let dir = folder.path();

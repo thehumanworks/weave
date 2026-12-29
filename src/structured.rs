@@ -111,9 +111,7 @@ impl Shape {
                         .check(field.get())
                         .with_context(|| format!("field {key:?}"))?;
                 }
-                if let Some(key) = fields.keys().next() {
-                    bail!("unexpected field {key:?}");
-                }
+                ensure!(fields.is_empty(), "unexpected field");
             }
         }
         Ok(())
@@ -134,7 +132,12 @@ pub fn validate(example: &JsonObject) -> Result<()> {
 }
 
 pub(crate) fn check_output(example: &JsonObject, text: &str) -> Result<()> {
-    document::check_json(text).context("expected a single JSON response with unique keys")?;
+    // Parser errors can quote private keys. Only name fields from the example
+    // in diagnostics, since failed responses also reach the run journal.
+    ensure!(
+        document::check_json(text).is_ok(),
+        "expected a single JSON response with unique keys"
+    );
     Shape::example(example)?
         .check(text.trim())
         .context("response does not match output_example")
