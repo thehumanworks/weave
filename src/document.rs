@@ -91,15 +91,31 @@ impl Document {
         &self.path
     }
 
+    /// True once opened or published, even if directory sync failed.
+    pub fn is_published(&self) -> bool {
+        self.original.is_some()
+    }
+
     /// Only replace the file with a document that the editor can reopen.
     /// Open inputs are allowed so intermediate sketches can be shared.
     pub fn save(&mut self) -> Result<()> {
+        self.save_with_sync(File::sync_all)
+    }
+
+    fn save_with_sync(&mut self, sync: impl Fn(&File) -> io::Result<()>) -> Result<()> {
         self.workflow.draft()?;
         let bytes = encode(&self.workflow)?;
-        replace(&self.path, self.original.as_deref(), &bytes)
+        let dir = replace(&self.path, self.original.as_deref(), &bytes, &sync)
             .with_context(|| format!("cannot save {}", self.path.display()))?;
+        // The new bytes are visible. Retry against them even if the directory
+        // flush fails. Keep the writer lock through that flush.
         self.original = Some(bytes);
-        Ok(())
+        sync(&dir).with_context(|| {
+            format!(
+                "File published but directory sync failed. Save {} again to confirm durability",
+                self.path.display()
+            )
+        })
     }
 }
 
@@ -123,7 +139,12 @@ fn read_file(path: &Path) -> Result<Option<(Vec<u8>, Permissions)>> {
     Ok(Some((bytes, metadata.permissions())))
 }
 
-fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+fn replace(
+    path: &Path,
+    original: Option<&[u8]>,
+    bytes: &[u8],
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<File> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -143,7 +164,7 @@ fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
     if let Some((_, permissions)) = current {
         temp.as_file().set_permissions(permissions)?;
     }
-    temp.as_file().sync_all()?;
+    sync(temp.as_file())?;
     let result = if original.is_some() {
         temp.persist(path)
     } else {
@@ -151,7 +172,7 @@ fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
     };
     // Drop the temporary file now, even if the caller retains the error.
     result.map_err(|e| e.error)?;
-    Ok(())
+    Ok(dir)
 }
 
 enum Shape {
@@ -223,4 +244,50 @@ impl<'de> Visitor<'de> for Shape {
     fn visit_str<E>(self, _: &str) -> Result<Self, E> {
         Ok(self)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sync_errors_preserve_the_revision_visible_to_other_writers() -> Result<()> {
+    use std::fs::{self, TryLockError};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flow.json");
+    let mut doc = Document::create(&path, Workflow::default());
+    for schema in ["first", "second"] {
+        doc.workflow.schema = Some(schema.into());
+        let before = doc.original.clone();
+        let fail = || io::Error::from_raw_os_error(libc::EIO);
+        let err = doc
+            .save_with_sync(|file| {
+                assert!(file.metadata()?.is_file());
+                Err(fail())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot save"));
+        assert_eq!(doc.original, before);
+        assert_eq!(fs::read(&path).ok(), before);
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            usize::from(before.is_some())
+        );
+
+        let err = doc
+            .save_with_sync(|file| {
+                if file.metadata()?.is_file() {
+                    return file.sync_all();
+                }
+                assert!(matches!(
+                    File::open(dir.path())?.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                Err(fail())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("directory sync failed"));
+        assert!(doc.is_published());
+        assert_eq!(Document::open(&path)?.workflow, doc.workflow);
+        doc.save()?;
+    }
+    Ok(())
 }

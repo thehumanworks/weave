@@ -66,6 +66,7 @@ fn open_preserves_unplaced_unwired_draft_and_save_replaces_atomically() -> Resul
     fs::set_permissions(&path, Permissions::from_mode(0o640))?;
     let original = File::open(&path)?;
     let mut doc = Document::open(&path)?;
+    assert!(doc.is_published());
     assert_eq!(doc.path(), path);
     assert_eq!(doc.workflow.nodes[0].position, None);
     assert_eq!(fs::read(&path)?, DRAFT);
@@ -115,10 +116,13 @@ fn conflicts_preserve_disk_and_draft_even_on_reformat_delete_or_symlink_swap() -
     assert!(Document::open(&path).is_err());
     let mut doc = Document::create(&path, Workflow::default());
     assert!(!path.exists());
+    assert!(!doc.is_published());
     doc.save()?;
+    assert!(doc.is_published());
     let original = fs::read(&path)?;
     let mut other = Document::create(&path, parse(DRAFT)?);
     assert!(other.save().is_err());
+    assert!(!other.is_published());
     assert_eq!(fs::read(&path)?, original);
 
     doc.workflow = parse(DRAFT)?;
