@@ -84,11 +84,19 @@ struct Snapshot {
     selected: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Renderer {
+    TextOnly,
+    Text,
+    Kitty,
+}
+
 struct Editor {
     doc: Document,
     draft: Draft,
     selected: usize,
     camera: Position,
+    renderer: Renderer,
     grab: Option<Grab>,
     mode: Mode,
     undo: VecDeque<Snapshot>,
@@ -123,6 +131,7 @@ impl Editor {
             jobs,
             selected: 0,
             camera: Position::default(),
+            renderer: Renderer::TextOnly,
             grab: None,
             mode: Mode::Canvas,
             undo: VecDeque::new(),
@@ -519,7 +528,9 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
         pixel_width: 0,
         pixel_height: 0,
     };
-    let mut kitty = term.kitty();
+    if term.kitty() {
+        editor.renderer = Renderer::Kitty;
+    }
     let mut pending = None;
     let mut redraw = true;
     let mut bytes = Vec::new();
@@ -531,7 +542,12 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
             "terminal reports an excessive size"
         );
         let view = View::new(current);
-        if size != current || kitty != term.kitty() {
+        if !term.kitty() && editor.renderer != Renderer::TextOnly {
+            editor.renderer = Renderer::TextOnly;
+            redraw = true;
+            last = None;
+        }
+        if size != current {
             if size.cols != current.cols || size.rows != current.rows {
                 editor.grab = None;
                 if let Mode::Wire { tip, .. } = &mut editor.mode {
@@ -547,7 +563,6 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
                 }
             }
             size = current;
-            kitty = term.kitty();
             redraw = true;
             last = None;
         }
@@ -574,7 +589,7 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
         if redraw {
             bytes.clear();
             bytes.extend_from_slice(b"\x1b[?2026h");
-            let frame = editor.draw(view, size, kitty, &mut pixels, &mut bytes);
+            let frame = editor.draw(view, size, &mut pixels, &mut bytes);
             frame.write(last.as_ref(), &mut bytes);
             bytes.extend_from_slice(b"\x1b[0m\x1b[?2026l");
             output.write_all(&bytes)?;

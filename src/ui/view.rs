@@ -167,6 +167,13 @@ impl View {
                 }
             }
         } else if matches!(e.mode, Mode::Canvas)
+            && y < self.y
+            && x >= i32::from(self.cols) - 7
+            && !e.live.running()
+            && e.renderer != Renderer::TextOnly
+        {
+            return Some(Action::ToggleRenderer);
+        } else if matches!(e.mode, Mode::Canvas)
             && x >= i32::from(self.w)
             && y >= self.y
             && y < self.bar() - 1
@@ -178,20 +185,14 @@ impl View {
 }
 
 impl Editor {
-    pub fn draw(
-        &mut self,
-        view: View,
-        size: Size,
-        kitty: bool,
-        pixels: &mut Pixels,
-        out: &mut Vec<u8>,
-    ) -> Grid {
+    pub fn draw(&mut self, view: View, size: Size, pixels: &mut Pixels, out: &mut Vec<u8>) -> Grid {
         let mut grid = Grid::new(view.cols, view.rows, style(INK, BG));
         let canvas = matches!(
             self.mode,
             Mode::Canvas | Mode::Place { .. } | Mode::Wire { .. }
         );
 
+        let kitty = self.renderer == Renderer::Kitty;
         if !kitty || !canvas || !view.usable() {
             pixels.clear(out);
         }
@@ -475,6 +476,7 @@ Arrows   Move one cell
 m   Move by tap or arrows
 h j k l   Pan left, down, up, right
 f   Frame graph or center selection
+t   Toggle text / Kitty, or tap KITTY
 
 Wiring
 w   Choose a target for selected output

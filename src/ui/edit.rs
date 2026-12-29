@@ -66,6 +66,7 @@ pub(super) enum Action {
     Scroll(isize),
     Page(isize),
     Center,
+    ToggleRenderer,
     Back,
     Save,
     SaveQuit,
@@ -98,6 +99,7 @@ impl Action {
             Key::Char('z') | Key::Ctrl('z') => Undo,
             Key::Char('y') | Key::Ctrl('y') => Redo,
             Key::Char('f') => Center,
+            Key::Char('t') => ToggleRenderer,
             Key::Char(' ') => Menu,
             Key::Char('?') => Help,
             Key::Char('q') => Quit,
@@ -424,6 +426,14 @@ impl Editor {
                 self.escape();
                 self.notice("Stopping…");
             }
+            ToggleRenderer => {
+                self.escape();
+                self.renderer = match self.renderer {
+                    Renderer::Kitty => Renderer::Text,
+                    Renderer::Text => Renderer::Kitty,
+                    Renderer::TextOnly => anyhow::bail!("Kitty graphics unavailable"),
+                };
+            }
             Reload if !self.dirty() => self.action(Read, view)?,
             Reload => {
                 let mut m = edit::Menu::new("Discard edits and reload?");
@@ -434,6 +444,7 @@ impl Editor {
             Read => {
                 ensure!(!self.live.running(), "Stop the run before reloading");
                 let mut fresh = Self::load(Document::open(self.doc.path())?, self.jobs)?;
+                fresh.renderer = self.renderer;
                 fresh.selected = self
                     .selected()
                     .ok()
@@ -486,6 +497,9 @@ impl Editor {
         m.add('y', "Redo", Redo);
         m.add('v', "Validate", Validate);
         m.add('f', "Frame workflow", Center);
+        if self.renderer != Renderer::TextOnly {
+            m.add('t', "Switch text / Kitty", ToggleRenderer);
+        }
         m.add('o', "Reload file", Reload);
         m.add('c', "Save a copy", Field(edit::Field::SaveAs));
         m.add('?', "Keyboard help", Help);

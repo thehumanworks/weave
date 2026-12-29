@@ -77,6 +77,12 @@ def test(binary, root):
         assert ui.image is None
         ui.send(b"\x1b")
         assert ui.image is not None
+        ui.send(b"t")
+        ui.send(b"o")
+        ui.find("TEXT")
+        assert ui.image is None
+        ui.tap("TEXT")
+        assert ui.image is not None
         ui.pointer(x + 1, y)
         # Multiple SGR drags can arrive in a single read over SSH. Require
         # the last preview without replaying every obsolete bitmap.
@@ -87,6 +93,15 @@ def test(binary, root):
         ui.wait_for(lambda t: t.splitlines()[y + 1].find("diff         shell") == x + 2)
         assert 0 < ui.commands - count < len(moves)
         ui.pointer(x + 3, y + 1, "up")
+        # An emulator can accept the protocol yet draw it incorrectly.
+        # Switch renderer without reopening or disturbing the unsaved move.
+        ui.tap("KITTY")
+        ui.find("TEXT")
+        ui.find("●")
+        assert ui.image is None
+        ui.send(b"t")
+        ui.find("KITTY")
+        assert ui.image is not None
         ui.send(b"s")
         moved = json.loads(graph.read_text())
         pos = original["nodes"][0]["position"]
@@ -98,11 +113,15 @@ def test(binary, root):
         ui.wait_for("TEXT")
         assert ui.image is None
         ui.find("●")
+        ui.send(b"t")
+        assert ui.image is None
         ui.send(b"z")
         ui.send(b"s")
         assert json.loads(graph.read_text()) == original
         assert ui.commands == count
-    print("PASS Kitty probe, zlib/RGBA placement, drag, cache and late-error fallback")
+    print(
+        "PASS Kitty probe, RGBA placement, drag, cache, display switch and late-error fallback"
+    )
 
 
 if __name__ == "__main__":
