@@ -305,8 +305,13 @@ fn stalled_body_closes_on_cancellation_or_deadline() -> Result<()> {
         let err = exchange(timeout, |socket, cancel| {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{{")?;
             cancel.store(cancel_now, Ordering::Relaxed);
-            // Server sees EOF without releasing the rest of the body.
-            assert_eq!(socket.read(&mut [0; 1])?, 0);
+            // Cancelling before the client reads the partial response can
+            // close TCP with a reset. Both that and EOF prove disconnection.
+            match socket.read(&mut [0; 1]) {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                Err(e) => return Err(e.into()),
+            }
             Ok(())
         })?
         .unwrap_err();
