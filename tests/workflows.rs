@@ -257,6 +257,7 @@ fn sibling_pipes_do_not_survive_exec() {
     fs::write(dir.path().join("many.json"), graph.to_string()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_weave"))
         .current_dir(dir.path())
+        .env("WEAVE_STATE_DIR", dir.path().join("state"))
         .args(["run", "many.json", "-j", "32"])
         .output()
         .unwrap();

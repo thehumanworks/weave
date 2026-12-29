@@ -16,6 +16,9 @@
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
+            # Keep the SQLite version and compile options identical to Cargo.
+            # Nixpkgs' cargo setup hook otherwise selects a system library.
+            preBuild = "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
             nativeCheckInputs = [ pkgs.git ];
             meta.mainProgram = "weave";
           };
