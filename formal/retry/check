@@ -39,7 +39,8 @@ cp ../Diamond.tla ./*.tla ./*.cfg "$work/"
     run_model Retry Unselected 13 'Action property ValidChanges is violated.'
     run_model Automatic Automatic 0 'No error has been found.'
     run_model Automatic Retained 12 'Invariant CorrectDecision is violated.'
-    if [ "$*" = --traces ]; then cat Pending.log Stale.log Unselected.log Retained.log; fi
+    run_model Automatic Cancelled 12 'Invariant CorrectDecision is violated.'
+    if [ "$*" = --traces ]; then cat Pending.log Stale.log Unselected.log Retained.log Cancelled.log; fi
     awk -F '"' 'BEGIN {OFS="\t"} NF != 9 {exit 1} {print $2,$4,$6,$8}' edges > rows
     test -s rows
     sort -u rows > transitions.tsv

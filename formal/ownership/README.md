@@ -50,7 +50,14 @@ has stopped. Each success represents one effect and each failure represents
 a safe retry. Shell commands can make partial changes even on failure.
 Weave cannot guarantee exactly-once effects for arbitrary commands.
 
-Test real processes against the same run. Race two writers and reject a
+[Rust](../../src/recovery/journal.rs) uses even revisions for committed
+changes. An abandoned owner maps to the odd revision between commits. A
+shared lock and a pinned read transaction let multiple readers observe this
+without writing. A writer holds the exclusive lock, rechecks the requested
+revision and commits against the last even revision. Once all orphaned
+attempts are resolved, starting work requires a separate decision.
+
+[Exercise real processes](../../tests/recovery.py) against the same run. Race two writers and reject a
 stale resolution after a second crash. Kill the owner before launch and
 after a child writes a marker. In both cases reopen, check that recovery
 starts no child and verify the marker count. Exercise both resolutions,

@@ -1,8 +1,8 @@
 ---------------------------- MODULE Automatic ----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANT IgnoreOrigin
-ASSUME IgnoreOrigin \in BOOLEAN
+CONSTANT Defect
+ASSUME Defect \in {"none", "origin", "cancel"}
 
 \* One run, up to two retries. Keep the same scheduler and selection rules.
 VARIABLES run, phase, last, starts, inputs, retries, request, archive
@@ -31,8 +31,9 @@ Finish ==
     /\ LET new == Failed' \ Failed
        IN  /\ cancelled' = IF stop' THEN cancelled \cup new ELSE cancelled
            /\ sawFailure' = (sawFailure \/ (new # {} /\ ~stop'))
-    /\ frozen' = (Terminal' /\ Failed' # {} /\ cancelled' = {} /\ ~stop'
-                  /\ optedIn /\ HasHook' /\ (IgnoreOrigin \/ sawFailure'))
+    /\ frozen' = (Terminal' /\ Failed' # {} /\ ~stop'
+                  /\ optedIn /\ HasHook' /\ (Defect = "origin" \/ sawFailure')
+                  /\ (Defect # "cancel" \/ cancelled' = {}))
 
 \* Every scheduler invocation starts with a clean failure flag.
 Begin ==
@@ -65,7 +66,7 @@ Next == Uninterrupted \/ (~frozen /\ Recover)
 CorrectDecision ==
     /\ cancelled \subseteq Failed /\ inherited \subseteq Failed
     /\ sawFailure = ((Failed \ inherited) \ cancelled # {})
-    /\ frozen = (Terminal /\ optedIn /\ HasHook /\ ~stop /\ cancelled = {}
-                 /\ Failed \ inherited # {})
+    /\ frozen = (Terminal /\ optedIn /\ HasHook /\ ~stop
+                 /\ (Failed \ inherited) \ cancelled # {})
 Permanent == [][frozen => UNCHANGED vars]_vars
 =============================================================================

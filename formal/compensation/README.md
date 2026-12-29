@@ -8,7 +8,9 @@ after an intentional model change and review the fixture diff.
 `a b c d`. Both `b` and `c` depend on `a`, and `d` needs both. Forward work
 can fail, be retried or lose its result. Rollback starts only when no
 forward step is ready, running or unresolved. It permanently freezes the
-run, even if there are no hooks.
+run, even if there are no hooks. The implementation declines a rollback
+with no eligible hooks before freezing. An operator can cancel unstarted
+forward steps in the transaction that freezes a quiescent interrupted run.
 
 One worker visits confirmed successes in reverse plan order, skipping
 steps without hooks. It saves an intent before each call. A recorded
@@ -40,3 +42,13 @@ with all 16 hook sets. Each tab-separated row gives successful nodes,
 nodes with hooks and the observed acknowledgement order. A dash means
 empty. This fixture checks order in Rust. The model separately explores
 crashes, recovery and retries on this bounded graph.
+
+## Mapping recovery decisions
+
+An interrupted hook maps to an unacknowledged intent. A failed hook that
+already had its effect also needs reconciliation. The operator can confirm it
+with `resolve --undone`. The model's ordinary failure transition assumes the
+effect can safely be retried. It cannot ensure that this is true for a real
+command. For an already frozen run the next durable change is the next
+intent. A rejected commit leaves the old hook and its verification option
+intact. The [crash tests](../../tests/recovery.py) check this boundary.

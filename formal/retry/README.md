@@ -39,7 +39,7 @@ failure policies and all 16 hook sets. The last outcome freezes the run
 for automatic rollback only if all of these conditions hold.
 
 - The workflow opts in and at least one successful step has a hook.
-- The final status is failed and the scheduler sees no stop request.
+- Every step is terminal and the scheduler sees no stop request in this invocation.
 - A worker failed during this invocation. An early failure counts even
   if a successful sibling returns last.
 
@@ -54,7 +54,8 @@ An operator's `resolve --failed` can leave the run failed. It never starts
 automatic rollback. If pending work remains, resume starts a new invocation
 and only subsequent worker failures count. Cancellation is sampled at the
 final outcome. A cancelled worker remains distinct from ordinary failures
-across scoped retries. The model omits signal timing and multiple unknown
+across scoped retries. A cancellation retained from an earlier invocation
+cannot suppress the policy on a new failure. The model omits signal timing and multiple unknown
 intents. The [ownership](../ownership/) and [compensation](../compensation/)
 checks cover recovery and hook execution separately.
 
@@ -66,6 +67,7 @@ checks cover recovery and hook execution separately.
 | [Restore a sibling by name](Stale.cfg) | Run 1 and a fresh run 2 both reach `SFSB`. Retrying Claude gives `SPSP → SRSP → SSSP → SSSR`. Pi reads Claude from run 2 and Codex from run 1. Checking consumed inputs alone lets TLC reach the bad launch. |
 | [Retry every failure for a named request](Unselected.cfg) | Retrying Codex at `SFFB` gives `SPPP`. Only Codex should reopen, giving `SFPB`. |
 | [Count a retained failure](Retained.cfg) | Only Codex has a hook. With automatic rollback enabled, `SFFB → SFPB → SFRB → SFSB` wrongly freezes the run and would undo the successful Codex repair. Claude failed before the retry. |
+| [Count a retained stop](Cancelled.cfg) | With a hook on Diff, Codex fails, then Claude is cancelled. Retry only Codex and let it fail again. Requiring zero cancelled steps would leave Diff in effect despite the new failure. |
 
 ## Comparing Rust with TLC
 
@@ -85,4 +87,6 @@ hook never runs during the successful repair and Claude can still retry.
 The TSV omits identity and payloads. Use distinct output bytes per run and
 count launches separately. In the stale witness, both inputs to Pi must
 come from run 2 and only Claude and Pi should start during the retry.
-Also exercise a dependency used solely as a gate in a compiled package.
+The [real-process checks](../../tests/recovery.rs) include both automatic
+rollback counterexamples, a dependency used solely as a package gate,
+and a cancelled sibling left at attempt zero.
