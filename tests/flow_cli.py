@@ -103,6 +103,17 @@ def held():
                 yield owner, child
 
 
+def wait_for(first, status):
+    (summary,) = cli("runs")
+    deadline = time.monotonic() + 10
+    while True:
+        nodes = cli("show", summary["run_id"])["nodes"]
+        if nodes[first]["status"] == status:
+            return nodes
+        assert time.monotonic() < deadline, nodes
+        time.sleep(0.01)
+
+
 def exclusion(late):
     # An unrelated delivery fails. The consumer of the false arm must still
     # skip, even when that failure arrives before the guard finishes.
@@ -118,14 +129,7 @@ def exclusion(late):
     ])
     first, status = ("extra", "failed") if late == "source" else ("pick", "succeeded")
     with held() as (owner, child):
-        (summary,) = cli("runs")
-        deadline = time.monotonic() + 10
-        while True:
-            nodes = cli("show", summary["run_id"])["nodes"]
-            if nodes[first]["status"] == status:
-                break
-            assert time.monotonic() < deadline, nodes
-            time.sleep(0.01)
+        nodes = wait_for(first, status)
         assert nodes[late]["status"] == "running"
         assert nodes["excluded"]["status"] in ("pending", "skipped")
         child.sendall(b"+")
@@ -135,28 +139,27 @@ def exclusion(late):
     assert json.loads(done["nodes"]["bundle"]["output"]) == {"active": True}
 
 
-# The generator receives two inputs, including the previous decision's entire
-# object. Its consumers get one JSON value each. Store both as shell evidence.
-GENERATE = r"""
+UNDO = NO_KEY + r"""printf '%s ' "$WEAVE_STEP_ID" >> undo; cat >> undo; echo >> undo"""
+
+
+def loop(rounds=4, budget=3, interrupt=False):
+    # The generator receives the previous decision's entire object and the
+    # invariant rules. Record stdin before failing or waiting for a crash.
+    pause = 'if test "$i" = 2 && test "$WEAVE_ATTEMPT" = 1; then ' + WAIT + 'fi'
+    generate = r"""
 set -eu
 i=${WEAVE_STEP_ID##*@}
 cat > "$WEAVE_RUN_ID.in.$i.$WEAVE_ATTEMPT"
 if test -f fail; then rm fail; exit 1; fi
-%s
+""" + (pause if interrupt else "") + r"""
 n=0
 if test -f "$WEAVE_RUN_ID.n"; then read -r n < "$WEAVE_RUN_ID.n"; fi
 n=$((n+1))
 echo "$n" > "$WEAVE_RUN_ID.n"
 approved=false
 if test "$n" -ge 3; then approved=true; fi
-printf '{"run":"%%s","draft":%%s,"approved":%%s}' "$WEAVE_RUN_ID" "$n" "$approved"
+printf '{"run":"%s","draft":%s,"approved":%s}' "$WEAVE_RUN_ID" "$n" "$approved"
 """
-UNDO = NO_KEY + r"""printf '%s ' "$WEAVE_STEP_ID" >> undo; cat >> undo; echo >> undo"""
-
-
-def loop(rounds=4, budget=3, interrupt=False):
-    pause = 'if test "$i" = 2 && test "$WEAVE_ATTEMPT" = 1; then ' + WAIT + 'fi\n'
-    generate = GENERATE % (pause if interrupt else "")
     workflow([
         node("seed", "json_input", value={"draft": 0}),
         node("context", "text_input", value="check\nunits"),
@@ -240,25 +243,34 @@ def attempt_limit():
     saved = cli("retry", run, "--from", "generate/@1", code=1)
     nodes = saved["nodes"]
     assert nodes["generate/@1"]["attempt"] == 2 and nodes["generate/@2"]["attempt"] == 1
-    assert nodes["generate/@3"]["status"] == "limited" and nodes["generate/@3"]["attempt"] == 0
-    assert not Path(f"{run}.in.3.1").exists() and not Path(f"{run}.published").exists()
-    cli("retry", run, code=2)
+    check_limit(saved)
     check_rounds(cli("retry", run, "--all"))
 
 
-def interrupted_round():
-    loop(budget=4, interrupt=True)
+def check_limit(saved):
+    run = saved["run_id"]
+    refused = saved["nodes"]["generate/@3"]
+    assert refused["status"] == "limited" and refused["attempt"] == 0
+    assert not Path(f"{run}.in.3.1").exists() and not Path(f"{run}.published").exists()
+    cli("retry", run, code=2)
+
+
+def interrupted_round(budget):
+    loop(budget=budget, interrupt=True)
     with held() as (owner, child):
         run, revision = crash(owner, "generate/@2")
         child.sendall(b"-")
         assert child.recv(1) == b""
     before = cli("show", run)["nodes"]
     cli("resolve", run, "generate/@2", "--revision", revision, "--failed")
-    fixed = cli("retry", run, "--from", "generate/@2")
-    check_rounds(fixed, repaired=2)
+    result = cli("retry", run, "--from", "generate/@2", code=1 if budget == 3 else 0)
     for name, record in before.items():
         if record["status"] == "succeeded":
-            assert fixed["nodes"][name] == record
+            assert result["nodes"][name] == record
+    if budget == 3:
+        check_limit(result)
+    else:
+        check_rounds(result, repaired=2)
 
 
 ARMS = ["tax", "legal", "audit", "manual"]
@@ -267,18 +279,20 @@ MODEL = "gpt-6-luna"
 SCORES = [0.7, 0.95, 0.7, 0.5]
 
 
-def reviewers(**options):
+def reviewers(hold=None, **options):
     arms = [dict(id=name, name=name.title(), threshold=0.5,
                  description=f"The ticket requires {name} review.") for name in ARMS]
-    review = r"""
-cat >> "$WEAVE_STEP_ID.in"
-if test -f "fail-$WEAVE_STEP_ID"; then exit 1; fi
-printf 'reviewed by %s' "$WEAVE_STEP_ID"
-"""
+
+    def reviewer(name):
+        pause = 'if test "$WEAVE_ATTEMPT" = 1; then ' + WAIT + 'fi; ' if hold == name else ""
+        command = ('cat >> "$WEAVE_STEP_ID.in"; ' + pause
+                   + 'test ! -f "fail-$WEAVE_STEP_ID" && printf "reviewed by %s" "$WEAVE_STEP_ID"')
+        return shell(name, command, inputs={"in": "text"})
+
     workflow([
         node("ticket", "text_input", value=MESSAGE),
         node("route", "decision", mode="model", arms=arms, timeout_ms=15000, **options),
-        *(shell(name, review, inputs={"in": "text"}) for name in ARMS),
+        *map(reviewer, ARMS),
         node("bundle", "join", inputs=dict.fromkeys(ARMS, "text")),
         shell("publish", "tee published", inputs={"in": "json"}, output="json"),
     ], [
@@ -387,6 +401,16 @@ def refusal(http):
         assert cli("show", saved["run_id"]) == saved
 
 
+def partial_join(late, first):
+    reviewers(hold=late, top_k=2)
+    with replay(answer(SCORES)), held() as (owner, child):
+        nodes = wait_for(first, "succeeded")
+        assert nodes[late]["status"] == "running" and nodes["bundle"]["status"] == "pending"
+        assert not Path("published").exists()
+        child.sendall(b"+")
+        routed(report(owner), SCORES, ["tax", "legal"])
+
+
 def selective_retry():
     reviewers(top_k=2)
     broken = Path("fail-legal")
@@ -426,6 +450,21 @@ def interrupted_decision():
         routed(done, SCORES, ["legal"])
 
 
+def interrupted_reviewer():
+    reviewers(hold="legal", top_k=1)
+    with replay(answer(SCORES)):
+        with held() as (owner, child):
+            run, revision = crash(owner, "legal")
+            child.sendall(b"-")
+            assert child.recv(1) == b""
+        committed = cli("show", run)["nodes"]["route"]
+        cli("resolve", run, "legal", "--revision", revision, "--failed")
+        done = cli("retry", run, "--from", "legal")
+        assert done["nodes"]["route"] == committed
+        assert done["nodes"]["legal"]["attempt"] == 2
+        routed(done, SCORES, ["legal"])
+
+
 def transport_guard():
     reviewers()
     failed = cli(*RUN, code=1)
@@ -460,7 +499,8 @@ if __name__ == "__main__":
         sys.exit("Python assertions must be enabled")
     cases(args.weave.resolve(strict=True), [
         (exclusion, "source"), (exclusion, "extra"),
-        (repeat_and_undo,), (iteration_limit,), (attempt_limit,), (interrupted_round,),
+        (repeat_and_undo,), (iteration_limit,), (attempt_limit,),
+        (interrupted_round, 3), (interrupted_round, 4),
     ])
     if args.transport:
         # A production executable ignores the fixture port. Reject a mistaken
@@ -476,8 +516,8 @@ if __name__ == "__main__":
             (selection, [0.1] * 4, {}, []),
             (selection, [0.1] * 4, {"fallback": "manual"}, ["manual"]),
             (selection, SCORES, {"top_k": 1}, ["legal"]),
-            (selection, SCORES, {"top_k": 2}, ["tax", "legal"]),
+            (partial_join, "tax", "legal"), (partial_join, "legal", "tax"),
             (selection, SCORES, {}, ARMS),
             (refusal, 200), (refusal, 503),
-            (selective_retry,), (interrupted_decision,),
+            (selective_retry,), (interrupted_decision,), (interrupted_reviewer,),
         ])
