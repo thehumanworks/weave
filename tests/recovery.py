@@ -117,11 +117,15 @@ def crash(*args, step="make", attempt=1, effect=True):
 
     # A revision observed before the owner died cannot settle its orphan.
     cli("resolve", run, step, "--failed", "--revision", str(live["revision"]), code=2)
+    assert_frozen(run, unknown)
+    return run, str(unknown["revision"])
+
+
+def assert_frozen(run, unknown):
     for command in ("resume", "retry", "rollback", "forget"):
         cli(command, run, code=2)
     cli("retry", run, "--all", code=2)
     assert cli("show", run) == unknown
-    return run, str(unknown["revision"])
 
 
 def forward():
@@ -318,6 +322,61 @@ with socket.socket(socket.AF_UNIX) as gate:
     ]
 
 
+def lost_media_result(decision):
+    graph = {"version": 1, "nodes": [
+        {"id": "read", "task": {"kind": "file_input", "path": "source", "format": "image"}},
+        {"id": "save", "task": {
+            "kind": "file_output", "path": "dest", "format": "image", "overwrite": True,
+            "compensate": "cat > undone",
+        }},
+        {"id": "use", "task": {
+            "kind": "shell", "inputs": {"value": "image"}, "command": TRACE + "cat > received",
+        }},
+    ], "edges": [{"from": "read.out", "to": "save.in"}, {"from": "save.out", "to": "use.value"}]}
+    Path("test.json").write_text(json.dumps(graph))
+    # Invalid UTF-8 and NULs past the text output limit.
+    payload = bytes(range(256)) * 4097
+    Path("source").write_bytes(payload)
+    dest = Path("dest")
+    dest.write_bytes(b"old")
+    assert not cli("runs")
+    with reject("save", "succeeded"):
+        error = cli("run", "test.json", code=2)
+    assert "foreign key" in error["error"].lower() and dest.read_bytes() == payload
+
+    # Keep proof of publication while a peer replaces the destination.
+    proof = dest.rename("proof")
+    dest.write_bytes(b"peer")
+    Path("source").unlink()
+    (summary,) = cli("runs")
+    run = summary["run_id"]
+    saved = cli("show", run)
+    assert saved["status"] == "interrupted" and saved["nodes"]["save"]["status"] == "unknown"
+    assert saved["nodes"]["use"]["status"] == "pending"
+    assert_frozen(run, saved)
+    assert dest.read_bytes() == b"peer"
+    resolve = ("resolve", run, "save", "--revision", str(saved["revision"]))
+    if decision == "--output":
+        cli(*resolve, "--output", "missing", code=2)
+        resolved = cli(*resolve, "--output", proof)
+        assert resolved["nodes"]["save"]["output"]["bytes"] == len(payload)
+    else:
+        resolved = cli(*resolve, "--failed")
+        assert resolved["nodes"]["use"]["status"] == "blocked"
+    proof.unlink()
+    assert dest.read_bytes() == b"peer" and not Path("received").exists()
+    if decision == "--output":
+        done = cli("resume", run)
+        assert done["nodes"]["save"]["attempt"] == 1 and dest.read_bytes() == b"peer"
+    else:
+        done = cli("retry", run)
+        assert done["nodes"]["save"]["attempt"] == 2 and dest.read_bytes() == payload
+    assert done["success"] and Path("received").read_bytes() == payload
+    assert Path("launches").read_text() == "use forward 1\n"
+    assert cli("rollback", run)["status"] == "rolled_back"
+    assert Path("undone").read_bytes() == payload
+
+
 def lost_undo_result():
     graph = json.loads(Path("test.json").read_text())
     graph["nodes"][1]["task"]["command"] = "cat >/dev/null; exit 1"
@@ -390,6 +449,8 @@ if __name__ == "__main__":
         (abandon_pending,),
         (reject_undo,),
         (two_orphans,),
+        (lost_media_result, "--output"),
+        (lost_media_result, "--failed"),
         (lost_undo_result,),
         (reject_commit, "running"),
         (reject_commit, "succeeded"),
