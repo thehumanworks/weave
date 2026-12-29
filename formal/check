@@ -52,3 +52,8 @@ else
     diff -u transitions.tsv "$work/transitions.tsv"
 fi
 awk '{states[$1]++} END {print length(states), "projected states,", NR, "transitions"}' transitions.tsv
+
+# Crash recovery has no generated fixture to refresh.
+if [ "$*" = --update ]; then ./ownership/check; else ./ownership/check "$@"; fi
+./retry/check "$@"
+./compensation/check "$@"

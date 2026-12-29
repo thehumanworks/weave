@@ -95,3 +95,19 @@ request. It cannot prove signal delivery, callback behaviour or OS timeouts.
 Run `cargo test --locked --lib all_small_dags -- --nocapture`. The search
 visited 21,656 states across graph and capacity choices and checked 45,962
 actions. Both kinds of worker return can lead to the same cancelled state.
+
+### Durability and recovery
+
+The same check runs three additional bounded models. Each explains its
+assumptions, expected counterexamples and how its decisions map to the engine.
+
+* [Ownership](ownership/README.md) covers exclusive claims, intent before
+  launch, orphaned effects, revision checks and manual reconciliation.
+* [Retry](retry/README.md) extends the diamond to selective retry, retained
+  failures and full restart.
+* [Compensation](compensation/README.md) covers reverse dependency order,
+  stopping after an uncertain hook and the limits of progress without an operator.
+
+These are separate abstractions. TLC does not simulate SQLite, the kernel,
+the filesystem or a real command. See [the recovery design](../docs/recovery-design.md)
+for the checks required at those boundaries.

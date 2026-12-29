@@ -1,0 +1,58 @@
+# Selective retry and fresh runs
+
+Run `nix develop -c ./formal/retry/check` at the repository root. Add
+`--traces` to see all three counterexamples. After a deliberate change,
+use `--update` and review the [fixture](transitions.tsv) diff.
+
+[Retry.tla](Retry.tla) uses [Diamond](../Diamond.tla) for the immutable
+plan, two worker slots, launches, outcomes and fresh reset. TLC explores up
+to two logical runs with up to two retries each. This covers retrying each
+failed reviewer in turn, repeated failure and retry after a fresh run.
+These bounds only limit exploration. TLC 2.19 generated 2,148 states and
+found 1,134 distinct states.
+
+- A command requires quiescence. Every step must have succeeded (S), failed
+  (F) or become blocked (B). For retry eligibility F also covers cancellation.
+- Retry reopens the named failure or all failures by default. It resets
+  their launch counters and consumed inputs. It reopens blocked descendants
+  only where no retained failure remains upstream. Successes keep their
+  values, inputs and launch counts in the same run.
+- Fresh increments the run ID. All steps become pending (P) with empty
+  input histories. The model keeps old results visible to test isolation.
+  Each launch (R) must consume the successful value of each named parent
+  from the current run.
+
+[Check.cfg](Check.cfg) checks each transition against the requested name.
+The blocking invariant checks direct parents independently of the retry
+code's transitive closure. Weak fairness for launches and completions gives
+eventual quiescence after the last command. Each attempt has finitely many
+launches and each worker must deliver one outcome. No command or successful
+outcome is required. The model assumes a single owner of a fixed plan.
+Storage, locking, interrupted writes and cancellation delivery need separate
+tests.
+
+## Negative controls
+
+| Mutation | Witness in diff, claude, codex, pi order |
+|---|---|
+| [Ignore a retained failure](Pending.cfg) | `SFFB → SFPP → SFRP → SFSP` can stutter forever. After retrying Codex, Pi still needs the failed Claude result. TLC checks liveness with deadlock detection disabled. |
+| [Restore a sibling by name](Stale.cfg) | Run 1 and a fresh run 2 both reach `SFSB`. Retrying Claude gives `SPSP → SRSP → SSSP → SSSR`. Pi reads Claude from run 2 and Codex from run 1. Checking consumed inputs alone lets TLC reach the bad launch. |
+| [Retry every failure for a named request](Unselected.cfg) | Retrying Codex at `SFFB` gives `SPPP`. Only Codex should reopen, giving `SFPB`. |
+
+## Comparing Rust with TLC
+
+Each row records the state before a command, the command, its argument
+and the state immediately after settling, before launching workers.
+A dash means no argument. The sorted projection contains six fresh,
+five default retry and six named retry decisions.
+
+Exercise all six terminal states reachable in the [scheduler fixture](../transitions.tsv).
+Try fresh, default retry and every step name. Compare the set of accepted
+transitions with the full TSV. Rejected commands should leave state intact.
+Check that a second retry after `SFFB → SFPB → SFRB → SFSB` reopens Pi when
+retrying Claude. For cancellation, map C to F only in the projection.
+
+The TSV omits identity and payloads. Use distinct output bytes per run and
+count launches separately. In the stale witness, both inputs to Pi must
+come from run 2 and only Claude and Pi should start during the retry.
+Also exercise a dependency used solely as a gate in a compiled package.
