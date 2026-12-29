@@ -371,3 +371,29 @@ fn file_aliases_are_rejected_before_processes_or_new_journal_intents() {
     assert_eq!(run["revision"], after["revision"]);
     assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"x\n");
 }
+
+#[test]
+fn piped_results_without_a_final_newline_report_write_failure() {
+    use std::io;
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    flow(
+        dir,
+        json!({"version":1,"nodes":[
+        {"id":"data","task":{"kind":"json_input","value":{"ok":true}}},
+        {"id":"out","task":{"kind":"json_output"}}
+    ],"edges":[{"from":"data.out","to":"out.in"}]}),
+    );
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_weave"))
+        .current_dir(dir)
+        .env("WEAVE_STATE_DIR", dir.join("state"))
+        .args(["run", "flow.json", "--ephemeral"])
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("stdout"));
+}

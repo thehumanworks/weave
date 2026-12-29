@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cli::{Cli, Command, Recovery, Workers};
 use serde::Serialize;
@@ -305,7 +305,10 @@ fn results(report: &Report) -> Result<()> {
     } else if report.results.len() == 1 && !io::stdout().is_terminal() {
         // Enable byte-exact shell pipelines. Never emit raw controls to a TTY.
         if let Some(text) = report.nodes[&report.results[0]].state.output() {
-            io::stdout().lock().write_all(text.as_bytes())?;
+            let mut out = io::stdout().lock();
+            out.write_all(text.as_bytes())
+                .and_then(|()| out.flush())
+                .context("writing result to stdout")?;
         }
     } else {
         for id in &report.results {
