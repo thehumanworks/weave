@@ -5,6 +5,7 @@ mod grid;
 mod input;
 mod live;
 mod routes;
+mod runs;
 mod scene;
 mod view;
 
@@ -59,6 +60,7 @@ enum Mode {
     Edit(Field, Input),
     Inspect,
     Help,
+    Review(runs::Review),
 }
 
 enum Grab {
@@ -290,10 +292,11 @@ impl Editor {
                     self.action(action, view)?;
                 }
             }
-            Mode::Inspect | Mode::Help => match key {
+            Mode::Inspect | Mode::Help | Mode::Review(_) => match key {
+                Key::Char('y') if matches!(self.mode, Mode::Review(_)) => self.confirm()?,
                 Key::Enter | Key::Char('q' | 'i' | '?') => self.escape(),
-                Key::Tab => self.next(1, view),
-                Key::BackTab => self.next(-1, view),
+                Key::Tab if matches!(self.mode, Mode::Inspect) => self.next(1, view),
+                Key::BackTab if matches!(self.mode, Mode::Inspect) => self.next(-1, view),
                 Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(1),
                 Key::Down | Key::Char('j') => self.scroll = self.scroll.saturating_add(1),
                 Key::PageUp => self.scroll = self.scroll.saturating_sub(view.page()),
@@ -369,7 +372,7 @@ impl Editor {
             let down = button == Mouse::ScrollDown;
             match &mut self.mode {
                 Mode::Menu(m) => m.shift(if down { 1 } else { -1 }),
-                Mode::Help | Mode::Inspect => {
+                Mode::Help | Mode::Inspect | Mode::Review(_) => {
                     self.scroll = self.scroll.saturating_add_signed(if down { 3 } else { -3 })
                 }
                 _ => self.camera = pos(self.camera.x, self.camera.y + if down { 3 } else { -3 }),

@@ -37,9 +37,11 @@ fn bold(fg: u32, bg: u32) -> Style {
 fn state_color(label: &str) -> u32 {
     match label {
         "succeeded" => MINT,
-        "running" => SKY,
+        "running" | "undoing" => SKY,
+        "unknown" | "undo error" => CORAL,
+        "undo done" => VIOLET,
         "failed" => CORAL,
-        "blocked" | "cancelled" => GOLD,
+        "blocked" | "cancelled" | "partial" | "no hook" | "undo wait" => GOLD,
         _ => MUTED,
     }
 }
@@ -135,7 +137,13 @@ impl View {
             Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
             Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
             Mode::Wire { .. } => vec![("Cancel", Back), ("Targets", Targets)],
-            Mode::Help | Mode::Inspect => vec![
+            Mode::Review(r) if r.decision.is_some() => vec![
+                ("Back", Back),
+                ("Up", Scroll(-(self.page() as isize))),
+                ("Down", Scroll(self.page() as isize)),
+                ("Apply", Confirm),
+            ],
+            Mode::Help | Mode::Inspect | Mode::Review(_) => vec![
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
                 ("Down", Scroll(self.page() as isize)),
@@ -313,7 +321,8 @@ impl Editor {
                 }
                 Mode::Menu(m) => format!("↑↓ select · Enter · {}/{}", m.focus + 1, m.items.len()),
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
-                Mode::Inspect | Mode::Help => "↑↓ scroll · Esc back".into(),
+                Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
+                Mode::Inspect | Mode::Help | Mode::Review(_) => "↑↓ scroll · Esc back".into(),
             }
         };
         let tone = if self.error || hint.contains(" failed") {
@@ -330,7 +339,7 @@ impl Editor {
             let x = i * v.cols as usize / n;
             let w = ((i + 1) * v.cols as usize / n - x) as u16;
             let st = match action {
-                Action::Stop => bold(BG, CORAL),
+                Action::Stop | Action::Confirm => bold(BG, CORAL),
                 Action::Run | Action::Place | Action::Apply | Action::Targets => bold(BG, MINT),
                 Action::Add => bold(MINT, 0x22363c),
                 _ => bold(INK, 0x243042),
@@ -496,6 +505,13 @@ Ctrl+U   Clear field    Ctrl+N   New line
 
 Execution
 v   Validate    r   Run or stop
+u   Runs & recovery · select a saved run
+t   Retry failures    s   Retry selected
+m   Resume pending    b   Rollback
+f   Fresh run    x   Resolve unknown
+Review commands. Apply with y, Esc cancels.
+e b   Edit rollback command · blank removes
+Space b   Toggle automatic rollback on failure
 Enter   Inspect result and logs
 Tab   Change node while inspecting
 Esc   Back    q   Quit
@@ -507,6 +523,7 @@ impl Editor {
             Mode::Menu(m) => m.title.as_str(),
             Mode::Edit(f, _) => f.title(),
             Mode::Inspect => "Node details",
+            Mode::Review(review) => review.title,
             Mode::Help => "Weave · keyboard",
             _ => return,
         };
@@ -591,6 +608,15 @@ impl Editor {
                     .unwrap_or(" ");
                 g.text(i32::from(x) + 2, i32::from(y) + 2, 2, cell, bold(BG, MINT));
             }
+            Mode::Review(review) => {
+                self.scroll = paragraphs(
+                    g,
+                    (2, 2, v.cols - 4, v.rows - 5),
+                    BG,
+                    self.scroll,
+                    &[(INK, review.body.as_str().into())],
+                );
+            }
             Mode::Inspect | Mode::Help => {
                 let area = (2, 2, v.cols - 4, v.rows - 5);
                 if matches!(self.mode, Mode::Help) {
@@ -629,6 +655,40 @@ impl Editor {
             if id != n.id {
                 blocks.push((SKY, format!("\n{id} · {}", rec.state.label()).into()));
             }
+            if rec.attempt > 0 {
+                blocks.push((MUTED, format!("Attempt {}", rec.attempt).into()));
+            }
+            if let Some(undo) = self.live.rollback.get(id) {
+                blocks.push((
+                    VIOLET,
+                    format!(
+                        "ROLLBACK · {} · attempt {}",
+                        undo.state.label(),
+                        undo.attempt
+                    )
+                    .into(),
+                ));
+                if let Some(err) = undo.state.error() {
+                    blocks.push((CORAL, err.into()));
+                }
+                if let Some(output) = undo.state.output() {
+                    blocks.push((INK, output.into()));
+                }
+                if !undo.stderr.is_empty() {
+                    blocks.push((GOLD, undo.stderr.as_str().into()));
+                }
+                if undo.state.label() == "running" {
+                    for stream in [Stream::Stdout, Stream::Stderr] {
+                        let text = self.live.preview(&format!("rollback:{id}"), stream);
+                        if !text.is_empty() {
+                            blocks.push((INK, text.into()));
+                        }
+                    }
+                }
+                blocks.push((MUTED, "FORWARD".into()));
+            } else if self.live.uncompensated.iter().any(|s| s == id) {
+                blocks.push((GOLD, "No rollback command".into()));
+            }
             if let Some(err) = rec.state.error()
                 && id != n.id
             {
@@ -659,6 +719,20 @@ impl Editor {
                 blocks.extend([(GOLD, "\nDIAGNOSTICS".into()), (INK, error)]);
             }
         }
+        if !self.live.run_id.is_empty() {
+            blocks.push((SKY, format!("\nRun {}", self.live.run_id).into()));
+            if !self.live.running() {
+                blocks.push((MUTED, format!("Revision {}", self.live.revision).into()));
+            }
+        }
+        blocks.push((
+            MUTED,
+            match self.graph().on_failure {
+                weave::model::OnFailure::Keep => "On failure · keep results",
+                weave::model::OnFailure::Rollback => "On failure · automatic rollback",
+            }
+            .into(),
+        ));
         blocks.push((MUTED, "\nINPUTS".into()));
         let inputs = self.graph().inputs(&n.task).unwrap();
         if inputs.is_empty() {
@@ -714,6 +788,10 @@ impl Editor {
             .into(),
         ));
         blocks.push((INK, p.instruction().into()));
+        if let Some(command) = p.compensate() {
+            blocks.push((VIOLET, "\nROLLBACK COMMAND".into()));
+            blocks.push((INK, command.into()));
+        }
         if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
             && let Some(model) = &a.model
         {

@@ -14,6 +14,7 @@ fn code(run: &Run<'_>) -> String {
             State::Failed { .. } => 'F',
             State::Blocked { .. } => 'B',
             State::Cancelled => 'C',
+            State::Unknown => 'U',
         })
         .collect()
 }
@@ -190,8 +191,7 @@ fn all_small_dags_progress_with_contention_and_stop_at_any_point() {
                             next.complete(i, outcome, 0, stop);
                             assert!(match &next.records[i].state {
                                 State::Cancelled => stop,
-                                State::Succeeded { output } =>
-                                    !stop && success && *output == i.to_string(),
+                                State::Succeeded { output } => success && *output == i.to_string(),
                                 State::Failed { .. } => !stop && !success,
                                 _ => false,
                             });
@@ -213,4 +213,77 @@ fn all_small_dags_progress_with_contention_and_stop_at_any_point() {
         }
     }
     eprintln!("{states} reachable states, {edges} action checks");
+}
+
+// Collect the complete set of enabled restart choices at every terminal
+// state reached by the real scheduler. The model does not include stop.
+#[test]
+fn restart_decisions_equal_tlc_projection() {
+    let plan = parse(include_bytes!("../../examples/review.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    let fresh = || Run::new(&plan, 2);
+    let mut actual = BTreeSet::new();
+    for mask in 0..(1 << plan.len()) {
+        let mut run = fresh();
+        for i in 0..plan.len() {
+            if !run.start(i) {
+                continue;
+            }
+            let outcome = if mask & (1 << i) == 0 {
+                Outcome {
+                    stdout: Ok(format!("review-{i}")),
+                    stderr: String::new(),
+                }
+            } else {
+                failure("review failed".into())
+            };
+            run.complete(i, outcome, 0, false);
+        }
+        let before = code(&run);
+        assert!(!before.contains(['P', 'R']));
+        actual.insert(format!("{before}\tfresh\t-\t{}", code(&fresh())));
+        for choice in std::iter::once(None).chain(plan.steps.iter().map(|s| Some(s.id.as_str()))) {
+            let mut next = run.clone();
+            if next.retry(choice).is_ok() {
+                for (old, new) in run.records.iter().zip(&next.records) {
+                    if old.state.output().is_some() {
+                        assert_eq!(old, new);
+                    }
+                }
+                actual.insert(format!(
+                    "{before}\tretry\t{}\t{}",
+                    choice.unwrap_or("-"),
+                    code(&next)
+                ));
+            }
+        }
+    }
+    let oracle = include_str!("../../formal/retry/transitions.tsv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(actual, oracle);
+}
+
+#[test]
+fn late_stop_keeps_completed_output_and_closes_newly_ready_work() {
+    let plan = parse(include_bytes!("../../examples/review.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut run = Run::new(&plan, 2);
+    assert!(run.start(0));
+    let result = Outcome {
+        stdout: Ok("already committed".into()),
+        stderr: String::new(),
+    };
+    run.complete(0, result, 1, true);
+    assert_eq!(code(&run), "SCCB");
+    run.retry(Some("claude")).unwrap();
+    assert_eq!(code(&run), "SPCB");
+    assert_eq!(run.records[0].state.output(), Some("already committed"));
+    assert!(run.start(1));
+    assert_eq!(run.records[1].attempt, 1);
 }

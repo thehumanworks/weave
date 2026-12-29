@@ -74,7 +74,13 @@ class Screen:
     def close(self):
         if self.proc.poll() is None:
             os.write(self.master, b"q")
-        assert self.proc.wait(timeout=3) == 0, self.text()
+        # A final status frame can race Esc. Keep draining repaints while the
+        # editor leaves the alternate screen or a full PTY blocks its exit.
+        deadline = monotonic() + 3
+        while self.proc.poll() is None and monotonic() < deadline:
+            if select.select([self.master], [], [], 0.02)[0]:
+                self.stream.feed(os.read(self.master, 65536))
+        assert self.proc.poll() == 0, self.text()
         after = termios.tcgetattr(self.slave)
         # Darwin sets PENDIN when ICANON is restored, until the next read.
         if sys.platform == "darwin":
@@ -681,6 +687,7 @@ if __name__ == "__main__":
     binary = parser.parse_args().weave.resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        os.environ["WEAVE_STATE_DIR"] = str(root / "state")
         exercise(binary, root)
         gestures(binary, root)
         presets(binary, root)

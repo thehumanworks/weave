@@ -10,7 +10,8 @@ use std::{
     time::Instant,
 };
 
-use serde::Serialize;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     adapter,
@@ -18,12 +19,14 @@ use crate::{
     process::{Outcome, Stream},
 };
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum State {
     #[default]
     Pending,
     Running,
+    /// A committed intent outlived its owner. Only an operator can settle it.
+    Unknown,
     Succeeded {
         output: String,
     },
@@ -41,6 +44,7 @@ impl State {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
+            Self::Unknown => "unknown",
             Self::Succeeded { .. } => "succeeded",
             Self::Failed { .. } => "failed",
             Self::Blocked { .. } => "blocked",
@@ -60,17 +64,19 @@ impl State {
         match self {
             Self::Failed { error } | Self::Blocked { error } => Some(error),
             Self::Cancelled => Some("cancelled"),
+            Self::Unknown => Some("outcome unknown. Verify effects and resolve before continuing"),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Record {
     #[serde(flatten)]
     pub state: State,
     pub stderr: String,
     pub elapsed_ms: u64,
+    pub attempt: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,27 +85,36 @@ pub struct Report {
     /// Top-level node ID to its publishing step (possibly inside a package).
     pub outputs: BTreeMap<String, String>,
     pub nodes: BTreeMap<String, Record>,
+    pub rollback: BTreeMap<String, Record>,
+    /// Successful forward steps without a hook on a rollback path.
+    pub uncompensated: Vec<String>,
 }
 
 /// Observers must return promptly. Stream chunks are provisional bytes.
 pub enum Update<'a> {
+    Run(&'a str),
     Status(&'a str, &'a Record),
     Chunk(&'a str, Stream, &'a [u8]),
 }
 
 #[derive(Clone)]
-struct Run<'a> {
-    plan: &'a Plan,
-    records: Vec<Record>,
+pub(crate) struct Run<'a> {
+    pub plan: &'a Plan,
+    pub records: Vec<Record>,
     running: usize,
     jobs: usize,
 }
 
 impl<'a> Run<'a> {
-    fn new(plan: &'a Plan, jobs: usize) -> Self {
+    pub fn new(plan: &'a Plan, jobs: usize) -> Self {
+        Self::restore(plan, jobs, vec![Record::default(); plan.len()])
+    }
+
+    pub fn restore(plan: &'a Plan, jobs: usize, records: Vec<Record>) -> Self {
+        debug_assert_eq!(records.len(), plan.len());
         Self {
             plan,
-            records: vec![Record::default(); plan.len()],
+            records,
             running: 0,
             jobs: jobs.clamp(1, 32),
         }
@@ -119,7 +134,7 @@ impl<'a> Run<'a> {
         {
             return false;
         }
-        self.records[i].state = State::Running;
+        self.records[i].begin();
         self.running += 1;
         true
     }
@@ -151,22 +166,10 @@ impl<'a> Run<'a> {
             return Vec::new();
         }
         self.running -= 1;
-        let state = if cancelled {
-            State::Cancelled
-        } else {
-            match result.stdout {
-                Ok(output) => State::Succeeded { output },
-                Err(error) => State::Failed { error },
-            }
-        };
-        self.records[i] = Record {
-            state,
-            stderr: result.stderr,
-            elapsed_ms,
-        };
+        self.records[i].finish(result, elapsed_ms, cancelled);
         let mut changed = vec![i];
-        if self.records[i].state.error().is_some() {
-            changed.extend(self.settle(i + 1, false));
+        if cancelled || self.records[i].state.error().is_some() {
+            changed.extend(self.settle(i + 1, cancelled));
         }
         changed
     }
@@ -175,17 +178,18 @@ impl<'a> Run<'a> {
     // failed subtree, even if another prerequisite is still running.
     // During cancellation only independent ready work is itself cancelled.
     // Other pending steps retain a cause when their prerequisite terminates.
-    fn settle(&mut self, first: usize, cancelling: bool) -> Vec<usize> {
+    pub fn settle(&mut self, first: usize, cancelling: bool) -> Vec<usize> {
         let mut changed = Vec::new();
         for (i, step) in self.plan.steps.iter().enumerate().skip(first) {
             if !matches!(self.records[i].state, State::Pending) {
                 continue;
             }
-            self.records[i].state = if let Some(&p) = step
-                .dependencies
-                .iter()
-                .find(|&&p| self.records[p].state.error().is_some())
-            {
+            self.records[i].state = if let Some(&p) = step.dependencies.iter().find(|&&p| {
+                matches!(
+                    self.records[p].state,
+                    State::Blocked { .. } | State::Failed { .. } | State::Cancelled
+                )
+            }) {
                 let error = format!(
                     "{} {}",
                     self.plan.steps[p].id,
@@ -201,32 +205,92 @@ impl<'a> Run<'a> {
         }
         changed
     }
-}
 
-impl Plan {
-    pub fn run(
-        &self,
-        jobs: usize,
+    /// Reopen a failed frontier and its blocked descendants, including control
+    /// dependencies introduced by packages. Committed successes never change.
+    pub fn retry(&mut self, from: Option<&str>) -> Result<Vec<usize>> {
+        ensure!(
+            self.records
+                .iter()
+                .all(|r| !matches!(r.state, State::Pending | State::Running | State::Unknown)),
+            "finish interrupted work with resume before retrying"
+        );
+        let mut reopen = vec![false; self.records.len()];
+        let mut changed = Vec::new();
+        for (i, step) in self.plan.steps.iter().enumerate() {
+            reopen[i] = match self.records[i].state {
+                State::Failed { .. } | State::Cancelled => from.is_none_or(|name| {
+                    step.id == name
+                        || step
+                            .id
+                            .strip_prefix(name)
+                            .is_some_and(|s| s.starts_with('/'))
+                }),
+                State::Blocked { .. } => step.dependencies.iter().any(|&p| reopen[p]),
+                _ => false,
+            };
+            if reopen[i] {
+                self.records[i] = Record {
+                    attempt: self.records[i].attempt,
+                    ..Record::default()
+                };
+                changed.push(i);
+            }
+        }
+        ensure!(
+            !changed.is_empty(),
+            "no failed or cancelled step in this selection"
+        );
+        // A join may still have a failed *other* prerequisite. Re-block it now,
+        // even if no more workers will complete in that branch.
+        self.settle(0, false);
+        Ok(changed)
+    }
+
+    // Publish a whole transition or stop dispatch. The storage callback runs
+    // synchronously on the scheduler thread, never in a pipe reader.
+    pub fn drive(
+        &mut self,
+        run_id: Option<&str>,
         cancel: &AtomicBool,
-        observe: impl Fn(Update<'_>) + Sync,
-    ) -> Report {
-        let mut run = Run::new(self, jobs);
-        let observe = &observe;
+        observe: &(impl Fn(Update<'_>) + Sync),
+        mut commit: impl FnMut(&str, &[usize], &[Record]) -> Result<()>,
+    ) -> Result<()> {
+        let plan = self.plan;
+        let mut publish = |action: &str, changed: &[usize], records: &[Record]| -> Result<()> {
+            if changed.is_empty() {
+                return Ok(());
+            }
+            if let Err(err) = commit(action, changed, records) {
+                // No worker can start a successor. Drain the scoped workers
+                // before releasing the run lock. Uncommitted outcomes are unknown.
+                cancel.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+            for &i in changed {
+                observe(Update::Status(&plan.steps[i].id, &records[i]));
+            }
+            Ok(())
+        };
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
             loop {
-                for (i, step) in self.steps.iter().enumerate() {
+                for (i, step) in plan.steps.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
-                        for j in run.settle(0, true) {
-                            observe(Update::Status(&self.steps[j].id, &run.records[j]));
-                        }
+                        let changed = self.settle(0, true);
+                        publish("cancel", &changed, &self.records)?;
                         break;
                     }
-                    if !run.start(i) {
+                    if !self.start(i) {
                         continue;
                     }
-                    observe(Update::Status(&step.id, &run.records[i]));
-                    let input = run.stdin(i);
+                    publish("start", &[i], &self.records)?;
+                    let input = self.stdin(i);
+                    let invocation = adapter::Invocation {
+                        run_id,
+                        step: &step.id,
+                        attempt: self.records[i].attempt,
+                    };
                     let tx = send.clone();
                     let launch = thread::Builder::new().spawn_scoped(scope, move || {
                         let started = Instant::now();
@@ -234,7 +298,7 @@ impl Plan {
                         let result =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                 || match input {
-                                    Ok(data) => adapter::execute(
+                                    Ok(data) => invocation.execute(
                                         &step.task,
                                         &data,
                                         cancel,
@@ -253,25 +317,78 @@ impl Plan {
                             .unwrap();
                     }
                 }
-                if run.running == 0 {
-                    break;
+                if self.running == 0 {
+                    ensure!(
+                        !self
+                            .records
+                            .iter()
+                            .any(|r| matches!(r.state, State::Pending)),
+                        "inconsistent run has waiting steps but no enabled worker"
+                    );
+                    return Ok(());
                 }
                 let (i, result, ms) = receive.recv().expect("one outcome per worker");
-                for j in run.complete(i, result, ms, cancel.load(Ordering::Relaxed)) {
-                    observe(Update::Status(&self.steps[j].id, &run.records[j]));
-                }
+                let changed = self.complete(i, result, ms, cancel.load(Ordering::Relaxed));
+                publish("finish", &changed, &self.records)?;
             }
-        });
+        })
+    }
+
+    pub fn report(self) -> Report {
         Report {
-            success: run.records.iter().all(|r| r.state.output().is_some()),
-            outputs: self.outputs().map(|(k, v)| (k.into(), v.into())).collect(),
+            success: self.records.iter().all(|r| r.state.output().is_some()),
+            outputs: self
+                .plan
+                .outputs()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
             nodes: self
+                .plan
                 .steps
                 .iter()
                 .map(|s| s.id.clone())
-                .zip(run.records)
+                .zip(self.records)
                 .collect(),
+            rollback: BTreeMap::new(),
+            uncompensated: Vec::new(),
         }
+    }
+}
+
+impl Record {
+    pub(crate) fn begin(&mut self) {
+        *self = Self {
+            attempt: self.attempt + 1,
+            state: State::Running,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn finish(&mut self, result: Outcome, elapsed_ms: u64, cancelled: bool) {
+        // A worker can deliver a successful result just before a sibling is
+        // stopped. Preserve this evidence for retry and compensation.
+        self.state = match result.stdout {
+            Ok(output) => State::Succeeded { output },
+            Err(_) if cancelled => State::Cancelled,
+            Err(error) => State::Failed { error },
+        };
+        self.stderr = result.stderr;
+        self.elapsed_ms = elapsed_ms;
+    }
+}
+
+impl Plan {
+    /// In-memory forward execution. Durable invocations use recovery::start.
+    pub fn run(
+        &self,
+        jobs: usize,
+        cancel: &AtomicBool,
+        observe: impl Fn(Update<'_>) + Sync,
+    ) -> Report {
+        let mut run = Run::new(self, jobs);
+        run.drive(None, cancel, &observe, |_, _, _| Ok(()))
+            .expect("validated DAG makes progress");
+        run.report()
     }
 }
 

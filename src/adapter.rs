@@ -9,13 +9,15 @@ use serde_json::value::RawValue;
 use crate::model::{DataType, Primitive};
 use crate::process::{self, Outcome, Stream};
 
+fn shell(source: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "--", source, "weave"]);
+    cmd
+}
+
 fn command(task: &Primitive) -> Command {
     let (agent, args): (_, &[&str]) = match task {
-        Primitive::Shell(s) => {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", "--", &s.command, "weave"]);
-            return cmd;
-        }
+        Primitive::Shell(s) => return shell(&s.command),
         Primitive::Claude(a) => (
             a,
             &[
@@ -75,25 +77,79 @@ fn command(task: &Primitive) -> Command {
     cmd
 }
 
-pub(crate) fn execute(
-    task: &Primitive,
-    input: &[u8],
-    cancel: &AtomicBool,
-    progress: impl FnMut(Stream, &[u8]),
-) -> Outcome {
-    let mut cmd = command(task);
-    let timeout = Duration::from_millis(task.timeout_ms());
-    let mut outcome = process::run(&mut cmd, input, timeout, cancel, progress);
-    outcome.stdout = outcome.stdout.and_then(|text| {
-        if task.output() == DataType::Json {
-            serde_json::from_str::<&RawValue>(&text)
-                .map_err(|e| format!("expected JSON on stdout: {e}"))?;
-        } else if !matches!(task, Primitive::Shell(_)) && text.trim().is_empty() {
-            return Err(format!("{} returned an empty response", task.kind()));
+/// Stable effect identity is independent of attempt number. Nested ephemeral
+/// runs must not accidentally inherit the identity of a parent Weave command.
+#[derive(Clone, Copy)]
+pub(crate) struct Invocation<'a> {
+    pub run_id: Option<&'a str>,
+    pub step: &'a str,
+    pub attempt: u64,
+}
+
+impl Invocation<'_> {
+    fn identify(&self, cmd: &mut Command, phase: &str) {
+        cmd.env("WEAVE_STEP_ID", self.step)
+            .env("WEAVE_PHASE", phase)
+            .env("WEAVE_ATTEMPT", self.attempt.to_string());
+        if let Some(id) = self.run_id {
+            cmd.env("WEAVE_RUN_ID", id)
+                .env("WEAVE_EFFECT_ID", format!("{id}/{}/{phase}", self.step));
+        } else {
+            cmd.env_remove("WEAVE_RUN_ID").env_remove("WEAVE_EFFECT_ID");
         }
-        Ok(text)
-    });
-    outcome
+    }
+
+    pub fn execute(
+        &self,
+        task: &Primitive,
+        input: &[u8],
+        cancel: &AtomicBool,
+        progress: impl FnMut(Stream, &[u8]),
+    ) -> Outcome {
+        let mut cmd = command(task);
+        self.identify(&mut cmd, "forward");
+        let timeout = Duration::from_millis(task.timeout_ms());
+        let mut outcome = process::run(&mut cmd, input, timeout, cancel, progress);
+        outcome.stdout = outcome.stdout.and_then(|text| {
+            check_output(task, &text).map_err(|e| e.to_string())?;
+            Ok(text)
+        });
+        outcome
+    }
+
+    pub fn undo(
+        &self,
+        task: &Primitive,
+        output: &str,
+        cancel: &AtomicBool,
+        progress: impl FnMut(Stream, &[u8]),
+    ) -> Outcome {
+        let mut cmd = shell(task.compensate().expect("selected compensation hook"));
+        self.identify(&mut cmd, "rollback");
+        process::run(
+            &mut cmd,
+            output.as_bytes(),
+            Duration::from_millis(task.timeout_ms()),
+            cancel,
+            progress,
+        )
+    }
+}
+
+/// A reconciled output must satisfy exactly the same contract as a live one.
+pub(crate) fn check_output(task: &Primitive, text: &str) -> Result<()> {
+    ensure!(text.len() <= process::STDOUT_LIMIT, "stdout exceeds 1 MiB");
+    if task.output() == DataType::Json {
+        serde_json::from_str::<&RawValue>(text)
+            .map_err(|e| anyhow::anyhow!("expected JSON on stdout: {e}"))?;
+    } else if !matches!(task, Primitive::Shell(_)) {
+        ensure!(
+            !text.trim().is_empty(),
+            "{} returned an empty response",
+            task.kind()
+        );
+    }
+    Ok(())
 }
 
 // Keep JSON values verbatim (including large integers) when they are nested.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
-const STDOUT_LIMIT: usize = 1024 * 1024;
+pub const STDOUT_LIMIT: usize = 1024 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
 const STDOUT_DIAGNOSTIC_LIMIT: usize = 1024;
 const TICK: Duration = Duration::from_millis(20);

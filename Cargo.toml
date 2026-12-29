@@ -1,6 +1,6 @@
 [package]
 name = "weave"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A terminal canvas and runner for agent and shell workflows"
@@ -12,6 +12,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

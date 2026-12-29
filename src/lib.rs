@@ -7,4 +7,5 @@ mod package;
 pub mod pixels;
 pub mod plan;
 pub mod process;
+pub mod recovery;
 pub mod terminal;

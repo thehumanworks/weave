@@ -1,0 +1,597 @@
+//! The durable boundary around the scheduler. Commands always target a
+//! validated snapshot. No journal transaction survives across a child process.
+mod journal;
+mod local;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    adapter::{self, Invocation},
+    engine::{Record, Report, Run, State, Update},
+    model::{OnFailure, Workflow},
+    plan::Plan,
+};
+use journal::Journal;
+pub use journal::{forget, history, list, show};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Running,
+    Interrupted,
+    Succeeded,
+    Failed,
+    Cancelled,
+    RollingBack,
+    RollbackInterrupted,
+    RollbackFailed,
+    RolledBack,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Interrupted => "interrupted",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::RollingBack => "rolling_back",
+            Self::RollbackInterrupted => "rollback_interrupted",
+            Self::RollbackFailed => "rollback_failed",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    fn rollback(self) -> bool {
+        matches!(
+            self,
+            Self::RollingBack | Self::RollbackInterrupted | Self::RollbackFailed | Self::RolledBack
+        )
+    }
+
+    fn forward(records: &[Record]) -> Self {
+        if records
+            .iter()
+            .any(|r| matches!(r.state, State::Running | State::Pending | State::Unknown))
+        {
+            Self::Running
+        } else if records.iter().any(|r| matches!(r.state, State::Cancelled)) {
+            Self::Cancelled
+        } else if records.iter().all(|r| r.state.output().is_some()) {
+            Self::Succeeded
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub run_id: String,
+    pub revision: u64,
+    pub source: PathBuf,
+    pub cwd: PathBuf,
+    #[serde(skip)]
+    identity: String,
+    pub created: i64,
+    pub status: Status,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub info: Summary,
+    #[serde(flatten)]
+    pub report: Report,
+    #[serde(skip)]
+    pub workflow: Workflow,
+    #[serde(skip)]
+    pub plan: Plan,
+    can_rollback: bool,
+}
+
+impl Saved {
+    pub fn can_rollback(&self) -> bool {
+        self.can_rollback
+    }
+
+    pub fn failed_hook(&self) -> Option<&str> {
+        failed_hook(&self.report.rollback)
+    }
+}
+
+fn failed_hook(rollback: &BTreeMap<String, Record>) -> Option<&str> {
+    rollback
+        .iter()
+        .find_map(|(step, r)| matches!(r.state, State::Failed { .. }).then_some(step.as_str()))
+}
+
+#[derive(Debug, Serialize)]
+pub struct Event {
+    pub revision: u64,
+    pub action: String,
+    pub step: String,
+    pub phase: String,
+    pub record: Record,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Retry(Option<String>),
+    Fresh,
+    Resume,
+    Rollback,
+}
+
+pub enum Resolution {
+    Failed,
+    Output(String),
+    Undone,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    pub run_id: String,
+    pub revision: u64,
+    pub execute: Vec<String>,
+    pub kept: Vec<String>,
+    pub blocked: Vec<String>,
+    pub uncompensated: Vec<String>,
+    pub commands: BTreeMap<String, String>,
+    pub skipped: Vec<String>,
+    pub retained_failures: Vec<String>,
+    pub retrying_undo: Option<String>,
+    pub on_failure: OnFailure,
+    pub undo_if_failed: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub source: PathBuf,
+}
+
+struct Snapshot {
+    workflow: Workflow,
+    plan: Plan,
+    records: Vec<Record>,
+    rollback: BTreeMap<String, Record>,
+}
+
+impl Snapshot {
+    fn fresh(workflow: Workflow) -> Result<Self> {
+        let plan = workflow.validate()?;
+        let records = Run::new(&plan, 1).records;
+        Ok(Self {
+            workflow,
+            plan,
+            records,
+            rollback: BTreeMap::new(),
+        })
+    }
+
+    fn unknown(&self) -> bool {
+        self.records
+            .iter()
+            .chain(self.rollback.values())
+            .any(|r| matches!(r.state, State::Unknown | State::Running))
+    }
+
+    fn uncovered(&self) -> Vec<String> {
+        self.plan
+            .steps
+            .iter()
+            .zip(&self.records)
+            .filter(|(s, r)| r.state.output().is_some() && s.task.compensate().is_none())
+            .map(|(s, _)| s.id.clone())
+            .collect()
+    }
+
+    fn can_rollback(&self, status: Status) -> bool {
+        !matches!(
+            status,
+            Status::Running | Status::RollingBack | Status::RolledBack
+        ) && !self.unknown()
+            && !self.undo_order().is_empty()
+    }
+
+    fn saved(mut self, info: Summary) -> Saved {
+        let can_rollback = self.can_rollback(info.status);
+        if info.status.rollback() {
+            for i in self.undo_order() {
+                self.rollback
+                    .entry(self.plan.steps[i].id.clone())
+                    .or_default();
+            }
+        }
+        let uncovered = if info.status.rollback()
+            || (info.status == Status::Failed && self.plan.on_failure == OnFailure::Rollback)
+        {
+            self.uncovered()
+        } else {
+            Vec::new()
+        };
+        let mut report = Run::restore(&self.plan, 1, self.records).report();
+        report.success = info.status == Status::Succeeded;
+        report.rollback = self.rollback;
+        report.uncompensated = uncovered;
+        Saved {
+            info,
+            report,
+            workflow: self.workflow,
+            plan: self.plan,
+            can_rollback,
+        }
+    }
+
+    // Borrow the validated topology while moving potentially large retained
+    // outputs into the scheduler. A failed transition discards this view.
+    fn change<T>(&mut self, jobs: usize, f: impl FnOnce(&mut Run<'_>) -> Result<T>) -> Result<T> {
+        let mut run = Run::restore(&self.plan, jobs, std::mem::take(&mut self.records));
+        let result = f(&mut run)?;
+        self.records = run.records;
+        Ok(result)
+    }
+
+    fn undo_order(&self) -> Vec<usize> {
+        undo_order(&self.plan, &self.records, &self.rollback)
+    }
+}
+
+// Reverse the complete topology *before* filtering. Dependencies through
+// unhooked steps and package gates still impose an ordering.
+fn undo_order(plan: &Plan, records: &[Record], rollback: &BTreeMap<String, Record>) -> Vec<usize> {
+    (0..plan.len())
+        .rev()
+        .filter(|&i| {
+            let step = &plan.steps[i];
+            records[i].state.output().is_some()
+                && step.task.compensate().is_some()
+                && rollback
+                    .get(&step.id)
+                    .is_none_or(|r| r.state.output().is_none())
+        })
+        .collect()
+}
+
+pub fn start(
+    file: &Path,
+    workflow: &Workflow,
+    jobs: usize,
+    cancel: &AtomicBool,
+    observe: impl Fn(Update<'_>) + Sync,
+) -> Result<Saved> {
+    let data = Snapshot::fresh(workflow.clone())?;
+    let journal = Journal::create(file, &data)?;
+    drive(journal, data, jobs, cancel, &observe, &[])
+}
+
+// Preview and execution use the same guards and the actual scheduler
+// transition. Only execution has a journal writer and can publish the result.
+fn prepare(info: &Summary, data: &mut Snapshot, action: &Action) -> Result<Vec<usize>> {
+    info.check_directory()?;
+    let status = info.status;
+    ensure!(
+        !matches!(status, Status::Running | Status::RollingBack),
+        "run {} is busy",
+        info.run_id
+    );
+    ensure!(
+        !data.unknown(),
+        "outcome unknown. Verify that orphaned processes have stopped, then use weave resolve"
+    );
+    match action {
+        Action::Fresh => {
+            data.records.fill(Record::default());
+            data.rollback.clear();
+        }
+        Action::Retry(from) => {
+            ensure!(
+                !status.rollback(),
+                "rollback has started. Use retry --all for a new run"
+            );
+            return data.change(1, |run| run.retry(from.as_deref()));
+        }
+        Action::Resume => {
+            ensure!(
+                status == Status::Interrupted,
+                "only an interrupted forward run can resume"
+            );
+        }
+        Action::Rollback => {
+            ensure!(
+                data.can_rollback(status),
+                "no remaining compensation hooks for successful steps"
+            );
+            // An operator can abandon unstarted work after a crash. Never
+            // force a new forward effect just to undo a completed one.
+            if status == Status::Interrupted {
+                return data.change(1, |run| Ok(run.settle(0, true)));
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Preview> {
+    let (info, mut data) = journal::read(id)?;
+    info.expect(revision)?;
+    let changed = prepare(&info, &mut data, action)?;
+    let undo = matches!(action, Action::Rollback);
+    let mut result = Preview {
+        run_id: id.into(),
+        revision: info.revision,
+        cwd: info.cwd,
+        source: info.source,
+        skipped: if undo {
+            changed
+                .iter()
+                .map(|&i| data.plan.steps[i].id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        on_failure: data.plan.on_failure,
+        retained_failures: Vec::new(),
+        retrying_undo: failed_hook(&data.rollback).map(str::to_owned),
+        undo_if_failed: BTreeMap::new(),
+        execute: Vec::new(),
+        kept: Vec::new(),
+        blocked: Vec::new(),
+        commands: BTreeMap::new(),
+        uncompensated: if undo { data.uncovered() } else { Vec::new() },
+    };
+    let selected = if undo {
+        data.undo_order()
+    } else {
+        data.records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r.state, State::Pending))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    for i in selected {
+        let step = &data.plan.steps[i];
+        let command = if undo {
+            step.task.compensate().expect("hook selected")
+        } else {
+            step.task.instruction()
+        };
+        result.commands.insert(step.id.clone(), command.to_owned());
+        result.execute.push(step.id.clone());
+    }
+    for (step, record) in data.plan.steps.iter().zip(&data.records) {
+        if !undo
+            && data.plan.on_failure == OnFailure::Rollback
+            && matches!(record.state, State::Pending | State::Succeeded { .. })
+            && let Some(command) = step.task.compensate()
+        {
+            result
+                .undo_if_failed
+                .insert(step.id.clone(), command.to_owned());
+        }
+        if !undo && matches!(record.state, State::Failed { .. } | State::Cancelled) {
+            result.retained_failures.push(step.id.clone());
+        } else if matches!(record.state, State::Blocked { .. }) {
+            result.blocked.push(step.id.clone());
+        } else if !undo && record.state.output().is_some() {
+            result.kept.push(step.id.clone());
+        }
+    }
+    Ok(result)
+}
+
+pub fn execute(
+    id: &str,
+    revision: Option<u64>,
+    action: Action,
+    jobs: usize,
+    cancel: &AtomicBool,
+    observe: impl Fn(Update<'_>) + Sync,
+) -> Result<Saved> {
+    let mut journal = Journal::claim(id, revision)?;
+    let mut data = journal.load()?;
+    let changed = prepare(&journal.info, &mut data, &action)?;
+    match action {
+        Action::Fresh => journal = Journal::create(&journal.info.source, &data)?,
+        // A retry of an already frozen rollback changes nothing until its
+        // next intent commits. Keep the previous hook verifiable through a
+        // failed commit, cancellation or crash in this window.
+        Action::Rollback if journal.info.status.rollback() => {}
+        Action::Rollback => journal.forward(
+            Status::RollingBack,
+            "rollback",
+            &data.plan,
+            &data.records,
+            &changed,
+        )?,
+        Action::Retry(_) | Action::Resume => {
+            let name = if action == Action::Resume {
+                "resume"
+            } else {
+                "retry"
+            };
+            journal.forward(Status::Running, name, &data.plan, &data.records, &changed)?;
+        }
+    }
+    drive(journal, data, jobs, cancel, &observe, &changed)
+}
+
+fn drive(
+    mut journal: Journal,
+    mut data: Snapshot,
+    jobs: usize,
+    cancel: &AtomicBool,
+    observe: &(impl Fn(Update<'_>) + Sync),
+    changed: &[usize],
+) -> Result<Saved> {
+    let id = journal.info.run_id.clone();
+    observe(Update::Run(&id));
+    for &i in changed {
+        observe(Update::Status(&data.plan.steps[i].id, &data.records[i]));
+    }
+    let stopped = || format!("run {id} stopped. Inspect its saved state");
+    if !journal.info.status.rollback() {
+        data.change(jobs, |run| {
+            let plan = run.plan;
+            let mut new_failure = false;
+            run.drive(Some(&id), cancel, observe, |action, changed, records| {
+                // Retained failures block their dependants, but must not undo
+                // a successful repair of a different branch.
+                new_failure |= changed
+                    .iter()
+                    .any(|&i| matches!(records[i].state, State::Failed { .. }));
+                let mut status = Status::forward(records);
+                if new_failure
+                    && status != Status::Running
+                    && plan.on_failure == OnFailure::Rollback
+                    && !cancel.load(Ordering::Relaxed)
+                    && !undo_order(plan, records, &BTreeMap::new()).is_empty()
+                {
+                    // Freeze forward work atomically with the last outcome.
+                    status = Status::RollingBack;
+                }
+                journal.forward(status, action, plan, records, changed)
+            })
+        })
+        .with_context(stopped)?;
+    }
+    if journal.info.status.rollback() {
+        compensate(&mut journal, &mut data, cancel, observe).with_context(stopped)?;
+    }
+    Ok(data.saved(journal.info))
+}
+
+fn compensate(
+    journal: &mut Journal,
+    data: &mut Snapshot,
+    cancel: &AtomicBool,
+    observe: &(impl Fn(Update<'_>) + Sync),
+) -> Result<()> {
+    let order = data.undo_order();
+    for (n, &i) in order.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            if journal.info.status == Status::RollingBack {
+                journal.rollback(Status::RollbackInterrupted, "stop", None)?;
+            }
+            break;
+        }
+        let step = &data.plan.steps[i];
+        let name = format!("rollback:{}", step.id);
+        let record = data.rollback.entry(step.id.clone()).or_default();
+        record.begin();
+        journal.rollback(Status::RollingBack, "start", Some((&step.id, record)))?;
+        observe(Update::Status(&name, record));
+        let invocation = Invocation {
+            run_id: Some(&journal.info.run_id),
+            step: &step.id,
+            attempt: record.attempt,
+        };
+        let start = Instant::now();
+        let result = invocation.undo(
+            &step.task,
+            data.records[i]
+                .state
+                .output()
+                .expect("only successful steps have hooks to run"),
+            cancel,
+            |stream, bytes| observe(Update::Chunk(&name, stream, bytes)),
+        );
+        record.finish(
+            result,
+            start.elapsed().as_millis() as u64,
+            cancel.load(Ordering::Relaxed),
+        );
+        let status = match record.state {
+            State::Cancelled => {
+                // An interrupted hook may already have undone the effect.
+                // Permit confirmation before continuing, never force a replay.
+                record.state = State::Unknown;
+                Status::RollbackInterrupted
+            }
+            State::Succeeded { .. } if n + 1 == order.len() => Status::RolledBack,
+            State::Succeeded { .. } => Status::RollingBack,
+            _ => Status::RollbackFailed,
+        };
+        journal.rollback(status, "finish", Some((&step.id, record)))?;
+        observe(Update::Status(&name, record));
+        if status != Status::RollingBack {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Result<Saved> {
+    let mut journal = Journal::claim(id, Some(revision))?;
+    let mut data = journal.load()?;
+    let i = data
+        .plan
+        .steps
+        .iter()
+        .position(|s| s.id == step)
+        .context("unknown step name")?;
+    let failed = || State::Failed {
+        error: "operator marked the interrupted attempt failed".into(),
+    };
+    if journal.info.status.rollback() {
+        let record = data
+            .rollback
+            .get_mut(step)
+            .context("no rollback attempt for this step")?;
+        // A hook can apply an effect and then report an error (even when
+        // only its output was malformed). An operator who verified the
+        // effect can confirm it instead of invoking the hook twice.
+        let confirmed =
+            matches!(record.state, State::Failed { .. }) && matches!(decision, Resolution::Undone);
+        ensure!(
+            matches!(record.state, State::Unknown) || confirmed,
+            "only unknown attempts or verified failed hooks can be resolved"
+        );
+        record.state = match decision {
+            Resolution::Failed => failed(),
+            Resolution::Undone => State::Succeeded {
+                output: String::new(),
+            },
+            Resolution::Output(_) => bail!("use --undone or --failed for a compensation hook"),
+        };
+        let status = if record.state.output().is_none() {
+            Status::RollbackFailed
+        } else if data.undo_order().is_empty() {
+            Status::RolledBack
+        } else {
+            Status::RollbackInterrupted
+        };
+        journal.rollback(status, "resolve", Some((step, &data.rollback[step])))?;
+    } else {
+        ensure!(
+            matches!(data.records[i].state, State::Unknown),
+            "only unknown attempts can be resolved"
+        );
+        data.records[i].state = match decision {
+            Resolution::Failed => failed(),
+            Resolution::Output(output) => {
+                adapter::check_output(&data.plan.steps[i].task, &output)?;
+                State::Succeeded { output }
+            }
+            Resolution::Undone => bail!("use --output or --failed for a forward step"),
+        };
+        let mut changed = vec![i];
+        changed.extend(data.change(1, |run| Ok(run.settle(i + 1, false)))?);
+        let status = match Status::forward(&data.records) {
+            Status::Running => Status::Interrupted,
+            status => status,
+        };
+        journal.forward(status, "resolve", &data.plan, &data.records, &changed)?;
+    }
+    Ok(data.saved(journal.info))
+}
+
+#[cfg(test)]
+mod conformance;

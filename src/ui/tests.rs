@@ -117,3 +117,60 @@ fn two_reviewers_do_not_share_a_vertical_line_into_a_join() {
     assert_eq!(high.points.last(), Some(&(57, 7)));
     assert_ne!(low.points[1].0, high.points[1].0);
 }
+
+#[test]
+fn policy_and_hook_survive_edits_history_and_reuse() {
+    use weave::model::OnFailure;
+
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"ask","task":{"kind":"claude","prompt":"check"}}
+    ],"edges":[]}));
+    let v = screen();
+    let keys = |e: &mut Editor, text: &str| {
+        for c in text.chars() {
+            let key = if c == '\n' { Key::Enter } else { Key::Char(c) };
+            e.event(Event::Key(key), v).unwrap();
+        }
+    };
+    keys(&mut e, "ebundo\n beemore\nep\n");
+    assert_eq!(e.graph().on_failure, OnFailure::Rollback);
+    assert_eq!(e.graph().definitions["ask_preset"].inputs().len(), 0);
+    let saved = serde_json::to_value(e.graph()).unwrap();
+    assert_eq!(saved["definitions"]["ask_preset"]["compensate"], "undo");
+    assert_eq!(saved["nodes"][0]["task"]["prompt"], "checkmore");
+    keys(&mut e, "eb");
+    e.action(Action::Clear, v).unwrap();
+    keys(&mut e, "\n");
+    let Task::Primitive(p) = &e.selected().unwrap().task else {
+        panic!()
+    };
+    assert!(p.compensate().is_none());
+    keys(&mut e, "z");
+    assert_eq!(saved, serde_json::to_value(e.graph()).unwrap());
+}
+
+#[test]
+fn uncertain_effect_needs_typed_confirmation_even_after_apply() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"charge","task":{"kind":"shell","command":"true"}}
+    ],"edges":[]}));
+    let mut v = screen();
+    v.cols = 22;
+    v.rows = 9;
+    let apply = (20, 7);
+    e.review_outcome("charge".into(), runs::Check::Forward);
+    assert!(matches!(v.button_at(&e, apply), Some(Action::Confirm)));
+    // Swiping away and back must not accept a proposal.
+    e.mouse(Mouse::Down, apply, v).unwrap();
+    e.mouse(Mouse::Drag, (0, 0), v).unwrap();
+    e.mouse(Mouse::Up, apply, v).unwrap();
+    assert!(matches!(e.mode, Mode::Review(_)));
+    e.mouse(Mouse::Down, apply, v).unwrap();
+    e.mouse(Mouse::Up, apply, v).unwrap();
+    assert!(matches!(e.mode, Mode::Edit(Field::Resolve { .. }, _)));
+    assert!(e.action(Action::Apply, v).is_err());
+    e.event(Event::Paste("undone".into()), v).unwrap();
+    assert!(e.action(Action::Apply, v).is_err());
+    e.event(Event::Key(Key::Esc), v).unwrap();
+    assert!(!e.live.running() && !e.dirty());
+}

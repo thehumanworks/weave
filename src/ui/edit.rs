@@ -1,16 +1,19 @@
 //! Actions have one implementation whether dispatched by shortcut, button,
 //! drag or menu. Validate a proposed edit before swapping it into the canvas.
-use super::*;
+use super::{runs::Check, *};
 use std::collections::BTreeSet;
 use weave::{
     document::{encode, parse},
-    model::{Agent, DataType, Definition, Edge, Ports, Primitive, Shell},
+    model::{Agent, DataType, Definition, Edge, OnFailure, Ports, Primitive, Shell},
     plan::identifier,
+    recovery,
 };
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Field {
     Instruction,
+    Compensate,
+    Resolve { step: String, check: Check },
     Id,
     Model,
     Timeout,
@@ -24,6 +27,16 @@ impl Field {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Instruction => "Command or prompt",
+            Self::Compensate => "Rollback command · blank removes",
+            Self::Resolve {
+                check: Check::Rollback,
+                ..
+            } => "Type failed / undone",
+            Self::Resolve {
+                check: Check::FailedHook,
+                ..
+            } => "Type undone",
+            Self::Resolve { .. } => "Type failed",
             Self::Id => "Node ID",
             Self::Model => "Model · blank uses default",
             Self::Timeout => "Timeout in ms · blank = 300000",
@@ -71,6 +84,13 @@ pub(super) enum Action {
     Save,
     SaveQuit,
     Run,
+    Runs,
+    OpenRun(String),
+    Plan(recovery::Action),
+    Confirm,
+    Unknown,
+    ReviewOutcome(String, Check),
+    FailurePolicy,
     Stop,
     Validate,
     Reload,
@@ -93,6 +113,7 @@ impl Action {
             Key::Char('x') => Disconnect,
             Key::Char('s') | Key::Ctrl('s') => Save,
             Key::Char('r') => Run,
+            Key::Char('u') => Runs,
             Key::Char('v') => Validate,
             Key::Char('i') | Key::Enter => Inspect,
             Key::Char('o') => Reload,
@@ -115,14 +136,14 @@ pub(super) struct Menu {
 }
 
 impl Menu {
-    fn new(title: impl Into<String>) -> Self {
+    pub(super) fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
             items: vec![],
             focus: 0,
         }
     }
-    fn add(&mut self, key: char, name: impl Into<String>, act: Action) {
+    pub(super) fn add(&mut self, key: char, name: impl Into<String>, act: Action) {
         self.items.push((key, name.into(), act));
     }
     pub fn shift(&mut self, delta: isize) {
@@ -235,7 +256,7 @@ impl Editor {
         Ok(())
     }
 
-    fn menu(&mut self, menu: Menu) {
+    pub(super) fn menu(&mut self, menu: Menu) {
         self.mode = Mode::Menu(menu);
         self.scroll = 0;
     }
@@ -417,9 +438,27 @@ impl Editor {
             }
             Run if self.live.running() => self.action(Stop, view)?,
             Run => {
-                let plan = self.graph().validate()?;
-                self.live = Live::start(plan, self.jobs)?;
+                self.live = Live::start(self.doc.path(), self.graph(), self.jobs)?;
                 self.escape();
+            }
+            Runs => self.runs()?,
+            OpenRun(id) => self.open_run(&id)?,
+            Plan(op) => self.review_plan(op)?,
+            Confirm => self.confirm()?,
+            Unknown => self.unknown_steps(),
+            ReviewOutcome(step, check) => self.review_outcome(step, check),
+            FailurePolicy => {
+                let mut next = self.graph().clone();
+                let policy = match next.on_failure {
+                    OnFailure::Keep => OnFailure::Rollback,
+                    OnFailure::Rollback => OnFailure::Keep,
+                };
+                next.on_failure = policy;
+                self.commit(next, self.selected)?;
+                self.notice(match policy {
+                    OnFailure::Rollback => "On failure · roll back automatically",
+                    OnFailure::Keep => "On failure · keep results",
+                });
             }
             Stop => {
                 self.live.stop();
@@ -483,6 +522,7 @@ impl Editor {
     fn actions(&mut self) {
         use Action::*;
         let mut m = edit::Menu::new("Workflow");
+        m.add('u', "Runs & recovery", Runs);
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
@@ -493,6 +533,14 @@ impl Editor {
             m.add('n', "Find a node", Nodes);
             m.add('w', "Wire output", Wire);
         }
+        m.add(
+            'b',
+            match self.graph().on_failure {
+                OnFailure::Keep => "On failure · keep → rollback",
+                OnFailure::Rollback => "On failure · rollback → keep",
+            },
+            FailurePolicy,
+        );
         m.add('z', "Undo", Undo);
         m.add('y', "Redo", Redo);
         m.add('v', "Validate", Validate);
@@ -514,6 +562,7 @@ impl Editor {
             model: None,
             inputs: Ports::new(),
             timeout_ms: None,
+            compensate: None,
         };
         let task = if let Some(name) = kind.strip_prefix('@') {
             Task::Use {
@@ -540,6 +589,7 @@ impl Editor {
                     inputs: Ports::new(),
                     output: DataType::Text,
                     timeout_ms: None,
+                    compensate: None,
                 }),
             })
         };
@@ -711,6 +761,7 @@ impl Editor {
             if !shell {
                 m.add('m', "Model", Action::Field(Model));
             }
+            m.add('b', "Rollback command", Action::Field(Compensate));
             m.add('t', "Timeout", Action::Field(Timeout));
             m.add('i', "Input names and types", Action::Field(Inputs));
             if shell {
@@ -760,6 +811,7 @@ impl Editor {
                     unique(&base, |n| self.graph().definitions.contains_key(n))
                 }
                 (Task::Primitive(p), Instruction) => p.instruction().to_owned(),
+                (Task::Primitive(p), Compensate) => p.compensate().unwrap_or_default().to_owned(),
                 (Task::Primitive(p), Inputs) => serde_json::to_string(p.inputs())?,
                 (Task::Primitive(p), Timeout) => p.timeout_ms().to_string(),
                 (
@@ -779,14 +831,32 @@ impl Editor {
             return Ok(());
         };
         let value = input.value();
+        if let Resolve { step, check } = field {
+            let resolution = match value {
+                "failed" if *check != Check::FailedHook => recovery::Resolution::Failed,
+                "undone" if *check != Check::Forward => recovery::Resolution::Undone,
+                _ => anyhow::bail!("Check confirmation"),
+            };
+            let saved = recovery::resolve(&self.live.run_id, self.live.revision, step, resolution)?;
+            self.live.load(saved);
+            self.escape();
+            self.notice("Resolved · u recover");
+            return Ok(());
+        }
         let mut next = self.graph().clone();
         if matches!(field, SaveAs) {
             ensure!(!value.trim().is_empty(), "Enter a file name");
             let mut copy = Document::create(Path::new(value), next);
-            copy.save()?;
+            ensure!(!self.live.running(), "Stop before saving a copy");
+            let result = copy.save();
+            if !copy.is_published() {
+                return result;
+            }
+            self.live = Live::default();
             self.doc = copy;
             self.saved = self.current.clone();
             self.escape();
+            result.map_err(|err| anyhow::anyhow!("Published · s to sync · {err:#}"))?;
             self.notice(format!("Saved {}", self.doc.path().display()));
             return Ok(());
         }
@@ -825,6 +895,9 @@ impl Editor {
                     }
                 }
                 node.id = value.into();
+            }
+            (Compensate, Task::Primitive(p)) => {
+                *p.compensate_mut() = (!value.trim().is_empty()).then(|| value.to_owned());
             }
             (Inputs, Task::Primitive(p)) => {
                 let ports = weave::document::parse_ports(value.as_bytes())?;

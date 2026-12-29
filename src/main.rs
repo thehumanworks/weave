@@ -1,61 +1,46 @@
+mod cli;
 mod ui;
-use std::path::PathBuf;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-use weave::{document::Document, engine::Update, layout, model::Workflow};
-
-#[derive(Parser)]
-#[command(version, about)]
-struct Args {
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Open or create a workflow on the interactive canvas.
-    Edit {
-        #[arg(default_value = "workflow.json")]
-        file: PathBuf,
-        /// Skip the Kitty probe and use text graphics.
-        #[arg(long)]
-        text: bool,
-        /// Limit concurrent subprocesses.
-        #[arg(short, long, default_value_t=4, value_parser=clap::value_parser!(u8).range(1..=32))]
-        jobs: u8,
-    },
-    /// Check a complete workflow, including every reusable definition. Never executes it.
-    Validate { file: PathBuf },
-    /// Run a trusted workflow in the current working directory.
-    Run {
-        file: PathBuf,
-        /// Write one machine-readable report, including failures.
-        #[arg(long)]
-        json: bool,
-        /// Limit concurrent subprocesses.
-        #[arg(short, long, default_value_t=4, value_parser=clap::value_parser!(u8).range(1..=32))]
-        jobs: u8,
-    },
-    /// Persist missing canvas positions, preserving existing positions and wiring.
-    Layout { file: PathBuf },
-    /// Print the machine-readable JSON Schema for version 1.
-    Schema,
-}
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use cli::{Cli, Command, Recovery, Workers};
+use serde::Serialize;
+use weave::{
+    document::{self, Document},
+    engine::{Record, State, Update},
+    layout,
+    model::{OnFailure, Workflow},
+    process::STDOUT_LIMIT,
+    recovery::{self, Action, Preview, Resolution, Saved, Status, Summary},
+};
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match Cli::try_parse() {
+        Ok(args) => args,
+        Err(err) if err.use_stderr() => {
+            eprint!("{}", printable(&err.to_string()));
+            return ExitCode::from(2);
+        }
+        Err(help) => help.exit(),
+    };
     let command = args.command.unwrap_or_else(|| Command::Edit {
         file: "workflow.json".into(),
         text: false,
-        jobs: 4,
+        workers: Workers {
+            jobs: cli::DEFAULT_JOBS,
+        },
     });
-    let json = matches!(command, Command::Run { json: true, .. });
+    let json = command.json();
     match dispatch(command) {
         Ok(code) => code,
         Err(err) => {
@@ -75,14 +60,20 @@ fn main() -> ExitCode {
 
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                '�'
-            } else {
-                c
-            }
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '�',
+            _ if c.is_control() => '�',
+            _ => c,
         })
         .collect()
+}
+
+fn write_json(value: &impl Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 fn interrupt_flag() -> Result<Arc<AtomicBool>> {
@@ -94,38 +85,117 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>> {
 
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Edit { file, text, jobs } => {
-            ui::edit(&file, text, jobs.into(), interrupt_flag()?.as_ref())?
-        }
-        Command::Run { file, jobs, json } => {
-            let plan = Document::open(&file)?.workflow.validate()?;
+        Command::Edit {
+            file,
+            text,
+            workers,
+        } => ui::edit(&file, text, workers.jobs.into(), interrupt_flag()?.as_ref())?,
+        Command::Run {
+            file,
+            workers,
+            json,
+            ephemeral,
+        } => {
+            let workflow = Document::open(&file)?.workflow;
             let cancel = interrupt_flag()?;
-            let report = plan.run(jobs.into(), &cancel, |event| {
-                if !json && let Update::Status(id, record) = event {
-                    eprintln!("[{}] {}", record.state.label(), id);
-                    if let Some(error) = record.state.error() {
-                        eprintln!("  {}", printable(error));
-                        if !record.stderr.is_empty() {
-                            eprintln!("{}", printable(&record.stderr));
-                        }
-                    }
+            let jobs = workers.jobs.into();
+            if ephemeral {
+                ensure!(
+                    workflow.on_failure == OnFailure::Keep,
+                    "--ephemeral cannot perform automatic rollback. Use a saved run or set on_failure to keep"
+                );
+                let report = workflow.validate()?.run(jobs, &cancel, observe(json));
+                if json {
+                    write_json(&report)?;
+                } else {
+                    outputs(&report.nodes, "");
                 }
-            });
+                return Ok(exit(report.success, &cancel));
+            }
+            let saved = recovery::start(&file, &workflow, jobs, &cancel, observe(json))?;
+            return finish(&saved, json, false, &cancel);
+        }
+        Command::Runs { file, json } => {
+            let runs = recovery::list(file.as_deref())?;
             if json {
-                serde_json::to_writer(std::io::stdout().lock(), &report)?;
-                println!();
+                write_json(&runs)?;
+            } else if runs.is_empty() {
+                eprintln!("No saved runs.");
             } else {
-                for (node, record) in &report.nodes {
-                    if let Some(value) = record.state.output() {
-                        println!("── {node}\n{}", printable(value).trim_end_matches('\n'));
-                    }
+                for run in runs {
+                    println!("{}", summary(&run));
                 }
             }
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(ExitCode::from(130));
+        }
+        Command::Show {
+            id,
+            workflow,
+            history,
+            json,
+        } => {
+            if history {
+                let events = recovery::history(&id)?;
+                if json {
+                    write_json(&events)?;
+                } else {
+                    for event in events {
+                        println!(
+                            "r{}  {}  {}",
+                            event.revision,
+                            printable(&event.action),
+                            printable(&event.phase)
+                        );
+                        record(&event.step, &event.record);
+                    }
+                }
+            } else {
+                let saved = recovery::show(&id)?;
+                if workflow {
+                    io::stdout().write_all(&document::encode(&saved.workflow)?)?;
+                } else {
+                    inspect(&saved, json)?;
+                }
             }
-            if !report.success {
-                return Ok(ExitCode::FAILURE);
+        }
+        Command::Retry {
+            recovery,
+            from,
+            all,
+        } => {
+            let action = if all {
+                Action::Fresh
+            } else {
+                Action::Retry(from)
+            };
+            return recover(recovery, action);
+        }
+        Command::Resume(options) => return recover(options, Action::Resume),
+        Command::Rollback(options) => return recover(options, Action::Rollback),
+        Command::Resolve {
+            id,
+            step,
+            revision,
+            failed,
+            output,
+            undone,
+            json,
+        } => {
+            let decision = if let Some(path) = output {
+                Resolution::Output(read_output(&path)?)
+            } else if undone {
+                Resolution::Undone
+            } else {
+                ensure!(failed, "specify --failed, --output FILE or --undone");
+                Resolution::Failed
+            };
+            inspect(&recovery::resolve(&id, revision, &step, decision)?, json)?;
+        }
+        Command::Forget(target) => {
+            recovery::forget(&target.id, target.revision)?;
+            if target.json {
+                write_json(&serde_json::json!({"success":true, "run_id":target.id}))?;
+            } else {
+                eprintln!("Forgot run {}", printable(&target.id));
             }
         }
         Command::Validate { file } => {
@@ -152,4 +222,259 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn read_output(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(STDOUT_LIMIT as u64 + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= STDOUT_LIMIT,
+        "output exceeds {STDOUT_LIMIT} bytes"
+    );
+    String::from_utf8(bytes).context("output must be valid UTF-8")
+}
+
+fn recover(options: Recovery, action: Action) -> Result<ExitCode> {
+    let cli::Target { id, revision, json } = options.target;
+    if options.dry_run {
+        let preview = recovery::preview(&id, revision, &action)?;
+        if json {
+            write_json(&preview)?;
+        } else {
+            describe(&preview, &action);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cancel = interrupt_flag()?;
+    let rollback = matches!(action, Action::Rollback);
+    let saved = recovery::execute(
+        &id,
+        revision,
+        action,
+        options.workers.jobs.into(),
+        &cancel,
+        observe(json),
+    )?;
+    finish(&saved, json, rollback, &cancel)
+}
+
+fn observe(json: bool) -> impl Fn(Update<'_>) + Sync {
+    move |event| {
+        if json {
+            return;
+        }
+        match event {
+            Update::Run(id) => eprintln!("Run {}", printable(id)),
+            Update::Status(id, record) => {
+                eprintln!("[{}] {}", record.state.label(), printable(id));
+                if let Some(error) = record.state.error() {
+                    eprintln!("  {}", printable(error));
+                    if !record.stderr.is_empty() {
+                        eprintln!("{}", printable(&record.stderr));
+                    }
+                }
+            }
+            Update::Chunk(..) => {}
+        }
+    }
+}
+
+fn finish(saved: &Saved, json: bool, rollback: bool, cancel: &AtomicBool) -> Result<ExitCode> {
+    if json {
+        write_json(saved)?;
+    } else {
+        if rollback {
+            outputs(&saved.report.rollback, "rollback:");
+        } else {
+            outputs(&saved.report.nodes, "");
+        }
+        eprintln!("{}", summary(&saved.info));
+        guidance(saved);
+    }
+    let success = if rollback {
+        saved.info.status == Status::RolledBack
+    } else {
+        saved.report.success
+    };
+    Ok(exit(success, cancel))
+}
+
+fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
+    if cancel.load(Ordering::Relaxed) {
+        ExitCode::from(130)
+    } else if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn outputs(records: &BTreeMap<String, Record>, prefix: &str) {
+    for (node, record) in records {
+        if let Some(value) = record.state.output() {
+            println!(
+                "── {prefix}{}\n{}",
+                printable(node),
+                printable(value).trim_end_matches('\n')
+            );
+        }
+    }
+}
+
+fn summary(info: &Summary) -> String {
+    format!(
+        "{}  revision {}  {}  created {}  {}",
+        printable(&info.run_id),
+        info.revision,
+        info.status.label(),
+        info.created,
+        printable(&info.source.to_string_lossy())
+    )
+}
+
+fn record(step: &str, record: &Record) {
+    println!(
+        "── {}  {}  attempt {}  {} ms",
+        printable(step),
+        record.state.label(),
+        record.attempt,
+        record.elapsed_ms
+    );
+    if let Some(error) = record.state.error() {
+        println!("  {}", printable(error));
+    }
+    if !record.stderr.is_empty() {
+        println!(
+            "stderr: {}",
+            printable(&record.stderr).trim_end_matches('\n')
+        );
+    }
+    if let Some(output) = record.state.output() {
+        println!("{}", printable(output).trim_end_matches('\n'));
+    }
+}
+
+fn inspect(saved: &Saved, json: bool) -> Result<()> {
+    if json {
+        return write_json(saved);
+    }
+    println!("{}", summary(&saved.info));
+    println!(
+        "Working directory: {}",
+        printable(&saved.info.cwd.to_string_lossy())
+    );
+    for (step, forward) in &saved.report.nodes {
+        record(step, forward);
+    }
+    for (step, undo) in &saved.report.rollback {
+        record(&format!("rollback:{step}"), undo);
+    }
+    guidance(saved);
+    Ok(())
+}
+
+fn guidance(saved: &Saved) {
+    let id = printable(&saved.info.run_id);
+    let revision = saved.info.revision;
+    if !saved.report.uncompensated.is_empty() {
+        eprintln!(
+            "Uncompensated (no hook): {}",
+            printable(&saved.report.uncompensated.join(", "))
+        );
+    }
+    for (records, success) in [
+        (&saved.report.nodes, "--output FILE"),
+        (&saved.report.rollback, "--undone"),
+    ] {
+        if let Some((step, _)) = records
+            .iter()
+            .find(|(_, r)| matches!(r.state, State::Unknown))
+        {
+            eprintln!(
+                "Check that orphaned processes stopped and verify their effects before resolving."
+            );
+            let resolve = format!(
+                "weave resolve {id} {} --revision {revision}",
+                printable(step)
+            );
+            eprintln!("If it succeeded, use {resolve} {success}");
+            eprintln!("If it failed, use {resolve} --failed");
+            return;
+        }
+    }
+    if let Some(step) = saved.failed_hook() {
+        eprintln!("Check for partial effects before repeating a failed hook.");
+        eprintln!(
+            "Only if you verified the undo completed, use weave resolve {id} {} --revision {revision} --undone",
+            printable(step)
+        );
+    }
+    let next = match saved.info.status {
+        Status::Interrupted => "resume",
+        Status::Cancelled | Status::Failed => "retry",
+        Status::RollbackFailed | Status::RollbackInterrupted => "rollback",
+        _ => return,
+    };
+    eprintln!("Preview with weave {next} {id} --revision {revision} --dry-run");
+}
+
+fn describe(preview: &Preview, action: &Action) {
+    println!(
+        "Dry run of {} at revision {}",
+        printable(&preview.run_id),
+        preview.revision
+    );
+    println!("Workflow: {}", printable(&preview.source.to_string_lossy()));
+    println!(
+        "Working directory: {}",
+        printable(&preview.cwd.to_string_lossy())
+    );
+    match action {
+        Action::Fresh => {
+            println!("A new run will start without saved outputs and may repeat effects.")
+        }
+        Action::Rollback => {
+            println!("Rollback will prevent further forward steps in this run.");
+            if let Some(step) = &preview.retrying_undo {
+                println!(
+                    "This repeats a failed hook for {}. If its effect already happened, verify it with weave resolve {} {} --revision {} --undone instead.",
+                    printable(step),
+                    printable(&preview.run_id),
+                    printable(step),
+                    preview.revision
+                );
+            }
+        }
+        Action::Retry(_) => println!(
+            "Retry will reuse successful outputs. Failed and cancelled commands may have left effects."
+        ),
+        Action::Resume => println!("Resume will start only previously unstarted steps."),
+    }
+    for (label, steps) in [
+        ("Execute", &preview.execute),
+        ("Keep", &preview.kept),
+        ("Still failed or cancelled", &preview.retained_failures),
+        ("Stop pending", &preview.skipped),
+        ("Blocked", &preview.blocked),
+        ("Uncompensated", &preview.uncompensated),
+    ] {
+        if !steps.is_empty() {
+            println!("{label}: {}", printable(&steps.join(", ")));
+        }
+    }
+    for step in &preview.execute {
+        if let Some(command) = preview.commands.get(step) {
+            println!("── {}\n{}", printable(step), printable(command));
+        }
+    }
+    if !matches!(action, Action::Rollback) && preview.on_failure == OnFailure::Rollback {
+        println!(
+            "On a new failure, successful steps with hooks roll back in reverse dependency order."
+        );
+        for (step, command) in &preview.undo_if_failed {
+            println!("── rollback:{}\n{}", printable(step), printable(command));
+        }
+    }
 }

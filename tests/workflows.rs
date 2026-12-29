@@ -25,6 +25,7 @@ fn cli(dir: &Path, graph: &Value, code: i32) -> Value {
     fs::write(dir.join("flow.json"), graph.to_string()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_weave"))
         .current_dir(dir)
+        .env("WEAVE_STATE_DIR", dir.join("state"))
         .args(["run", "flow.json", "--json"])
         .output()
         .unwrap();

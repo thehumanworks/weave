@@ -253,7 +253,8 @@ def trial(binary, kitty, case, samples, diamond=False, scale=1):
             )
             args = [binary, "edit", *([] if kitty else ["--text"]), path.name]
             with subprocess.Popen(
-                args, cwd=directory, stdin=slave, stdout=slave, stderr=slave
+                args, cwd=directory, stdin=slave, stdout=slave, stderr=slave,
+                env={**os.environ, "WEAVE_STATE_DIR": str(path.parent / "state")},
             ) as proc:
                 try:
                     term = Terminal(master, kitty, diamond)
