@@ -1,0 +1,344 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workflow",
+  "description": "A complete graph. Edges bind a named output to a required input.\nVersion 1 has one output, named \"out\", on every node.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "definitions": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Definition"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Edge"
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Node"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "nodes",
+    "edges"
+  ],
+  "$defs": {
+    "DataType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "json"
+      ]
+    },
+    "Definition": {
+      "description": "Define a reusable configured primitive, or compose a graph from other nodes.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Primitive"
+        },
+        {
+          "$ref": "#/$defs/Package"
+        }
+      ]
+    },
+    "Edge": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "node.out, or input.port inside a subgraph",
+          "type": "string"
+        },
+        "to": {
+          "description": "node.port",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to"
+      ]
+    },
+    "Node": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "position": {
+          "description": "Canvas cells. Missing coordinates are placed when the editor opens.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "task": {
+          "$ref": "#/$defs/Task"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "task"
+      ]
+    },
+    "Package": {
+      "type": "object",
+      "properties": {
+        "edges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Edge"
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DataType"
+          }
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Node"
+          }
+        },
+        "output": {
+          "description": "The one node.out that depends on every internal node.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "inputs",
+        "nodes",
+        "edges",
+        "output"
+      ]
+    },
+    "Position": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 1000000,
+          "minimum": -1000000
+        },
+        "y": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 1000000,
+          "minimum": -1000000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "Primitive": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "command": {
+              "description": "Source passed verbatim to /bin/sh -c. Data always travels over stdin.",
+              "type": "string"
+            },
+            "inputs": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/DataType"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "shell"
+            },
+            "output": {
+              "$ref": "#/$defs/DataType",
+              "default": "text"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inputs": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/DataType"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "claude"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prompt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inputs": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/DataType"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "codex"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prompt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inputs": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/DataType"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "pi"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 86400000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prompt"
+          ]
+        }
+      ]
+    },
+    "Task": {
+      "anyOf": [
+        {
+          "description": "An instance of a named preset or subgraph in definitions.",
+          "type": "object",
+          "properties": {
+            "use": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "use"
+          ]
+        },
+        {
+          "$ref": "#/$defs/Primitive"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "definitions": {
+    "caps": {
+      "kind": "shell",
+      "command": "tr '[:lower:]' '[:upper:]'",
+      "inputs": { "in": "text" }
+    },
+    "headline": {
+      "inputs": { "title": "text" },
+      "nodes": [
+        { "id": "upper", "task": { "use": "caps" } },
+        { "id": "prefix", "task": { "kind": "shell", "command": "sed 's/^/# /'", "inputs": { "in": "text" } } }
+      ],
+      "edges": [
+        { "from": "input.title", "to": "upper.in" },
+        { "from": "upper.out", "to": "prefix.in" }
+      ],
+      "output": "prefix.out"
+    }
+  },
+  "nodes": [
+    { "id": "start", "task": { "kind": "shell", "command": "printf 'staged changes\\n'" } },
+    { "id": "heading", "task": { "use": "headline" } },
+    { "id": "count", "task": { "kind": "shell", "command": "wc -w | tr -d ' '", "inputs": { "in": "text" }, "output": "json" } },
+    { "id": "combine", "task": { "kind": "shell", "command": "cat", "inputs": { "heading": "text", "words": "json" }, "output": "json" } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "heading.title" },
+    { "from": "start.out", "to": "count.in" },
+    { "from": "heading.out", "to": "combine.heading" },
+    { "from": "count.out", "to": "combine.words" }
+  ]
+}

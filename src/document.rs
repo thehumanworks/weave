@@ -1,0 +1,183 @@
+//! Workflow JSON and optimistic, atomic saves. Opening never writes or lays out a draft.
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use tempfile::NamedTempFile;
+
+use crate::model::Workflow;
+
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn check_size(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= MAX_BYTES, "workflow exceeds 8 MiB");
+    Ok(())
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Workflow> {
+    check_size(bytes)?;
+    // Serde checks duplicate struct fields, but a map silently keeps the last value.
+    // Check the input before building maps, retaining line numbers for typed errors.
+    serde_json::from_slice::<UniqueKeys>(bytes)?;
+    let workflow: Workflow = serde_json::from_slice(bytes)?;
+    workflow.check_version()?;
+    Ok(workflow)
+}
+
+pub fn encode(workflow: &Workflow) -> Result<Vec<u8>> {
+    workflow.check_version()?;
+    let mut bytes = serde_json::to_vec_pretty(workflow)?;
+    bytes.push(b'\n');
+    check_size(&bytes)?;
+    Ok(bytes)
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub workflow: Workflow,
+    path: PathBuf,
+    // None means the destination must still be absent. Even a formatting change counts.
+    original: Option<Vec<u8>>,
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (bytes, _) = read_file(path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .with_context(|| format!("{} does not exist", path.display()))?;
+        let workflow =
+            parse(&bytes).with_context(|| format!("invalid workflow {}", path.display()))?;
+        Ok(Self {
+            workflow,
+            path: path.into(),
+            original: Some(bytes),
+        })
+    }
+
+    pub fn create(path: &Path, workflow: Workflow) -> Self {
+        Self {
+            workflow,
+            path: path.into(),
+            original: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        let bytes = encode(&self.workflow)?;
+        replace(&self.path, self.original.as_deref(), &bytes)
+            .with_context(|| format!("cannot save {}", self.path.display()))?;
+        self.original = Some(bytes);
+        Ok(())
+    }
+}
+
+fn read_file(path: &Path) -> Result<Option<(Vec<u8>, Permissions)>> {
+    // Don't follow a link that rename would replace, or block on a FIFO.
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("refusing a symbolic link"),
+        Err(e) => return Err(e.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "expected a regular file");
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    check_size(&bytes)?;
+    Ok(Some((bytes, metadata.permissions())))
+}
+
+fn replace(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The directory stays put across renames. Writers must take this same advisory
+    // lock for the comparison and replacement to be atomic with respect to each other.
+    let dir = File::open(parent)?;
+    dir.lock()?;
+    let current = read_file(path)?;
+    ensure!(
+        current.as_ref().map(|(data, _)| data.as_slice()) == original,
+        "save conflict: file changed on disk, reload before saving"
+    );
+
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    if let Some((_, permissions)) = current {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.as_file().sync_all()?;
+    let result = if original.is_some() {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    };
+    // Drop the temporary file now, even if the caller retains the error.
+    result.map_err(|e| e.error)?;
+    Ok(())
+}
+
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON with unique object keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if let Some(key) = keys.replace(key) {
+                return Err(M::Error::custom(format!("duplicate key {key:?}")));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+}

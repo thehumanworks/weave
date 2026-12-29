@@ -1,0 +1,233 @@
+//! The complete file format. No execution state or viewport lives here.
+use std::collections::BTreeMap;
+
+use anyhow::{Result, ensure};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub const WORLD_LIMIT: i32 = 1_000_000;
+
+pub type Ports = BTreeMap<String, DataType>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DataType {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    #[schemars(range(min = -1000000, max = 1000000))]
+    pub x: i32,
+    #[schemars(range(min = -1000000, max = 1000000))]
+    pub y: i32,
+}
+
+/// A complete graph. Edges bind a named output to a required input.
+/// Version 1 has one output, named "out", on every node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Workflow {
+    #[serde(default, rename = "$schema", skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u8,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub definitions: BTreeMap<String, Definition>,
+}
+
+impl Default for Workflow {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            schema: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            definitions: BTreeMap::new(),
+        }
+    }
+}
+
+impl Workflow {
+    pub fn check_version(&self) -> Result<()> {
+        ensure!(
+            self.version == 1,
+            "unsupported workflow version {} (expected 1)",
+            self.version
+        );
+        Ok(())
+    }
+
+    pub fn node(&self, id: &str) -> Option<&Node> {
+        self.nodes.iter().find(|node| node.id == id)
+    }
+
+    pub fn inputs<'a>(&'a self, task: &'a Task) -> Option<&'a Ports> {
+        match task {
+            Task::Use { name } => self.definitions.get(name).map(Definition::inputs),
+            Task::Primitive(p) => Some(p.inputs()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    #[schemars(regex(pattern = r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"))]
+    pub id: String,
+    pub task: Task,
+    /// Canvas cells. Missing coordinates are placed when the editor opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    /// node.out, or input.port inside a subgraph
+    pub from: String,
+    /// node.port
+    pub to: String,
+}
+
+impl Edge {
+    pub fn new(from: &str, to: &str, port: &str) -> Self {
+        Self {
+            from: format!("{from}.out"),
+            to: format!("{to}.{port}"),
+        }
+    }
+
+    pub fn touches(&self, id: &str) -> bool {
+        [&self.from, &self.to]
+            .iter()
+            .any(|s| s.split_once('.').is_some_and(|(n, _)| n == id))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Task {
+    /// An instance of a named preset or subgraph in definitions.
+    Use {
+        #[serde(rename = "use")]
+        name: String,
+    },
+    Primitive(Primitive),
+}
+
+/// Define a reusable configured primitive, or compose a graph from other nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Definition {
+    Preset(Primitive),
+    Graph(Package),
+}
+
+impl Definition {
+    pub fn inputs(&self) -> &Ports {
+        match self {
+            Self::Preset(p) => p.inputs(),
+            Self::Graph(g) => &g.inputs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub inputs: Ports,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    /// The one node.out that depends on every internal node.
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Primitive {
+    Shell(Shell),
+    Claude(Agent),
+    Codex(Agent),
+    Pi(Agent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Shell {
+    /// Source passed verbatim to /bin/sh -c. Data always travels over stdin.
+    pub command: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: Ports,
+    #[serde(default)]
+    pub output: DataType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400000))]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    /// Instruction sent with the named inputs to a fresh non-interactive session.
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: Ports,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400000))]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Primitive {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Shell(_) => "shell",
+            Self::Claude(_) => "claude",
+            Self::Codex(_) => "codex",
+            Self::Pi(_) => "pi",
+        }
+    }
+
+    pub fn inputs(&self) -> &Ports {
+        match self {
+            Self::Shell(s) => &s.inputs,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.inputs,
+        }
+    }
+
+    pub fn inputs_mut(&mut self) -> &mut Ports {
+        match self {
+            Self::Shell(s) => &mut s.inputs,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &mut a.inputs,
+        }
+    }
+
+    pub fn output(&self) -> DataType {
+        match self {
+            Self::Shell(s) => s.output,
+            _ => DataType::Text,
+        }
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Shell(s) => s.timeout_ms,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.timeout_ms,
+        }
+        .unwrap_or(300_000)
+    }
+
+    pub fn instruction(&self) -> &str {
+        match self {
+            Self::Shell(s) => &s.command,
+            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => &a.prompt,
+        }
+    }
+}

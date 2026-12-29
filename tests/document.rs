@@ -1,0 +1,154 @@
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::sync::Barrier;
+use std::thread;
+
+use anyhow::Result;
+use tempfile::tempdir;
+use weave::document::{Document, encode, parse};
+use weave::model::Workflow;
+
+const DRAFT: &[u8] = br#"{"version":1,"nodes":[{"id":"review","task":{
+    "kind":"shell","command":"cat","inputs":{"diff":"text"}
+}}],"edges":[]}"#;
+
+#[test]
+fn open_preserves_unplaced_unwired_draft_and_save_replaces_atomically() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("flow.json");
+    fs::write(&path, DRAFT)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o640))?;
+    let original = File::open(&path)?;
+    let mut doc = Document::open(&path)?;
+    assert_eq!(doc.path(), path);
+    assert_eq!(doc.workflow.nodes[0].position, None);
+    assert_eq!(fs::read(&path)?, DRAFT);
+    doc.save()?;
+    assert_eq!(std::io::read_to_string(original)?.as_bytes(), DRAFT);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+    let pretty = fs::read(&path)?;
+    assert!(pretty.ends_with(b"}\n"));
+    assert_eq!(parse(&pretty)?, doc.workflow);
+    doc.save()?;
+    assert_eq!(fs::read(&path)?, pretty);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn reject_lossy_inputs_and_oversize_writes() -> Result<()> {
+    let duplicate = String::from_utf8(DRAFT.to_vec())?
+        .replace(r#""diff":"text""#, r#""diff":"text","d\u0069ff":"json""#);
+    assert!(
+        parse(duplicate.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate key")
+    );
+    assert!(parse(br#"{"version":1,"nodes":[],"edges":[],"extra":0}"#).is_err());
+    assert!(parse(br#"{"version":2,"nodes":[],"edges":[]}"#).is_err());
+    assert!(parse(br#"{"version":1,"nodes":[],"edges":[]} {}"#).is_err());
+
+    let dir = tempdir()?;
+    let path = dir.path().join("flow.json");
+    fs::write(&path, DRAFT)?;
+    let mut doc = Document::open(&path)?;
+    doc.workflow.schema = Some("x".repeat(8 * 1024 * 1024));
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read(&path)?, DRAFT);
+    File::create(&path)?.set_len(8 * 1024 * 1024 + 1)?;
+    let error = Document::open(&path).unwrap_err();
+    assert!(format!("{error:#}").contains("8 MiB"));
+    Ok(())
+}
+
+#[test]
+fn conflicts_preserve_disk_and_draft_even_on_reformat_delete_or_symlink_swap() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("flow.json");
+    assert!(Document::open(&path).is_err());
+    let mut doc = Document::create(&path, Workflow::default());
+    assert!(!path.exists());
+    doc.save()?;
+    let original = fs::read(&path)?;
+    let mut other = Document::create(&path, parse(DRAFT)?);
+    assert!(other.save().is_err());
+    assert_eq!(fs::read(&path)?, original);
+
+    doc.workflow = parse(DRAFT)?;
+    let compact = serde_json::to_vec(&Workflow::default())?;
+    fs::write(&path, &compact)?;
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read(&path)?, compact);
+    fs::remove_file(&path)?;
+    assert!(doc.save().is_err());
+    assert!(!path.exists());
+    let target = dir.path().join("target");
+    fs::write(&target, &original)?;
+    symlink(&target, &path)?;
+    assert!(Document::open(&path).is_err());
+    assert!(doc.save().is_err());
+    assert!(path.is_symlink());
+    assert_eq!(fs::read(&target)?, original);
+    assert_eq!(doc.workflow, parse(DRAFT)?);
+    Ok(())
+}
+
+#[test]
+fn failed_write_leaves_original_and_can_be_retried() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("flow.json");
+    fs::write(&path, DRAFT)?;
+    let mut doc = Document::open(&path)?;
+    doc.workflow.nodes[0].id = "changed".into();
+
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o500))?;
+    // Privileged test processes can still create files in a read-only directory.
+    let read_only = tempfile::tempfile_in(dir.path()).is_err();
+    let result = doc.save();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
+    if read_only {
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, DRAFT);
+        doc.save()?;
+    } else {
+        result?;
+    }
+    assert_eq!(Document::open(&path)?.workflow.nodes[0].id, "changed");
+    Ok(())
+}
+
+#[test]
+fn simultaneous_writers_from_one_revision_have_one_winner() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("flow.json");
+    fs::write(&path, DRAFT)?;
+    let docs = (0..8)
+        .map(|_| Document::open(&path))
+        .collect::<Result<Vec<_>>>()?;
+    let start = Barrier::new(docs.len());
+    let writer = |(i, mut doc): (usize, Document)| {
+        doc.workflow.nodes[0].id = format!("review_{i}");
+        start.wait();
+        match doc.save() {
+            Ok(()) => Some(doc.workflow),
+            Err(e) => {
+                assert!(format!("{e:#}").contains("save conflict"));
+                None
+            }
+        }
+    };
+    let winners = thread::scope(|s| {
+        let jobs: Vec<_> = docs
+            .into_iter()
+            .enumerate()
+            .map(|pair| s.spawn(move || writer(pair)))
+            .collect();
+        jobs.into_iter()
+            .filter_map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    assert_eq!(fs::read(&path)?, encode(&winners[0])?);
+    Ok(())
+}
