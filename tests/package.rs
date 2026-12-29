@@ -113,3 +113,46 @@ fn draft_rejects_disconnected_members_and_unbound_internal_inputs() {
         assert!(format!("{error:#}").contains(reason), "{error:#}");
     }
 }
+
+#[test]
+fn capture_keeps_decision_arms_distinct_and_deduplicates_only_exact_sources() {
+    let mut graph = parse(
+        &serde_json::to_vec(&json!({
+            "version":1,
+            "definitions":{"gate":{"kind":"decision","mode":"if"}},
+            "nodes":[
+                {"id":"d","task":{"use":"gate"}},
+                {"id":"d_true","task":{"kind":"json_input","value":{}}},
+                {"id":"merge","task":{"kind":"join","inputs":{
+                    "a":"json","b":"json","c":"json","d":"json"
+                }}}
+            ],
+            "edges":[
+                {"from":"d.true","to":"merge.a"},
+                {"from":"d.false","to":"merge.b"},
+                {"from":"d.true","to":"merge.c"},
+                {"from":"d_true.out","to":"merge.d"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let capture = |g: &Workflow| {
+        let Definition::Graph(p) = g.package("merge", &Default::default()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.inputs.len(), 3);
+        p.edges
+            .into_iter()
+            .map(|e| (e.to, e.from))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let bindings = capture(&graph);
+    assert_eq!(bindings["merge.a"], bindings["merge.c"]);
+    assert_ne!(bindings["merge.a"], bindings["merge.b"]);
+    assert_ne!(bindings["merge.a"], bindings["merge.d"]);
+    assert_eq!(bindings["merge.d"], "input.d_true");
+    graph.edges.reverse();
+    assert_eq!(capture(&graph), bindings);
+    assert!(graph.package("d", &Default::default()).is_err());
+}

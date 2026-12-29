@@ -123,6 +123,66 @@ impl<'a> Graph<'a> {
         Ok(graph)
     }
 
+    // Check the logical ports once, before any rounds are expanded.
+    fn missing(&self, workflow: &Workflow) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (&id, node) in &self.nodes {
+            let ports = workflow.inputs(&node.task).unwrap();
+            if ports.is_empty()
+                && matches!(workflow.primitive(&node.task), Some(Primitive::Join { .. }))
+            {
+                missing.push(format!("{id} (Join needs an input)"));
+            }
+            for port in ports.keys() {
+                if !self.incoming[id].contains_key(port.as_str())
+                    && !(port == "again" && self.feedback.contains_key(id))
+                {
+                    missing.push(format!("{id}.{port}"));
+                }
+            }
+        }
+        missing
+    }
+
+    fn bindings(
+        &self,
+        workflow: &Workflow,
+        id: &str,
+        round: u32,
+        external: &Sources,
+        done: &Sources,
+    ) -> Result<Sources> {
+        if round > 1
+            && let Some(&(decision, arm)) = self.feedback.get(id)
+        {
+            // The seed is outside this round. Only the preceding decision
+            // can supply the new state, and its type was checked above.
+            return Ok(Sources::from([("again".into(), done[decision].arm(arm))]));
+        }
+        let mut bindings = Sources::new();
+        let ports = workflow.inputs(&self.nodes[id].task).unwrap();
+        for (&port, &(src, out)) in &self.incoming[id] {
+            let source = if src == "input" {
+                external[out].clone()
+            } else if matches!(
+                workflow.primitive(&self.nodes[src].task),
+                Some(Primitive::Decision(_))
+            ) {
+                done[src].arm(out)
+            } else {
+                done[src].clone()
+            };
+            let want = ports[port];
+            ensure!(
+                source.ty == want,
+                "incompatible {src}.{out} ({:?}) → {id}.{port} ({want:?})",
+                source.ty
+            );
+            bindings.insert(port.into(), source);
+        }
+        Ok(bindings)
+    }
+
     fn order(&self) -> Result<Vec<&'a str>> {
         let mut remaining: BTreeSet<_> = self.nodes.keys().copied().collect();
         let mut order = Vec::new();
@@ -223,6 +283,13 @@ impl Compiler<'_> {
     ) -> Result<Sources> {
         let graph = Graph::check(self.workflow, nodes, edges, external)?;
         let order = graph.order()?;
+        let missing = graph.missing(self.workflow);
+        if !prefix.is_empty()
+            && let Some(port) = missing.first()
+        {
+            bail!("unconnected package input {prefix}{port}");
+        }
+        self.missing.extend(missing);
         let regions = graph.regions(self.workflow, &order)?;
         ensure!(
             regions.is_empty() || !prefix.contains("/@"),
@@ -245,62 +312,7 @@ impl Compiler<'_> {
                 let mut required = gates.clone();
                 for &name in body {
                     let node = graph.nodes[name];
-                    let task = self.workflow.primitive(&node.task);
-                    let ports = self.workflow.inputs(&node.task).unwrap();
-                    if round == 1
-                        && ports.is_empty()
-                        && matches!(task, Some(Primitive::Join { .. }))
-                    {
-                        ensure!(
-                            prefix.is_empty(),
-                            "Join {prefix}{name} requires at least one input"
-                        );
-                        self.missing.push(format!("{name} (Join needs an input)"));
-                    }
-                    let mut bindings = Sources::new();
-                    for (port, &want) in ports {
-                        let source =
-                            if matches!(task, Some(Primitive::Loop { .. })) && port == "again" {
-                                if let Some(&(src, arm)) = graph.feedback.get(name) {
-                                    if round == 1 {
-                                        continue;
-                                    }
-                                    Some((src, arm))
-                                } else {
-                                    None
-                                }
-                            } else if round > 1 && matches!(task, Some(Primitive::Loop { .. })) {
-                                continue;
-                            } else {
-                                graph.incoming[name].get(port.as_str()).copied()
-                            };
-                        let Some((src, out)) = source else {
-                            ensure!(
-                                prefix.is_empty(),
-                                "unconnected package input {prefix}{name}.{port}"
-                            );
-                            if round == 1 {
-                                self.missing.push(format!("{name}.{port}"));
-                            }
-                            continue;
-                        };
-                        let source = if src == "input" {
-                            external[out].clone()
-                        } else if matches!(
-                            self.workflow.primitive(&graph.nodes[src].task),
-                            Some(Primitive::Decision(_))
-                        ) {
-                            done[src].arm(out)
-                        } else {
-                            done[src].clone()
-                        };
-                        ensure!(
-                            source.ty == want,
-                            "incompatible {src}.{out} ({:?}) → {name}.{port} ({want:?})",
-                            source.ty
-                        );
-                        bindings.insert(port.clone(), source);
-                    }
+                    let bindings = graph.bindings(self.workflow, name, round, external, &done)?;
                     let mut path = format!("{prefix}{name}");
                     if region.is_some() {
                         path.push_str(&format!("/@{round}"));

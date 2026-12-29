@@ -14,7 +14,6 @@ use crate::model::*;
 pub(crate) use files::check_outside_state;
 
 const MAX_STEPS: usize = 256;
-const MAX_PORTS: usize = 32;
 
 /// Immutable, topologically ordered and independent of the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,11 +466,9 @@ impl Compiler<'_> {
             .filter(|(_, v)| !v.binding.0.is_empty())
             .map(|(k, v)| (k.clone(), v.binding.clone()))
             .collect();
-        let candidates = gates.iter().chain(inputs.values()).flat_map(|b| &b.0);
+        let mut candidates = gates.iter().chain(inputs.values()).flat_map(|b| &b.0);
         let dependencies = candidates.clone().map(|c| c.index).collect();
-        let may_skip = candidates
-            .into_iter()
-            .any(|c| c.arm.is_some() || self.steps[c.index].may_skip);
+        let may_skip = candidates.any(|c| c.arm.is_some() || self.steps[c.index].may_skip);
         self.steps.push(Step {
             id: path.to_owned(),
             template: crate::template::Template::compile(p)?,
@@ -492,17 +489,26 @@ impl Compiler<'_> {
     // Forwarding nodes and package boundaries preserve the exact value.
     // Check every statically known origin, including all loop exits.
     fn check_pointer(&self, binding: &Binding, pointer: &str) -> Result<()> {
-        let mut pending = vec![binding];
+        let mut pending = vec![(binding, pointer)];
         let mut seen = BTreeSet::new();
-        while let Some(binding) = pending.pop() {
+        while let Some((binding, pointer)) = pending.pop() {
             for candidate in &binding.0 {
-                if !seen.insert(candidate.index) {
+                if !seen.insert((candidate.index, pointer)) {
                     continue;
                 }
                 let step = &self.steps[candidate.index];
                 if let Some(example) = step.task.agent().and_then(|a| a.output_example.as_ref()) {
                     crate::structured::check_pointer(example, pointer)
                         .with_context(|| format!("input from {}", step.id))?;
+                } else if matches!(step.task, Primitive::Join { .. }) {
+                    // Join keys are identifiers, so none can contain escaped
+                    // slash or tilde components of a JSON Pointer.
+                    if let Some(first) = pointer.strip_prefix('/') {
+                        let key = first.split('/').next().unwrap();
+                        if let Some(input) = step.inputs.get(key) {
+                            pending.push((input, &first[key.len()..]));
+                        }
+                    }
                 } else if matches!(
                     step.task,
                     Primitive::Decision(_)
@@ -510,7 +516,7 @@ impl Compiler<'_> {
                         | Primitive::JsonOutput(_)
                         | Primitive::FileOutput(_)
                 ) {
-                    pending.extend(step.inputs.values());
+                    pending.extend(step.inputs.values().map(|input| (input, pointer)));
                 }
             }
         }

@@ -9,10 +9,10 @@ fn node_id(endpoint: &str) -> &str {
 }
 
 impl Workflow {
-    /// All upstream node IDs in a draft, excluding the output itself.
+    /// Upstream node IDs in the forward DAG, excluding feedback and the output itself.
     pub fn ancestors(&self, output: &str) -> BTreeSet<String> {
         let mut parents = BTreeMap::<_, Vec<_>>::new();
-        for edge in &self.edges {
+        for edge in self.edges.iter().filter(|e| !self.feedback(e)) {
             parents
                 .entry(node_id(&edge.to))
                 .or_default()
@@ -56,28 +56,28 @@ impl Workflow {
         let mut edges = Vec::new();
         // Reserve existing single-output names first. Allocate the other
         // names in endpoint order so reordering edges cannot rebind inputs.
-        let mut endpoints = BTreeMap::new();
-        for edge in &self.edges {
-            let sender = node_id(&edge.from);
-            if selected.contains(node_id(&edge.to)) && !selected.contains(sender) {
-                let (_, arm) = edge.from.split_once('.').unwrap();
-                let name = if matches!(
+        let incoming = self
+            .edges
+            .iter()
+            .filter(|e| selected.contains(node_id(&e.to)));
+        let mut endpoints = BTreeSet::new();
+        for edge in incoming.clone() {
+            let (sender, arm) = edge.from.split_once('.').unwrap();
+            if !selected.contains(sender) {
+                let named = matches!(
                     self.primitive(&self.node(sender).unwrap().task),
                     Some(Primitive::Decision(_))
-                ) {
-                    None
-                } else {
-                    inputs.insert(sender.to_owned(), draft.outputs[sender]);
-                    Some(sender.to_owned())
-                };
-                endpoints.insert((sender, arm), name);
+                );
+                endpoints.insert((named, sender, arm));
             }
         }
-        for (&(sender, arm), name) in &mut endpoints {
-            if name.is_some() {
-                continue;
-            }
-            let mut base = format!("{sender}_{arm}");
+        let mut names = BTreeMap::new();
+        for (named, sender, arm) in endpoints {
+            let mut base = if named {
+                format!("{sender}_{arm}")
+            } else {
+                sender.to_owned()
+            };
             base.truncate(64);
             let mut key = base.clone();
             let mut n = 2;
@@ -88,18 +88,11 @@ impl Workflow {
                 n += 1;
             }
             inputs.insert(key.clone(), draft.outputs[sender]);
-            *name = Some(key);
+            names.insert((sender, arm), key);
         }
-        for edge in &self.edges {
-            if !selected.contains(node_id(&edge.to)) {
-                continue;
-            }
-            let sender = node_id(&edge.from);
+        for edge in incoming {
             let mut copy = edge.clone();
-            if !selected.contains(sender) {
-                let key = endpoints[&edge.from.split_once('.').unwrap()]
-                    .as_ref()
-                    .unwrap();
+            if let Some(key) = names.get(&edge.from.split_once('.').unwrap()) {
                 copy.from = format!("input.{key}");
             }
             edges.push(copy);
