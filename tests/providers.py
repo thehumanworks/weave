@@ -331,21 +331,36 @@ def templates(server, home, weave, run, patch):
     reset(server, home, None)
     graph = json.loads(EXAMPLE.read_bytes())
     tasks = {n["id"]: n["task"] for n in graph["nodes"]}
+    rule = "Review {{diff.out}} literally · 雪"
+    criteria = {"ticket": 184467440737095516199, "flags": [True, False]}
+    (home / "work/focus.txt").write_text("Check bounds.")
+    graph["nodes"].extend([
+        {"id": "rule", "task": {"kind": "text_input", "value": rule}},
+        {"id": "criteria", "task": {"kind": "json_input", "value": criteria}},
+        {"id": "focus", "task": {"kind": "file_input", "path": "focus.txt"}},
+        {"id": "answer", "task": {"kind": "text_output", "path": "summary.txt"}},
+    ])
+    graph["edges"].append({"from": "pi.out", "to": "answer.in"})
     for name in ("claude", "codex"):
-        tasks[name].update(template=True, prompt="Review this diff.\n{{diff.out}}End of diff.")
+        tasks[name].update(template=True, prompt="{{rule.out}} {{criteria.out}}\n{{focus.out}}\n{{diff.out}}End of diff.")
+        tasks[name]["inputs"].update(rule="text", criteria="json", focus="text")
+        for node in ("rule", "criteria", "focus"):
+            graph["edges"].append({"from": f"{node}.out", "to": f"{name}.{node}"})
     tasks["pi"].update(template=True, prompt="Compare {{claude.out}}with the other review.")
     server.answers["claude"] = "Keep {{codex.out}} literal."
     file = home / "template.json"
-    file.write_text(json.dumps(graph))
+    file.write_text(json.dumps(graph, separators=(",", ":"), ensure_ascii=False))
     report = json.loads(run(weave, "run", file, "--json").stdout)
     assert report["success"], report
-    expected = f"Review this diff.\n{patch}End of diff."
+    assert (home / "work/summary.txt").read_bytes() == (server.answers["pi"] + "\n").encode()
+    criteria = json.dumps(criteria, separators=(",", ":"))
+    expected = f"{rule} {criteria}\nCheck bounds.\n{patch}End of diff."
     other = json.dumps({"codex": server.answers["codex"] + "\n"}, separators=(",", ":"), ensure_ascii=False)
     synthesis = "Compare Keep {{codex.out}} literal.\nwith the other review.\n\nInputs (JSON):\n" + other
     for name, text in (("claude", expected), ("codex", expected), ("pi", synthesis)):
         assert (home / f"{name}.stdin").read_bytes() == text.encode()
         assert server.seen[name] == [text], server.seen[name]
-    print("PASS inline prompts through three CLIs, no recursive expansion or duplicate inputs")
+    print("PASS text, JSON, files and variables through three CLIs, no recursive expansion or duplicate inputs")
 
 
 def editor(server, home, weave, patch, sandbox, env):

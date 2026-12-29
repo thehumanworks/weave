@@ -34,7 +34,23 @@ pub(crate) struct Step {
     pub dependencies: BTreeSet<usize>,
 }
 
+impl Step {
+    pub(crate) fn needs_undo(&self) -> bool {
+        self.task.is_process()
+            || self.task.destination().is_some()
+            || self.task.compensate().is_some()
+    }
+}
+
 impl Plan {
+    /// Pure data nodes never leave an external effect to compensate.
+    pub fn passive_steps(&self) -> impl Iterator<Item = &str> {
+        self.steps
+            .iter()
+            .filter(|step| !step.needs_undo())
+            .map(|step| step.id.as_str())
+    }
+
     pub fn len(&self) -> usize {
         self.steps.len()
     }

@@ -1,7 +1,7 @@
 //! Keep terminal traffic off the worker threads. Only transient previews can
 //! be dropped. The final report always contains the complete published value.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc,
@@ -41,6 +41,7 @@ pub struct Live {
     pub run_id: String,
     pub revision: u64,
     aliases: BTreeMap<String, String>,
+    passive: BTreeSet<String>,
     tails: BTreeMap<String, [Vec<u8>; 2]>,
     pub summary: Option<String>,
 }
@@ -48,12 +49,10 @@ pub struct Live {
 impl Live {
     pub fn start(path: &Path, graph: &Workflow, jobs: usize) -> anyhow::Result<Self> {
         let mut live = Self::default();
-        live.aliases.extend(
-            graph
-                .validate()?
-                .outputs()
-                .map(|(k, v)| (k.to_owned(), v.to_owned())),
-        );
+        let plan = graph.validate()?;
+        live.passive.extend(plan.passive_steps().map(str::to_owned));
+        live.aliases
+            .extend(plan.outputs().map(|(k, v)| (k.to_owned(), v.to_owned())));
         let path = path.to_owned();
         let graph = graph.clone();
         live.launch(move |cancel, observe| recovery::start(&path, &graph, jobs, cancel, observe))?;
@@ -118,6 +117,7 @@ impl Live {
     pub fn load(&mut self, saved: Saved) {
         self.run_id = saved.info.run_id;
         self.revision = saved.info.revision;
+        self.passive = saved.plan.passive_steps().map(str::to_owned).collect();
         self.aliases = saved.report.outputs;
         self.records = saved.report.nodes;
         self.rollback = saved.report.rollback;
@@ -262,6 +262,7 @@ impl Live {
             // undo does not settle an interrupted or partly covered package.
             if self.members(id).any(|(step, forward)| {
                 forward.state.value().is_some()
+                    && !self.passive.contains(step)
                     && self
                         .rollback
                         .get(step)
@@ -357,6 +358,9 @@ fn interrupted_package_undo_stays_partial_until_every_success_is_covered() {
     live.rollback.get_mut("box/b").unwrap().state = State::Unknown;
     assert_eq!(live.label("box"), "unknown");
     live.rollback.insert("box/b".into(), done.clone());
-    live.rollback.insert("box/a".into(), done);
+    live.rollback.insert("box/a".into(), done.clone());
+    assert_eq!(live.label("box"), "undo done");
+    live.records.insert("box/prompt".into(), done);
+    live.passive.insert("box/prompt".into());
     assert_eq!(live.label("box"), "undo done");
 }

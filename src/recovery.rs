@@ -218,9 +218,7 @@ impl Snapshot {
             .iter()
             .zip(&self.records)
             .filter(|(s, r)| {
-                r.state.value().is_some()
-                    && s.task.compensate().is_none()
-                    && (s.task.is_process() || s.task.destination().is_some())
+                r.state.value().is_some() && s.task.compensate().is_none() && s.needs_undo()
             })
             .map(|(s, _)| s.id.clone())
             .collect()
