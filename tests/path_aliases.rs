@@ -191,3 +191,16 @@ fn readers_can_share_a_file_but_never_open_private_state() -> Result<()> {
     assert!(plan.check_files(None, Some(&state)).is_err());
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn composed_and_decomposed_output_names_cannot_race_before_creation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let composed = temp.path().join("résumé.txt");
+    let decomposed = temp.path().join("re\u{301}sume\u{301}.txt");
+    let graph = writers(&composed, &decomposed);
+    let plan = graph.validate()?;
+    plan.check_files(None, None).unwrap_err();
+    assert!(!composed.exists() && !decomposed.exists());
+    Ok(())
+}

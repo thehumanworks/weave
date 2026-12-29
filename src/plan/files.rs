@@ -55,18 +55,20 @@ impl Location {
             }
         }
         let meta = dir.metadata()?;
-        // Existing aliases (including Unicode variants) use file identity.
-        // For uncreated names, fold ordinary case only where the OS reports
-        // case-insensitivity. This is not a model of all volume collation rules.
+        // APFS and HFS+ can treat different Unicode spellings as the
+        // same missing name. Existing files also have an inode identity.
         #[cfg(target_os = "macos")]
-        {
-            let name = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
-            // SAFETY: name is a live, NUL-terminated string.
-            if unsafe { libc::pathconf(name.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0
-                && let Some(s) = suffix.to_str()
-            {
-                suffix = s.to_lowercase().into();
+        if let Some(name) = suffix.to_str().filter(|s| !s.is_empty()) {
+            use unicode_normalization::UnicodeNormalization;
+            let dir_name = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+            // SAFETY: dir_name is a live, NUL-terminated string.
+            let insensitive =
+                unsafe { libc::pathconf(dir_name.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0;
+            let mut normalized = name.nfd().collect::<String>();
+            if insensitive {
+                normalized = normalized.to_lowercase();
             }
+            suffix = normalized.into();
         }
         Ok(Self {
             file,
