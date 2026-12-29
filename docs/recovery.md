@@ -22,6 +22,14 @@ Use `--from package` for failed members of a package, or a qualified step name s
 
 The graph, original working directory and earlier outputs are pinned. Environment variables, tools, files, the Git index and service state can change between attempts. To use a corrected command or prompt, edit the workflow and start a new run. The editor rejects recovery against a changed execution plan. Moving cards is fine. The CLI can still recover from the saved snapshot if the JSON changes or goes away.
 
+## Retry inside a loop
+
+Inspect **u** in the editor or `weave show ID --history`. A re-opened file keeps its original node IDs. Each occurrence has its own history such as `generate/@1`, `generate/@2`. A node inside a repeated package might be `bundle/@2/review`. Try `weave retry ID --from generate/@2 --dry-run` or select Generate and choose Retry selected for the logical node. A repair retains successful earlier rounds and parallel siblings. The latest attempt counter of each occurrence survives crashes. `max_steps` sums starts across all occurrences of that logical step. Only a fresh run resets it.
+
+An excluded branch has no value or effect. A selected feedback arm at the last permitted round retains its evidence and reports `limited`. Replaying the same final answer cannot give it another round. Start the edited workflow to raise a limit. Each successful hooked occurrence rolls back once in reverse plan order, with that occurrence's output on stdin. An unconfirmed undo always requires reconciliation.
+
+[Decision selection, budgets and credentials](routing.md)
+
 ## Preview before applying
 
 ```sh
@@ -49,9 +57,13 @@ A child may keep running after its parent dies. Weave records intent before laun
 
 Supply the expanded step ID without a `rollback:` prefix. The normal size and output type checks apply. Supply raw bytes for media and UTF-8 for text or JSON. The editor’s **x** action asks you to type `failed` or `undone` where applicable. Supply successful forward output through the CLI.
 
+For an unknown model Decision, `--output FILE` requires the full Decisions response with the model and ordered predicate answers. Weave checks the response against the saved questions, uses the saved thresholds and commits the selection without contacting the service. If the provider result cannot be confirmed, investigate the possible charge or effect first. Marking the attempt failed and explicitly retrying may issue another request. Committed decisions never require a network call during resume or repair.
+
+For If, supply the JSON boolean matching the original input and pointer. For an agent with `output_example`, supply the resulting object. For Loop or Join, the proof must match the value recomputed from committed inputs. A mismatch leaves the run unchanged.
+
 ## Undo effects deliberately
 
-The default `"on_failure": "keep"` leaves successful steps available for retry. Each primitive can supply a `compensate` shell command, even when the forward step calls an agent. The [example](../examples/recovery.json) simulates releasing a reservation.
+The default `"on_failure": "keep"` leaves successful steps available for retry. Each process or writer can supply a `compensate` shell command, even when the forward step calls an agent. The [example](../examples/recovery.json) simulates releasing a reservation.
 
 ```json
 {
@@ -94,6 +106,14 @@ source using the saved graph, use `weave retry ID --all`. Use **r** or
 - Each durable run that produces media owns a private `<run-id>.media` directory. The journal holds descriptors. Each distinct binary producer stores its own copy and downstream writers share it. Budget for these copies, destination files and temporary staging space. Mode 0400 and CRC32 checks help catch accidental changes. They do not authenticate a file against someone who can change your state directory. Keep the entire directory with the database when backing up a stopped instance.
 - History is **plaintext** and can contain secrets, diffs, unsaved drafts, prompts, results and diagnostic logs. There is no automatic expiry. Use `weave run FILE --ephemeral` to skip history and recovery. Ephemeral media still needs temporary disk space. This requires the default keep policy. External programs may maintain their own histories.
 - `weave forget ID --revision N` removes an inactive run and its events after unknowns are resolved, then deletes its private media. It leaves exported files in place. A crash or cleanup error can leave orphaned files. It leaves a small lock file to avoid races. It cannot erase all traces from disk, backups or providers. For backups use SQLite’s backup interface, or stop all users before copying the state directory including sidecar files. Keep the database on local storage.
+
+### Upgrading from 0.3
+
+There is no conversion step. Weave 0.4 reads version 1 documents and the previous SQLite format. New fields are additive. Old readers reject the new primitives and fields. Avoid sharing the same state directory with an older client after creating new runs. Before a downgrade, stop every writer and back up the entire state directory with its media and SQLite sidecars.
+
+The editor now records an independent private Recent list, including paths to opened workflows. Renaming or deleting the document leaves run IDs, original paths and snapshots unchanged. Use **u a** or `weave runs` after a rename. A duplicate carries the workflow data only. `OPENAI_API_KEY` is reserved for Decisions and removed from every subprocess environment. Configure agent sign-ins and revise any command that relied on inheriting this variable.
+
+Rust callers must handle `Skipped`, `Limited` and `Record::decision`, and supply the new optional fields on constructed nodes and agents. A skipped occurrence satisfies run completion but has no value. Check `state.value()` before using a result.
 
 ### Upgrading from 0.2
 

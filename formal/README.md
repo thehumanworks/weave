@@ -7,6 +7,15 @@ with [the Rust test fixture](transitions.tsv). Use `./formal/check --traces`
 for the full counterexamples. After an intentional model change, regenerate
 with `./formal/check --update` and review the diff.
 
+## Conditional execution and files
+
+* [Decision selection, competing guards and active joins](branch/README.md)
+* [Bounded feedback, start limits, interruption and committed choices](iteration/README.md)
+* [Repeated effects, recovery and compensation](iteration_undo/README.md)
+* [Workflow files, naming conflicts and crash boundaries](browser/README.md)
+
+See [control-flow invariants](../docs/control-flow.md) for how these abstractions map to the compiler, scheduler and journal. Each model lists its own assumptions, bounds and deliberately broken variants.
+
 ## Scope
 
 [Diamond.tla](Diamond.tla) models two consecutive invocations of the same

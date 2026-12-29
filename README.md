@@ -1,6 +1,6 @@
 # Weave
 
-Weave connects shell commands, Claude Code, Codex, Pi and [typed inputs and outputs](#text-json-and-files) on a terminal canvas. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. The editor and CLI save each run separately, so you can [retry a failed branch, resume interrupted work or roll back](docs/recovery.md).
+Weave connects shell commands, Claude Code, Codex, Pi and [typed inputs and outputs](#text-json-and-files) on a terminal canvas. A single versioned JSON file carries the tasks, named connections and canvas positions between a phone, a coding agent and a desktop. The editor and CLI share [conditional routing, structured output and bounded loops](docs/routing.md). They save each run separately, so you can [retry a failed branch, resume interrupted work or roll back](docs/recovery.md).
 
 ![The agent-extended staged review open in the running editor, with two paths from the diff and two distinct inputs to Pi](docs/images/review.png)
 
@@ -34,6 +34,28 @@ weave run examples/local.json --json
 
 **Saved runs contain code, prompts, output and diagnostics in plaintext.** They stay in your private local state directory. Use `weave run FILE --ephemeral` for a run without history. [Storage, deletion and limits](docs/recovery.md#where-data-lives).
 
+## Choose a branch and retry a draft
+
+Run the [local loop](examples/loop.json). It uses a JSON seed, two shell commands and an If. No OpenAI API key is needed.
+
+```sh
+weave run examples/loop.json
+weave edit examples/loop.json
+```
+
+It publishes `{"draft":3,"approved":true}`. Press **r**, select **decide** and press **Enter** to see the two retries and the final approval. Change the Loop's limit with **e e** to 2 to see why publication stops.
+
+- **Structured agents** use **e o** on Claude, Codex or Pi. Paste an object such as `{"approved":true,"confidence":0.92,"reason":"All checks passed"}`. Weave infers a schema and validates replies. [Try the Codex example](examples/structured.json).
+- **If** uses **a b**. Set **e e** to `approved` and connect the agent's JSON. The selected port forwards the whole reply.
+- **Model decisions** use **e m** on a Decision. [The four-arm example](examples/decision.json) sends a synthetic brief to OpenAI Decisions, runs up to two qualifying branches in parallel and joins the selected results. Model calls can incur charges. Use **K** or `weave key set` for OS storage. An environment key takes precedence.
+- **H** opens worked examples. [See every routing, retry and limit rule](docs/routing.md).
+
+## Name, open and manage files
+
+Use **Menu → Files** or **b**. Choose **New**, clear the suggested name and enter a name or path. **Open** browses directories or accepts a path with **p**. **Recent** lists up to 32 paths. Relative paths start where you launched Weave. The parent directory must exist. Browsing leaves the working directory unchanged.
+
+**Rename** moves the saved file and keeps unsaved edits in your editor. **Duplicate** copies the current draft to an unused name. **Delete** asks for confirmation and removes the file. **u a** lists all runs, including history under an old name. An external edit prevents a stale save, rename or deletion. Save the draft elsewhere with **Space c**. [File operation guarantees](docs/browser.md)
+
 ## From a phone to an agent and back
 
 1. Open a terminal on the development machine, for example over SSH from a phone. Run `weave edit review.json` in the target Git checkout. A new path starts an empty workflow.
@@ -47,7 +69,7 @@ weave run examples/local.json --json
 
 ![A 38-column text terminal after connecting the staged diff to Claude](docs/images/phone.png)
 
-**Run only trusted workflows.** Commands inherit the working directory, environment and permissions of the Weave process. Agent nodes launch the installed `claude`, `codex` and `pi` executables from PATH. Configure them first. A real run can send staged code to your providers and use your account quota. Opening, laying out, saving and validating never invoke the workflow.
+**Run only trusted workflows.** Commands inherit the working directory, permissions and most environment variables of the Weave process. Weave removes `OPENAI_API_KEY` from subprocesses. Sign in to each coding CLI separately. Agent nodes launch the installed `claude`, `codex` and `pi` executables from PATH. Configure them first. A real run can send staged code to your providers and use your account quota. Opening, laying out, saving and validating never invoke the workflow.
 
 ## Retry just the failed work
 
@@ -127,9 +149,14 @@ the project root. [Read the file and media contract](docs/workflows.md#text-json
 | Edit data or insert a variable | **e e** edits the value, path, prompt or command. **Tab** or **Vars** lists inputs in commands and prompts. |
 | Set format or replace a file | **e f** selects the shell or file format. **e w** toggles replacement for a configured output path. |
 | Recreate the phone sketch from an empty file | **a d Enter**, **a c Enter**, **Tab w Enter**, **s** |
-| Select or find | **Tab**, **Shift+Tab**, **n** |
+| Manage files | **b**, then **n** New, **o** Open, **r** Recent, **m** Rename, **c** Duplicate or **d** Delete |
+| Add controls | **a b** Decision, **a J** Join, **a l** Loop |
+| Set a limit or a schema | **e l** max steps, **e o** agent output example |
+| Configure a Decision | **e e** boolean path or arms, **e m** mode, **e K** top K, **e a** fallback |
+| Select or find | **Tab**, **Shift+Tab**, **n** or **#** then a number and **Enter**. Indices follow file order from 1. Moving leaves them unchanged. Deleting closes gaps. |
+| Focus or pan | **F** centres the selection. **p** opens pan controls. Wheel pans vertically, Shift+wheel horizontally. |
 | Move, pan, frame | **Arrows** move the selection. **h j k l** pan. **f** fits the graph if possible or centres the selection. |
-| Connect or disconnect | **w** lists compatible free ports and new inputs. **x** removes a wire. |
+| Connect or disconnect | **w** starts at an output, **W** at an input. Drag or tap ports in either order. **x** removes a wire. |
 | Edit, rename, delete | **e** opens fields. **d** deletes the selection and its incident wires. |
 | Edit text | **Ctrl+U** clears, **Ctrl+N** inserts a line, **Enter** applies, **Esc** cancels. Multiline paste works in fields. |
 | Reuse | **e p** saves a primitive preset. **g** packages a subgraph. Both appear under **a**. |
@@ -140,7 +167,7 @@ the project root. [Read the file and media contract](docs/workflows.md#text-json
 | Configure rollback | **e b** edits a primitive’s command. **Space b** toggles automatic rollback on failure. |
 | Save or reload | **s** or **o** |
 | Switch between graphics and text on a compatible terminal | **t** or tap **KITTY** / **TEXT** in the header |
-| All actions, help, back, quit | **Space**, **?**, **Esc**, **q** |
+| All actions, help, back, quit | **Space**, **?** for I/O or **H** for Flow, **Esc**, **q** |
 
 The editor needs at least 22 columns and 9 rows. At narrow widths the inspector opens full-screen. Below 30 columns, **Find** and **Wire** are in **Menu**. Touch needs a terminal that forwards SGR mouse presses and releases.
 
@@ -150,9 +177,10 @@ Weave probes for the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/g
 
 - [File format, CLI reports and reusable nodes](docs/workflows.md) · [JSON Schema](schema/workflow-v1.json)
 - [Recovery guide](docs/recovery.md) · [Storage decisions](docs/recovery-design.md) · [Storage comparison](benchmarks/storage/README.md)
+- [Routing and limits](docs/routing.md) · [Design decisions](docs/control-flow.md) · [File operations](docs/browser.md)
 - [Template invariants](docs/templates.md) · [Media design](docs/data-nodes.md)
 - [Original design invariants](docs/invariants.md) · [TLA+ models and counterexamples](formal/README.md)
 - [Replay the recorded Claude, Codex and Pi interactions offline](tests/recordings/README.md)
 - [Verification, measurements and limits](docs/verification.md)
 
-Run `nix develop -c ./scripts/check` for formatting, Clippy, Rust tests, schema checks, real subprocesses, PTY acceptance, graphics decoding and TLC. The provider test is separate and uses locally served replies.
+Run `nix develop -c ./scripts/check` for formatting, Clippy, Rust tests, schema checks, real subprocesses, PTY acceptance, graphics decoding and TLC. Replays run offline. The [installed provider checks](tests/recordings/structured/README.md) use locally served replies. [Live captures](tests/recordings/live-structured/README.md) are opt-in.
