@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import tempfile
 from contextlib import chdir
@@ -10,6 +11,38 @@ from pathlib import Path
 
 from acceptance import ROOT, Screen, pipe
 from recovery import reject
+
+
+def hangup_with_unsaved_draft(binary, root, env, cli):
+    # An SSH session can end after Run but before Save. Wait for the child's
+    # live diagnostic so this exercises a real in-flight invocation.
+    path = pipe(
+        root, "draft", "printf disk", 5000,
+        'if [ "$WEAVE_ATTEMPT" = 1 ]; then cat > observed; '
+        'printf "awaiting-%s" hangup >&2; exec sleep 30; fi; cat',
+    )
+    original = path.read_bytes()
+    with Screen([binary, "edit", "--text", path], root, env, cols=38, rows=20) as ui:
+        for key in (b"e", b"e", b"\x15", b"\x1b[200~printf unsaved\x1b[201~", b"\r"):
+            ui.send(key)
+        ui.send(b"\t")
+        ui.send(b"r")
+        ui.send(b"i")
+        ui.wait_for("awaiting-hangup", timeout=8)
+        assert (root / "observed").read_text() == "unsaved"
+        ui.proc.send_signal(signal.SIGHUP)
+        ui.proc.wait(timeout=5)
+    (saved,) = cli("runs", path)
+    assert saved["status"] == "cancelled"
+    run_id = saved["run_id"]
+    graph = cli("show", run_id, "--workflow")
+    assert graph["nodes"][0]["task"]["command"] == "printf unsaved"
+    repaired = cli("retry", run_id, "--from", "sink")
+    assert repaired["success"] and repaired["nodes"]["sink"]["output"] == "unsaved"
+    assert repaired["nodes"]["draft"]["attempt"] == 1
+    assert repaired["nodes"]["sink"]["attempt"] == 2
+    assert path.read_bytes() == original
+    print("PASS editor SIGHUP, unsaved snapshot and CLI retry with original input")
 
 
 def scoped_retry(binary, root, env, cli):
@@ -193,6 +226,7 @@ def exercise(binary, root):
     print("PASS editor → CLI retry, keyboard rollback preview and automatic rollback")
     scoped_retry(binary, root, env, cli)
     verify_failed_undo(binary, root, env, cli)
+    hangup_with_unsaved_draft(binary, root, env, cli)
 
 
 if __name__ == "__main__":
