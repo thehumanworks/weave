@@ -6,13 +6,14 @@ import json
 import os
 import pty
 import select
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pyte
 
@@ -561,24 +562,19 @@ def reuse(binary, root):
     )
 
 
-def delayed_observer(binary, root):
-    # Suspend only our own Weave process while its child closes and exits.
-    # Even if a child did finish, publication needs an observed timely exit.
-    import signal
-    import time
-
-    path = root / "deadline.json"
+def pipe(root, source, command, timeout_ms, sink):
+    path = root / f"{source}.json"
     path.write_text(
         json.dumps(
             {
                 "version": 1,
                 "nodes": [
                     {
-                        "id": "slow",
+                        "id": source,
                         "task": {
                             "kind": "shell",
-                            "timeout_ms": 350,
-                            "command": "printf plausible; exec 1>&- 2>&-; sleep 0.05; touch closed; sleep 0.45",
+                            "command": command,
+                            "timeout_ms": timeout_ms,
                         },
                     },
                     {
@@ -586,13 +582,25 @@ def delayed_observer(binary, root):
                         "task": {
                             "kind": "shell",
                             "inputs": {"value": "text"},
-                            "command": "touch consumed",
+                            "command": sink,
                         },
                     },
                 ],
-                "edges": [{"from": "slow.out", "to": "sink.value"}],
+                "edges": [{"from": f"{source}.out", "to": "sink.value"}],
             }
         )
+    )
+    return path
+
+
+def delayed_observer(binary, root):
+    # Publication needs a timely observed exit, even when both pipes closed.
+    path = pipe(
+        root,
+        "slow",
+        "printf plausible; exec 1>&- 2>&-; sleep 0.05; touch closed; sleep 0.45",
+        350,
+        "touch consumed",
     )
     proc = subprocess.Popen(
         [binary, "run", path, "--json"], cwd=root, stdout=subprocess.PIPE
@@ -601,9 +609,9 @@ def delayed_observer(binary, root):
         deadline = monotonic() + 5
         while not (root / "closed").exists():
             assert proc.poll() is None and monotonic() < deadline
-            time.sleep(0.003)
+            sleep(0.003)
         proc.send_signal(signal.SIGSTOP)
-        time.sleep(0.6)
+        sleep(0.6)
     finally:
         proc.send_signal(signal.SIGCONT)
         raw, _ = proc.communicate(timeout=5)
@@ -612,6 +620,57 @@ def delayed_observer(binary, root):
     assert report["nodes"]["sink"]["status"] == "blocked"
     assert not (root / "consumed").exists()
     print("PASS an exit first observed after the deadline cannot publish a result")
+
+
+def cancel(binary, root):
+    path = pipe(
+        root,
+        "live",
+        "echo $$ > live.pid; echo value-$$; echo log-$$ >&2; exec sleep 10",
+        15000,
+        "touch must_not_run",
+    )
+    pidfile = root / "live.pid"
+
+    def verify_reaped(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise AssertionError(f"live child {pid}")
+
+    with Screen([binary, "edit", "--text", path], root) as ui:
+        ui.send(b"r")
+        ui.wait_for("LIVE OUTPUT", timeout=4)
+        pid = int(pidfile.read_text())
+        ui.wait_for(f"log-{pid}", timeout=4)
+        assert f"value-{pid}" in ui.text() and "DIAGNOSTICS" in ui.text()
+        ui.send(b"\x03")
+        ui.wait_for("Run cancelled", timeout=4)
+        verify_reaped(pid)
+    pidfile.unlink()
+    with subprocess.Popen(
+        [binary, "run", path, "--json"], cwd=root, stdout=subprocess.PIPE
+    ) as proc:
+        deadline = monotonic() + 4
+        while not pidfile.exists() or not pidfile.stat().st_size:
+            assert proc.poll() is None and monotonic() < deadline
+            sleep(0.005)
+        pid = int(pidfile.read_text())
+        proc.send_signal(signal.SIGINT)
+        raw, _ = proc.communicate(timeout=4)
+        assert proc.returncode == 130
+    verify_reaped(pid)
+    report = json.loads(raw)
+    assert not report["success"]
+    assert report["nodes"]["live"]["status"] == "cancelled"
+    assert "output" not in report["nodes"]["live"]
+    assert report["nodes"]["sink"]["status"] == "blocked"
+    assert report["nodes"]["sink"]["error"] == "live cancelled"
+    assert not (root / "must_not_run").exists()
+    print(
+        "PASS in-flight output and diagnostics, editor Ctrl+C, CLI SIGINT and child reaping"
+    )
 
 
 if __name__ == "__main__":
@@ -627,3 +686,4 @@ if __name__ == "__main__":
         presets(binary, root)
         reuse(binary, root)
         delayed_observer(binary, root)
+        cancel(binary, root)
