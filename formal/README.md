@@ -94,13 +94,19 @@ request. It cannot prove signal delivery, callback behaviour or OS timeouts.
 
 Run `cargo test --locked --lib all_small_dags -- --nocapture`. The search
 visited 22,952 states across graph and capacity choices and checked 45,962
-actions. Both kinds of worker return can lead to the same cancelled state.
+actions. During cancellation, completed successes remain available. The same
+search checked 17,848 valid default or named repair choices across the
+reachable terminal states. It used the original adjacency matrix to
+recompute eligibility, checked blocked causes and completed all newly ready
+work. The figure includes repeated cases at different capacities.
 
 ### Durability and recovery
 
-The same check runs four additional bounded models. Each explains its
+The same check runs five additional bounded models. Each explains its
 assumptions, expected counterexamples and how its decisions map to the engine.
 
+* [Save](save/README.md) covers a complete JSON image, publication under
+  the writer lock, crash durability and a failed directory sync.
 * [Ownership](ownership/README.md) covers exclusive claims, intent before
   launch, orphaned effects, revision checks and manual reconciliation.
 * [Retry](retry/README.md) extends the diamond to selective retry, retained
