@@ -23,13 +23,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The guide links to Markdown and examples relative to the repository so it
-      # works offline. On the site, open those files on GitHub instead.
+      # works offline. On the site, open those files on GitHub instead and take the
+      # archives from the latest release.
       - name: Build site
         run: |
           mkdir _site
           cp -R docs/index.html docs/guide.css docs/guide.js docs/images _site/
-          blob="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          blob="$repo/blob/main"
           sed -E \
+            -e "s|data-archive=\"|download href=\"$repo/releases/latest/download/|g" \
             -e "s|href=\"\.\./([^\"]+)\"|href=\"$blob/\1\"|g" \
             -e "s|href=\"([A-Za-z0-9_.-]+\.md)|href=\"$blob/docs/\1|g" \
             docs/index.html > _site/index.html

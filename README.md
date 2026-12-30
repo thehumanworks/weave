@@ -8,7 +8,7 @@ Connect shell commands and coding agents in a terminal. Run them together, inspe
 
 The [local example](examples/local.json) uses standard shell tools. It needs no account or API key.
 
-1. **Get the preview.** Ask the person sharing Weave for the bundle that matches your machine and extract it. Use `weave-macos-arm64.tar.gz` for Apple silicon, `weave-linux-x86_64.tar.gz` for Intel or AMD Linux, or `weave-linux-arm64.tar.gz` for ARM64 Linux. You can also [build from source](#build-from-source).
+1. **Get the preview.** Download the bundle that matches your machine from the [latest release](https://github.com/thehumanworks/weave/releases/latest) and extract it. Use `weave-macos-arm64.tar.gz` for Apple silicon, `weave-linux-x86_64.tar.gz` for Intel or AMD Linux, or `weave-linux-arm64.tar.gz` for ARM64 Linux. You can also [build from source](#build-from-source).
 2. **Open a UTF-8 terminal in the extracted `weave/` folder** and run this command.
 
    ```sh
