@@ -50,7 +50,7 @@
         "template": true,
         "inputs": {
           "pi": "text",
-          "pi_3": "text"
+          "pi_2": "text"
         }
       },
       "position": {
@@ -85,6 +85,14 @@
     {
       "from": "pi_2.out",
       "to": "pi_3.pi_2"
+    },
+    {
+      "from": "pi_3.out",
+      "to": "pi.codex"
+    },
+    {
+      "from": "pi_2.out",
+      "to": "codex_2.pi_2"
     }
   ],
   "loops": [
