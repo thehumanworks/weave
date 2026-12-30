@@ -161,6 +161,8 @@ pub struct PreviewCommand {
     pub template: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub instruction: String,
 }
 
@@ -177,6 +179,10 @@ impl PreviewCommand {
         if let Some(model) = &self.model {
             heading.push_str(" · ");
             heading.push_str(model);
+        }
+        if let Some(effort) = &self.effort {
+            heading.push_str(" · effort ");
+            heading.push_str(effort);
         }
         heading
     }
@@ -454,6 +460,7 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 kind: "shell",
                 template: false,
                 model: None,
+                effort: None,
                 instruction: step.task.compensate().expect("hook selected").to_owned(),
             }
         } else {
@@ -461,6 +468,7 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
                 kind: step.task.kind(),
                 template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
+                effort: step.task.effort().map(str::to_owned),
                 instruction: match &step.task {
                     Primitive::Decision(_) | Primitive::Join { .. } | Primitive::Loop { .. } => {
                         serde_json::to_string(&step.task)?

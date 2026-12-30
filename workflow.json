@@ -2,66 +2,97 @@
   "version": 1,
   "nodes": [
     {
-      "id": "text_input",
+      "id": "pi_2",
       "task": {
-        "kind": "text_input",
-        "value": "Add customer facing docs. Be creative, outside your comfort zone impressive. Use image generation. Keep content simple as we are still building the app."
+        "kind": "pi",
+        "prompt": "Optimise the prompt. Deliver only the optimised prompt, enriched with project context and research done using 'aside', which will be fed directly to the next agent in this workflow.",
+        "inputs": {
+          "text_input": "text"
+        }
       },
       "position": {
-        "x": -25,
-        "y": 2
+        "x": -23,
+        "y": 4
       }
     },
     {
-      "id": "codex",
+      "id": "text_input",
       "task": {
-        "kind": "codex",
-        "prompt": "{{text_input.out}}\n\nPi's previous review\n{{loop.out}}\n\nIf the review is empty, create the docs in this project. Otherwise, inspect the current files and use the review to improve them in place. Check the result, then list the files you created or modified and summarize your work.",
-        "template": true,
-        "inputs": {
-          "loop": "text",
-          "text_input": "text"
-        },
-        "timeout_ms": 1800000
+        "kind": "text_input",
+        "value": "Improve the style of the customer facing docs. Focus on creating something visually unique that is representative of the app the documentation is for. Use 'aside' browser CLI or MCP to search for inspiration in motion design and animation that can help you excel in implementation. Do not default to your usual style. Use image generation as needed."
       },
       "position": {
-        "x": 4,
-        "y": 2
+        "x": -50,
+        "y": 4
       }
     },
     {
       "id": "pi",
       "task": {
         "kind": "pi",
-        "prompt": "Codex's change summary\n{{codex.out}}\n\nReview the customer-facing docs in the project. Inspect the files and visual assets. Identify weaknesses in clarity and visual quality. Give the next round concrete, prioritized improvements with file references.",
+        "prompt": "<initial_state>\nNOTE: if <previous_iteration> has content, this section is only to be used as reference of the initial state of iterative work. It does not reflect the current state, <previous_iteration> does.\n\n{{codex.out}}\n</initial_state>\n\n<previous_iteration>\n{{loop.out}}\n</previous_iteration>\n\n\n\nReview the output of the previous agent, tasked with optimising the style of this app and deliver a concrete list of weaknesses that benefit from an additional iteration",
         "template": true,
         "inputs": {
-          "codex": "text"
-        },
-        "timeout_ms": 900000
+          "codex": "text",
+          "loop": "text"
+        }
       },
       "position": {
-        "x": 35,
-        "y": 2
+        "x": 33,
+        "y": 4
+      }
+    },
+    {
+      "id": "codex_2",
+      "task": {
+        "kind": "codex",
+        "prompt": "<original_request>\n{{pi_2.out}}\n</original_request>\n\n<agent_review>\nBelow is your focus for this iteration of work:\n{{pi.out}}\n</agent_review>",
+        "template": true,
+        "inputs": {
+          "pi": "text",
+          "pi_3": "text"
+        }
+      },
+      "position": {
+        "x": 62,
+        "y": 4
+      }
+    },
+    {
+      "id": "pi_3",
+      "task": {
+        "kind": "pi",
+        "prompt": "Synthesize the reviews. Prioritize actionable findings and flag disagreements.",
+        "inputs": {
+          "pi_2": "text"
+        }
+      },
+      "position": {
+        "x": 6,
+        "y": 4
       }
     }
   ],
   "edges": [
     {
       "from": "text_input.out",
-      "to": "codex.text_input"
+      "to": "pi_2.text_input"
     },
     {
-      "from": "codex.out",
-      "to": "pi.codex"
+      "from": "pi.out",
+      "to": "codex_2.pi"
+    },
+    {
+      "from": "pi_2.out",
+      "to": "pi_3.pi_2"
     }
   ],
   "loops": [
     {
-      "start": "codex",
-      "end": "pi",
+      "start": "pi",
+      "end": "codex_2",
       "repeats": 1,
-      "feedback": "codex.loop"
+      "feedback": "pi.loop"
     }
   ]
 }

@@ -55,7 +55,7 @@ On a dirty switch choose Save, Discard or Back. Discard takes effect only after 
 | Task | Required field | Optional fields | Published value |
 |---|---|---|---|
 | `"kind": "shell"` | `command` | `inputs`, `template`, `output`, `timeout_ms`, `compensate` | Stdout. Defaults to `text`. Set `output` to `json` for checked JSON, or use a media format for raw bytes. |
-| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `timeout_ms`, `compensate`, `output_example` | Nonblank UTF-8 text by default. With an example, a validated JSON object. |
+| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `effort`, `timeout_ms`, `compensate`, `output_example` | Nonblank UTF-8 text by default. With an example, a validated JSON object. |
 | `"kind": "decision"`, `"mode": "if"` | JSON wire to `in` | `pointer` | Original input on `true` or `false` |
 | `"kind": "decision"`, `"mode": "model"` | `arms`, wire to `in` | `format`, `top_k`, `fallback`, `timeout_ms` | Input on each selected arm ID |
 | `"kind": "join"` | `inputs` with named text or JSON ports | None | JSON object of active inputs |
@@ -115,6 +115,8 @@ Unmentioned inputs still follow the prompt as named JSON. A shell template
 ignores unselected streams. In both cases **every wire is required**.
 If a source fails, its consumers cannot run. stderr is a separate log.
 
+When you disconnect a wire in the editor, the receiving shell, agent or Join loses that input, even if you deleted the source card. The editor removes active references to that input, not literal text. If no selector remains, a shell uses `cat` with any existing pipe or redirect. A redirect can still overwrite a file with empty data. A prompt made entirely of removed variables becomes `[input removed]`. Check the edited instruction before running. Editing a preset this way detaches just that instance. Fixed ports and subgraph interfaces do not change. A Join needs at least one input.
+
 For hand-edited JSON, enable templates explicitly. The editor sets this flag
 for you. Older documents without the flag keep literal double braces.
 
@@ -134,6 +136,14 @@ In the review example, if Claude prints `Check bounds` and Codex prints `Add tes
 ```
 
 [The adapters](../src/adapter.rs) invoke the CLIs on PATH in fresh, noninteractive sessions. Each CLI controls its own sandbox, approvals, tools, MCP servers, extensions and project settings. Weave does not answer approval prompts. A CLI can deny an operation that requires interactive approval. These settings apply to existing workflows and retries too. A node’s optional model is passed as a single `--model` argument. A real run needs configured providers and can use quota. There is no host sandbox in the runner. The [local provider test](../tests/providers.py) has its own isolated environment.
+
+Set `"effort": "high"` on an agent task to override its reasoning effort, or use **e r** in the editor. Omit `effort` or set it to `"default"` to send no override. Choose a level supported by both the installed CLI and the selected model.
+
+| Agent | Override | Levels |
+|---|---|---|
+| Claude | `--effort` | low, medium, high, xhigh, max |
+| Codex | `-c model_reasoning_effort="…"` | none, minimal, low, medium, high, xhigh, max, ultra, persistent |
+| Pi | `--thinking` | off, minimal, low, medium, high, xhigh, max |
 
 ## Conditional and structured workflows
 
@@ -221,6 +231,6 @@ Every step has `status`, `attempt`, `stderr` and `elapsed_ms`. A durable report 
 ## Bounds
 
 - The file and expanded instructions each have an 8 MiB limit. A workflow supports 128 definitions, 16 levels of package nesting, 256 expanded steps and 32 input ports per node. Commands are limited to 96 KiB.
-- A deadline defaults to 300,000 ms per primitive and may be set from 1 to 86,400,000 ms. It covers process start, input, output and observed exit. A blocked OS call can delay cleanup. Configure commands to wait for work they start.
+- Weave sets **no deadline** unless you specify `timeout_ms` (1 to 86,400,000 ms) on a task. This limit covers process start, input, output and observed exit. You can still stop a run with **Ctrl+C**. Other tools and providers may impose their own limits. A blocked OS call can delay cleanup. Configure commands to wait for work they start.
 - Combined text and JSON stdin is limited to 8 MiB. Text and JSON values over 1 MiB, invalid UTF-8, malformed declared JSON, incomplete input delivery or a nonzero exit fail the step. Raw media streams use bounded buffers and need sufficient disk, with no text size limit. The runner keeps the last 16 KiB of stderr. A failed exit with empty stderr can include the last 1 KiB of stdout in the error.
 - The runner gives inherited output pipes 250 ms to close after observing the child exit. It cleans up the process group and reaps its direct child. A descendant that deliberately leaves the group can escape cleanup. Process cancellation cannot reverse side effects already performed.

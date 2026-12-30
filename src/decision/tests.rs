@@ -256,7 +256,7 @@ fn exchange(
             }
             serve(&mut stream, &cancel)
         });
-        let result = transport::post(&url, FIXTURE_KEY, body, timeout, &cancel);
+        let result = transport::post(&url, FIXTURE_KEY, body, Some(timeout), &cancel);
         server.join().unwrap()?;
         assert_eq!(
             listener.accept().unwrap_err().kind(),

@@ -120,7 +120,7 @@ pub(crate) fn streams<'a>(
 pub(crate) struct Transfer<'a> {
     pub store: &'a Store,
     pub cancel: &'a AtomicBool,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
 }
 
 impl<'a> Transfer<'a> {
@@ -128,13 +128,18 @@ impl<'a> Transfer<'a> {
         Self {
             store,
             cancel,
-            deadline: Instant::now() + Duration::from_millis(task.timeout_ms()),
+            deadline: task
+                .timeout_ms()
+                .map(|ms| Instant::now() + Duration::from_millis(ms)),
         }
     }
 
     fn ready(&self) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
-        ensure!(Instant::now() < self.deadline, "file transfer timed out");
+        ensure!(
+            self.deadline.is_none_or(|end| Instant::now() < end),
+            "file transfer timed out"
+        );
         Ok(())
     }
 
@@ -272,6 +277,7 @@ mod tests {
         });
         let cancel = AtomicBool::new(false);
         let transfer = Transfer::new(&Store::NoMedia, &task, &cancel);
+        assert!(transfer.deadline.is_none());
         let result = transfer.capture(&file, |_| Ok(file.set_len(10)?));
         assert!(result.unwrap_err().to_string().contains("changed"));
         Ok(())

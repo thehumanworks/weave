@@ -59,7 +59,7 @@ impl Field {
             Self::Resolve { .. } => "Type failed",
             Self::Id => "Node ID",
             Self::Model => "Model · blank uses default",
-            Self::Timeout => "Timeout in ms · blank = 300000",
+            Self::Timeout => "Timeout ms · blank = none",
             Self::Inputs => "Inputs · JSON name/type map",
             Self::Package(_) => "Name this reusable subgraph",
             Self::Preset => "Name this reusable preset",
@@ -87,7 +87,7 @@ pub(super) enum Action {
     Targets(Hit),
     Connect(Hit, Hit),
     Disconnect,
-    Cut(usize),
+    Cut(WireId),
     Menu,
     Edit,
     Detach,
@@ -106,6 +106,10 @@ pub(super) enum Action {
     Undo,
     Redo,
     Inspect,
+    Sidebar,
+    Copy,
+    Blocks,
+    CopyBlock(String),
     Help(Guide),
     Scroll(isize),
     Page(isize),
@@ -163,6 +167,8 @@ impl Action {
             Key::Char('u') => Runs,
             Key::Char('v') => Validate,
             Key::Char('i') | Key::Enter => Inspect,
+            Key::Char('I') => Sidebar,
+            Key::Char('c') => Copy,
             Key::Char('o') => Reload,
             Key::Char('z') | Key::Ctrl('z') => Undo,
             Key::Char('y') | Key::Ctrl('y') => Redo,
@@ -216,11 +222,23 @@ impl Menu {
             Key::PageDown | Key::Right => self.shift(page as isize),
             Key::Home => self.focus = 0,
             Key::End => self.focus = self.items.len().saturating_sub(1),
+            Key::Delete | Key::Backspace => {
+                if let Some((_, _, action @ Action::Cut(_))) = self.items.get(self.focus) {
+                    return Some(action.clone());
+                }
+            }
             Key::Enter => return self.items.get(self.focus).map(|i| i.2.clone()),
             _ => (),
         }
         None
     }
+}
+
+pub(super) fn timeout_label(p: &Primitive) -> String {
+    p.timeout_ms().map_or_else(
+        || "Timeout · none".into(),
+        |ms| format!("Timeout · {ms} ms"),
+    )
 }
 
 pub(super) fn unique(base: &str, used: impl Fn(&str) -> bool) -> String {
@@ -316,6 +334,14 @@ impl Editor {
 
     pub(super) fn action(&mut self, action: Action, view: View) -> Result<()> {
         use Action::*;
+        if let Some(id) = self.selected_wire {
+            if matches!(action, Delete | Disconnect) {
+                return self.action(Cut(id), view);
+            }
+            if !matches!(action, Cut(_) | Sidebar) {
+                self.selected_wire = None;
+            }
+        }
         match action {
             Control(control) => self.control(control)?,
             Loops(command) => self.loops(command, view)?,
@@ -394,7 +420,7 @@ impl Editor {
                     .enumerate()
                     .filter(|(_, e)| e.touches(id))
                 {
-                    m.add(' ', format!("{} → {}", e.from, e.to), Cut(i));
+                    m.add(' ', format!("{} → {}", e.from, e.to), Cut(WireId::Edge(i)));
                 }
                 if let Some(&i) = self.draft.repeat_members.get(id) {
                     let region = &self.graph().loops[i];
@@ -403,19 +429,27 @@ impl Editor {
                     {
                         m.add(
                             'L',
-                            format!("Loop feedback · {port} ›"),
-                            Loops(loops::Command::Edit(i)),
+                            format!("Loop feedback · {port}"),
+                            Cut(WireId::Feedback(i)),
                         );
                     }
                 }
                 ensure!(!m.items.is_empty(), "No wires on {id}");
                 self.menu(m);
             }
-            Cut(i) => {
+            Cut(wire) => {
                 let mut next = self.graph().clone();
-                next.edges.remove(i);
+                let to = match wire {
+                    WireId::Edge(i) => next.edges.remove(i).to,
+                    WireId::Feedback(i) => next.loops[i].feedback.take().unwrap(),
+                };
+                let removed = release_input(&mut next, &to);
                 self.commit(next, self.selected)?;
-                self.notice("Wire removed · input open");
+                self.notice(if removed {
+                    "Wire and input removed · z undo".into()
+                } else {
+                    format!("Wire removed · {to} open · z undo")
+                });
             }
             Delete => {
                 ensure!(
@@ -424,7 +458,13 @@ impl Editor {
                 );
                 let mut next = self.graph().clone();
                 let node = next.nodes.remove(self.selected);
-                next.edges.retain(|e| !e.touches(&node.id));
+                for edge in std::mem::take(&mut next.edges) {
+                    if !edge.touches(&node.id) {
+                        next.edges.push(edge);
+                    } else if edge.from.split_once('.').unwrap().0 == node.id {
+                        release_input(&mut next, &edge.to);
+                    }
+                }
                 self.commit(next, self.selected)?;
                 self.pick(self.selected, view);
                 self.notice(format!("Removed {} · z undo", node.id));
@@ -572,6 +612,24 @@ impl Editor {
                 self.notice(message);
             }
             Undo | Redo => self.history(matches!(action, Undo), view)?,
+            Sidebar => {
+                if view.cols < 112 {
+                    return self.action(Inspect, view);
+                }
+                self.sidebar = !self.sidebar;
+                if self.sidebar
+                    && let Ok(node) = self.selected()
+                {
+                    self.reveal(
+                        view.sidebar(true),
+                        node.position.unwrap(),
+                        card_height(self.graph(), node),
+                    );
+                }
+            }
+            Copy => self.copy(None)?,
+            Blocks => self.choose_block()?,
+            CopyBlock(label) => self.copy(Some(&label))?,
             Inspect => {
                 self.selected()?;
                 self.mode = Mode::Inspect;
@@ -751,6 +809,7 @@ impl Editor {
             prompt: prompt.into(),
             output_example: None,
             model: None,
+            effort: None,
             inputs: Ports::new(),
             timeout_ms: None,
             template: false,
@@ -921,6 +980,70 @@ pub(super) fn can_extend(task: &Task, ty: DataType) -> Result<()> {
         ensure!(!ty.is_media(), "Agents need text or JSON");
     }
     Ok(())
+}
+
+// Remove the binding and its local variable as one editor transaction. Fixed
+// contracts (including subgraphs) still require their input when disconnected.
+pub(super) fn release_input(graph: &mut Workflow, endpoint: &str) -> bool {
+    let (id, name) = endpoint.split_once('.').unwrap();
+    let node = graph.nodes.iter_mut().find(|n| n.id == id).unwrap();
+    if let Task::Use { name } = &node.task {
+        let Definition::Preset(p) = &graph.definitions[name] else {
+            return false;
+        };
+        if !p.is_process() && !matches!(p, Primitive::Join { .. }) {
+            return false;
+        }
+        // Detach only this instance; other users keep the shared definition.
+        node.task = Task::Primitive(p.clone());
+    }
+    let Task::Primitive(p) = &mut node.task else {
+        unreachable!()
+    };
+    let Some(inputs) = p.inputs_mut() else {
+        return false;
+    };
+    inputs.remove(name);
+    let token = Primitive::reference(name);
+    if !p.is_template() || !p.instruction().contains(&token) {
+        return true;
+    }
+    let text = p.instruction().replace(&token, "");
+    match p {
+        Primitive::Shell(s) => {
+            let tail = text.trim_start();
+            if tail.starts_with("{{") {
+                s.command = tail.into();
+            } else {
+                // Preserve a redirect or pipeline, but never execute a bare
+                // pipe. Multiple streams containing media need selectors.
+                s.template = s.inputs.len() > 1 && s.inputs.values().any(|t| t.is_media());
+                s.command = if s.template {
+                    s.inputs
+                        .keys()
+                        .map(|key| Primitive::reference(key))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    "cat".into()
+                };
+                if !tail.is_empty() {
+                    s.command.push(' ');
+                    s.command.push_str(tail);
+                }
+            }
+        }
+        Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) => {
+            a.template = text.contains("{{");
+            a.prompt = if text.trim().is_empty() {
+                "[input removed]".into()
+            } else {
+                text
+            };
+        }
+        _ => unreachable!(),
+    }
+    true
 }
 
 fn add_shell_input(s: &mut Shell, name: &str, ty: DataType, output_free: bool) {
@@ -1333,7 +1456,7 @@ impl Editor {
                     | Primitive::Loop { .. }
                     | Primitive::Join { .. }
             ) {
-                m.add('t', "Timeout", Action::Field(Timeout));
+                m.add('t', timeout_label(p), Action::Field(Timeout));
             }
             if p.is_process() {
                 m.add('i', "Input names and types", Action::Field(Inputs));
@@ -1391,7 +1514,9 @@ impl Editor {
                 }
                 (Task::Primitive(p), Compensate) => p.compensate().unwrap_or_default().to_owned(),
                 (Task::Primitive(p), Inputs) => serde_json::to_string(p.inputs())?,
-                (Task::Primitive(p), Timeout) => p.timeout_ms().to_string(),
+                (Task::Primitive(p), Timeout) => {
+                    p.timeout_ms().map(|ms| ms.to_string()).unwrap_or_default()
+                }
                 (
                     Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),
                     Model,
@@ -1551,6 +1676,7 @@ impl Editor {
                     .ok_or_else(|| anyhow::anyhow!("Fixed inputs"))? = ports;
             }
             (Timeout, Task::Primitive(p)) => {
+                let value = value.trim();
                 let timeout = if value.is_empty() {
                     None
                 } else {

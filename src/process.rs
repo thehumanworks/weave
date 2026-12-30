@@ -34,7 +34,7 @@ pub struct Outcome<T = String> {
 pub fn run(
     command: &mut Command,
     mut input: &[u8],
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
     cancel: &AtomicBool,
     on_chunk: impl FnMut(Stream, &[u8]),
 ) -> Outcome {
@@ -49,7 +49,7 @@ pub fn stream(
     command: &mut Command,
     input: &mut dyn BufRead,
     binary_stdout: Option<&mut dyn Write>,
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
     cancel: &AtomicBool,
     on_chunk: impl FnMut(Stream, &[u8]),
 ) -> Outcome {
@@ -58,7 +58,7 @@ pub fn stream(
         command,
         input,
         binary_stdout,
-        timeout,
+        timeout.into(),
         cancel,
         on_chunk,
         &mut tail,
@@ -114,7 +114,7 @@ fn execute(
     command: &mut Command,
     input: &mut dyn BufRead,
     mut binary_stdout: Option<&mut dyn Write>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &AtomicBool,
     mut on_chunk: impl FnMut(Stream, &[u8]),
     tail: &mut VecDeque<u8>,
@@ -127,7 +127,9 @@ fn execute(
     let child = {
         let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        ensure!(!timeout.is_zero(), "timed out after {timeout:?}");
+        if let Some(limit) = timeout {
+            ensure!(!limit.is_zero(), "timed out after {limit:?}");
+        }
         start = Instant::now();
         command
             .process_group(0)
@@ -165,8 +167,13 @@ fn execute(
         let pending = child.stdin.as_ref().map(|_| input.fill_buf());
         // Publication requires observing the exit and EOF before the deadline.
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        let left = timeout.saturating_sub(start.elapsed());
-        ensure!(!left.is_zero(), "timed out after {timeout:?}");
+        let left = if let Some(limit) = timeout {
+            let remaining = limit.saturating_sub(start.elapsed());
+            ensure!(!remaining.is_zero(), "timed out after {limit:?}");
+            remaining
+        } else {
+            TICK // Keep polling for cancellation, even without a deadline.
+        };
         let pending = match pending {
             Some(Ok(bytes)) => {
                 input_complete = bytes.is_empty();

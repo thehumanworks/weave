@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 use crate::{
     document,
-    model::{Arm, DEFAULT_TIMEOUT_MS, Decision, Probability},
+    model::{Arm, Decision, Probability},
 };
 
 #[cfg(test)]
@@ -216,7 +216,7 @@ pub fn evaluate(config: &Decision, input: &str, cancel: &AtomicBool) -> Result<T
         Decision::Model {
             arms, timeout_ms, ..
         } => {
-            let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+            let timeout = timeout_ms.map(Duration::from_millis);
             let response = transport::send(request(arms, input)?, timeout, cancel)?;
             evidence(config, input, &response)
         }

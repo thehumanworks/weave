@@ -10,7 +10,6 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_PORTS: usize = 32;
 
 fn flow_format_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -469,6 +468,10 @@ pub struct Agent {
     pub inputs: Ports,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Reasoning effort. Omit or use "default" to inherit the CLI configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "default"))]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400000))]
     pub timeout_ms: Option<u64>,
@@ -547,11 +550,31 @@ impl Primitive {
         }
     }
 
-    pub fn model(&self) -> Option<&str> {
+    pub fn effort(&self) -> Option<&str> {
+        self.agent()?.effort.as_deref().filter(|&s| s != "default")
+    }
+
+    pub fn effort_levels(&self) -> &'static [&'static str] {
         match self {
-            Self::Claude(a) | Self::Codex(a) | Self::Pi(a) => a.model.as_deref(),
-            _ => None,
+            Self::Claude(_) => &["low", "medium", "high", "xhigh", "max"],
+            Self::Pi(_) => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Self::Codex(_) => &[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ],
+            _ => &[],
         }
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.agent()?.model.as_deref()
     }
 
     pub fn kind(&self) -> &'static str {
@@ -629,7 +652,7 @@ impl Primitive {
         }
     }
 
-    pub fn timeout_ms(&self) -> u64 {
+    pub fn timeout_ms(&self) -> Option<u64> {
         match self {
             Self::Shell(s) => s.timeout_ms,
             Self::Decision(Decision::Model { timeout_ms, .. }) => *timeout_ms,
@@ -639,7 +662,6 @@ impl Primitive {
             Self::TextOutput(t) | Self::JsonOutput(t) => t.timeout_ms,
             _ => None,
         }
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
     }
 
     pub fn instruction(&self) -> &str {

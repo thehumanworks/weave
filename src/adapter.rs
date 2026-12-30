@@ -85,6 +85,16 @@ fn command(step: &Step) -> Result<(Command, Option<NamedTempFile>)> {
     if let Some(name) = &agent.model {
         cmd.args(["--model", name]);
     }
+    if let Some(level) = task.effort() {
+        match task {
+            Primitive::Claude(_) => cmd.args(["--effort", level]),
+            Primitive::Pi(_) => cmd.args(["--thinking", level]),
+            Primitive::Codex(_) => cmd
+                .arg("-c")
+                .arg(format!("model_reasoning_effort=\"{level}\"")),
+            _ => unreachable!("only agents have reasoning effort"),
+        };
+    }
     if matches!(task, Primitive::Codex(_)) {
         cmd.arg("-");
     }
@@ -227,7 +237,7 @@ impl Invocation<'_> {
                         sink,
                         transfer
                             .deadline
-                            .saturating_duration_since(std::time::Instant::now()),
+                            .map(|end| end.saturating_duration_since(std::time::Instant::now())),
                         cancel,
                         |stream, bytes| {
                             if !structured {
@@ -269,7 +279,7 @@ impl Invocation<'_> {
                 &mut cmd,
                 &mut input,
                 None,
-                Duration::from_millis(task.timeout_ms()),
+                task.timeout_ms().map(Duration::from_millis),
                 cancel,
                 progress,
             );
@@ -437,12 +447,53 @@ mod tests {
     use crate::template::Template;
 
     #[test]
+    fn effort_is_validated_and_never_overrides_the_default_unless_set() {
+        for (kind, flag, value) in [
+            ("pi", "--thinking", "high"),
+            ("claude", "--effort", "high"),
+            ("codex", "-c", "model_reasoning_effort=\"high\""),
+        ] {
+            let plan = |level: Option<&str>| {
+                let mut task = serde_json::json!({"kind":kind,"prompt":"Review."});
+                if let Some(level) = level {
+                    task["effort"] = level.into();
+                }
+                let graph: crate::model::Workflow = serde_json::from_value(serde_json::json!({
+                    "version":1,"nodes":[{"id":"ask","task":task}],"edges":[]
+                }))
+                .unwrap();
+                graph.validate()
+            };
+            assert!(plan(Some("--not-an-option")).is_err());
+            for level in [None, Some("default"), Some("high")] {
+                let plan = plan(level).unwrap();
+                let step = &plan.steps[0];
+                assert_eq!(step.task.timeout_ms(), None);
+                let (cmd, _) = command(step).unwrap();
+                let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                if level == Some("high") {
+                    assert!(
+                        args.windows(2).any(|pair| pair == [flag, value]),
+                        "{args:?}"
+                    );
+                } else {
+                    assert!(!args.contains(&flag));
+                }
+                if kind == "codex" {
+                    assert_eq!(args.last(), Some(&"-"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prompt_templates_bind_once_preserve_json_and_limit_the_complete_message() {
         let task = Primitive::Pi(Agent {
             output_example: None,
             prompt: "{{a.out}}\n{{a.out}}.".to_string(),
             inputs: Ports::from([("a".into(), DataType::Text), ("b".into(), DataType::Json)]),
             model: None,
+            effort: None,
             timeout_ms: None,
             compensate: None,
             template: true,

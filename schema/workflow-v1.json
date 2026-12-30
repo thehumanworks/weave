@@ -291,6 +291,14 @@
               "minLength": 1,
               "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
             },
+            "effort": {
+              "description": "Reasoning effort. Omit or use \"default\" to inherit the CLI configuration.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": "default"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
@@ -353,6 +361,14 @@
               "minLength": 1,
               "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
             },
+            "effort": {
+              "description": "Reasoning effort. Omit or use \"default\" to inherit the CLI configuration.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": "default"
+            },
             "inputs": {
               "type": "object",
               "additionalProperties": {
@@ -414,6 +430,14 @@
               "maxLength": 98304,
               "minLength": 1,
               "pattern": "^\\s*[^\\s\\u0000][^\\u0000]*$"
+            },
+            "effort": {
+              "description": "Reasoning effort. Omit or use \"default\" to inherit the CLI configuration.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": "default"
             },
             "inputs": {
               "type": "object",

@@ -526,12 +526,19 @@ impl Compiler<'_> {
             self.config_bytes += command.len();
         }
         ensure!(
-            (1..=86_400_000).contains(&p.timeout_ms()),
+            p.timeout_ms()
+                .is_none_or(|ms| (1..=86_400_000).contains(&ms)),
             "timeout_ms must be 1..86400000"
         );
-        if let Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a) = p
-            && let Some(model) = &a.model
-        {
+        if let Some(level) = p.effort() {
+            ensure!(
+                p.effort_levels().contains(&level),
+                "invalid {} reasoning effort: choose default or {}",
+                p.kind(),
+                p.effort_levels().join(", ")
+            );
+        }
+        if let Some(model) = p.model() {
             ensure!(
                 !model.starts_with('-')
                     && !model.trim().is_empty()

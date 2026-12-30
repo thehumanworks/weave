@@ -19,14 +19,23 @@ impl View {
     pub fn new(size: Size) -> Self {
         let Size { cols, rows, .. } = size;
         let y = if rows >= 22 { 2 } else { 1 };
-        let w = if cols >= 112 { cols - 32 } else { cols };
         Self {
             cols,
             rows,
-            w,
+            w: cols,
             y,
             h: rows.saturating_sub(y as u16 + 3),
         }
+        .sidebar(true)
+    }
+
+    pub fn sidebar(mut self, visible: bool) -> Self {
+        self.w = if visible && self.cols >= 112 {
+            self.cols - 32
+        } else {
+            self.cols
+        };
+        self
     }
 
     pub fn portrait(self) -> bool {
@@ -91,7 +100,68 @@ pub(super) fn expandable(task: &Task) -> bool {
     matches!(task, Task::Primitive(p) if p.is_process() || matches!(p, Primitive::Join { .. }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireId {
+    Edge(usize),
+    Feedback(usize),
+}
+
+impl WireId {
+    pub fn label(self, graph: &Workflow) -> String {
+        match self {
+            Self::Edge(i) => {
+                let e = &graph.edges[i];
+                format!("{} → {}", e.from, e.to)
+            }
+            Self::Feedback(i) => {
+                let r = &graph.loops[i];
+                format!("{}.out → {}", r.end, r.feedback.as_deref().unwrap())
+            }
+        }
+    }
+}
+
 impl Editor {
+    // The same order as the routed paths, including counted feedback.
+    pub fn wire_ids(&self) -> impl Iterator<Item = WireId> + '_ {
+        (0..self.graph().edges.len()).map(WireId::Edge).chain(
+            self.graph()
+                .loops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.feedback.as_ref().map(|_| WireId::Feedback(i))),
+        )
+    }
+
+    pub fn wire_at(&self, view: View, (x, y): Point) -> Option<WireId> {
+        let y = y - view.y;
+        let scene = self.scene(view).0;
+        let mut hits = self.wire_ids().zip(&scene.wires).filter_map(|(id, wire)| {
+            wire.points
+                .windows(2)
+                .any(|pair| {
+                    let (a, b) = pair[0].min(pair[1]);
+                    let (c, d) = pair[0].max(pair[1]);
+                    (a..=c).contains(&x) && (b..=d).contains(&y)
+                })
+                .then_some(id)
+        });
+        // Repeated taps on a shared trunk cycle through its branches.
+        let first = hits.next()?;
+        if self.selected_wire == Some(first) || hits.any(|id| Some(id) == self.selected_wire) {
+            return hits.next().or(Some(first));
+        }
+        Some(first)
+    }
+
+    pub fn input_wire(&self, hit: Hit) -> Option<WireId> {
+        let to = self.port_label(hit);
+        self.wire_ids().find(|id| match *id {
+            WireId::Edge(i) => self.graph().edges[i].to == to,
+            WireId::Feedback(i) => self.graph().loops[i].feedback.as_ref() == Some(&to),
+        })
+    }
+
     // Both renderers, edge routing and hit tests use these card-relative cells.
     pub fn sockets<'a>(&'a self, view: View, node: &'a Node, i: usize) -> Vec<Socket<'a>> {
         let outputs = self.graph().output_names(&node.task);
@@ -258,7 +328,9 @@ impl Editor {
                 i,
                 node,
                 p,
-                i == self.selected && !matches!(self.mode, Mode::Place { moving: false, .. }),
+                self.selected_wire.is_none()
+                    && i == self.selected
+                    && !matches!(self.mode, Mode::Place { moving: false, .. }),
             );
             nodes.push(node);
         }
@@ -274,7 +346,8 @@ impl Editor {
         for edge in &self.graph().edges {
             let a = sources[&edge.from];
             let b = targets[&edge.to];
-            let selected = self.selected().is_ok_and(|n| edge.touches(&n.id));
+            let selected =
+                self.selected_wire.is_none() && self.selected().is_ok_and(|n| edge.touches(&n.id));
             scene.wires.push(Wire {
                 points: router.route(a, b, &scene.cards),
                 color: if self.graph().feedback(edge) {
@@ -296,6 +369,11 @@ impl Editor {
                     color: SKY,
                 });
             }
+        }
+        if let Some(selected) = self.selected_wire
+            && let Some(index) = self.wire_ids().position(|id| id == selected)
+        {
+            scene.wires[index].color = view::GOLD;
         }
         if let Mode::Wire {
             from,

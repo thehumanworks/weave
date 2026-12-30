@@ -188,6 +188,47 @@ impl Drop for Terminal {
     }
 }
 
+/// Prefer the desktop clipboard locally. Over SSH, target the terminal on
+/// the user's machine, not the host running Weave. OSC 52 has no write ACK.
+pub fn copy(text: &str) -> io::Result<&'static str> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::{
+        env,
+        process::{Command, Stdio},
+    };
+
+    if env::var_os("SSH_TTY").is_none() && env::var_os("SSH_CONNECTION").is_none() {
+        let helper = if cfg!(target_os = "macos") {
+            Some(("/usr/bin/pbcopy", &[][..]))
+        } else if env::var_os("WAYLAND_DISPLAY").is_some() {
+            Some(("wl-copy", &[][..]))
+        } else if env::var_os("DISPLAY").is_some() {
+            Some(("xclip", &["-selection", "clipboard"][..]))
+        } else {
+            None
+        };
+        if let Some((program, args)) = helper
+            && let Ok(mut child) = Command::new(program)
+                .args(args)
+                .env_remove("OPENAI_API_KEY")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+            if child.wait()?.success() && written.is_ok() {
+                return Ok("Copied to clipboard");
+            }
+        }
+    }
+    let mut sequence = String::from("\x1b]52;c;");
+    STANDARD.encode_string(text, &mut sequence);
+    sequence.push('\x07');
+    send(sequence.as_bytes())?;
+    Ok("Sent to terminal clipboard · OSC 52")
+}
+
 fn send(bytes: &[u8]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(bytes)?;

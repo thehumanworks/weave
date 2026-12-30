@@ -303,6 +303,7 @@ impl Editor {
         };
         next.renderer = self.renderer;
         next.phone = self.phone;
+        next.sidebar = self.sidebar;
         next.zoom = self.zoom;
         next.fit(view);
         *self = next;
@@ -316,6 +317,7 @@ impl Editor {
         let mut fresh = Self::load(Document::create(&path, Workflow::default()), self.jobs)?;
         fresh.renderer = self.renderer;
         fresh.phone = self.phone;
+        fresh.sidebar = self.sidebar;
         fresh.zoom = self.zoom;
         let result = self.doc.delete();
         if self.doc.is_published() {

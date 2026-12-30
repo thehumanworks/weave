@@ -8,7 +8,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{Client, header::CONTENT_TYPE, redirect, retry};
 
-pub(super) fn send(body: Vec<u8>, timeout: Duration, cancel: &AtomicBool) -> Result<String> {
+pub(super) fn send(
+    body: Vec<u8>,
+    timeout: Option<Duration>,
+    cancel: &AtomicBool,
+) -> Result<String> {
     #[cfg(not(feature = "test-transport"))]
     {
         let key = crate::credentials::openai_key()?;
@@ -45,7 +49,7 @@ pub(super) fn post(
     url: &str,
     key: &str,
     body: Vec<u8>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &AtomicBool,
 ) -> Result<String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -86,12 +90,19 @@ pub(super) fn post(
         };
         // Poll the same future through connect, headers and body. Dropping the
         // future on cancellation also drops the client and the in-flight request.
-        let mut request = std::pin::pin!(tokio::time::timeout(timeout, request));
+        let mut request = std::pin::pin!(async {
+            match timeout {
+                Some(limit) => tokio::time::timeout(limit, request)
+                    .await
+                    .context("Decisions request timed out")?,
+                None => request.await,
+            }
+        });
         loop {
             ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
             if let Ok(outcome) = tokio::time::timeout(Duration::from_millis(20), &mut request).await
             {
-                return outcome.context("Decisions request timed out")?;
+                return outcome;
             }
         }
     });

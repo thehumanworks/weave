@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#161e2a">
   <title>Your first workflow · Weave field guide</title>
   <meta name="description" content="Try a four-card workflow in your browser, then run it in Weave on macOS or Linux. No account or API key needed.">
   <link rel="stylesheet" href="guide.css">
@@ -10,70 +11,91 @@
 </head>
 <body id="top">
   <header>
-    <a class="brand" href="#top">
-      <svg width="43" height="36" viewBox="0 0 43 36" aria-hidden="true">
-        <g fill="none" stroke="currentColor" stroke-width="4.8">
-          <path d="M2 5l10 24q2 5 4 0L26 5M16 5l10 24q2 5 4 0L41 5"/>
-          <path d="M9 5l8 19M34 5l-8 19" stroke="var(--paper)" stroke-width="8"/>
-          <path d="M9 5l8 19M34 5l-8 19"/>
-        </g>
-      </svg>
-      Weave
-    </a>
+    <a class="brand" href="#top"><span aria-hidden="true">◆</span> WEAVE</a>
     <span class="book">Field guide</span>
-    <nav aria-label="In this guide">
-      <a href="#preview">Try it</a>
-      <a href="#get">Get Weave</a>
-      <a href="#run">First run</a>
-      <a href="#next">Next steps</a>
-    </nav>
+    <a class="ref" href="#reference">Reference</a>
   </header>
 
   <main>
     <div class="hero">
-      <div>
-        <h1>Turn commands<br>into a <em>workflow.</em></h1>
-        <p>Connect commands and coding agents on a terminal canvas. Run tasks in parallel and retry only what failed.</p>
-        <div class="actions">
-          <a class="primary" href="#preview">Try the example <span aria-hidden="true">↓</span></a>
-          <a href="#get">Get Weave <span aria-hidden="true">↘</span></a>
+      <div class="lede">
+        <h1>Turn commands into a <em>workflow.</em></h1>
+        <div>
+          <p>Connect commands and coding agents on a terminal canvas. Run tasks in parallel and retry only what failed.</p>
+          <p class="actions"><a class="key go" href="#preview">Try the example</a> <a class="key" href="#get">Get Weave</a></p>
         </div>
       </div>
-      <img src="images/thread-valley.webp" width="1536" height="1024" alt="An orange thread winds through a valley of embroidered blue mountains.">
+      <figure class="stage" id="stage">
+        <ol class="graph" aria-label="Example graph: diff feeds claude and codex, and pi joins both">
+          <li class="node a" id="n-diff" data-state="succeeded">
+            <span class="tag" aria-hidden="true">#1</span><i class="port out"></i>
+            <div class="name"><strong>diff</strong> <span class="kind shell">shell</span></div>
+            <div class="st">✓ succeeded</div>
+            <div class="note">kept</div>
+          </li>
+          <li class="wires fork" aria-hidden="true"><i class="w up"></i><i class="w down"></i><i class="w up on" data-w="d1"></i><i class="w down on" data-w="d2"></i></li>
+          <li class="node b" id="n-claude" data-state="succeeded">
+            <span class="tag" aria-hidden="true">#2</span><i class="port in on" data-w="d1"></i><i class="port out"></i>
+            <div class="name"><strong>claude</strong> <span class="kind claude">claude</span></div>
+            <div class="st">✓ succeeded</div>
+            <div class="note">kept</div>
+          </li>
+          <li class="node c" id="n-codex" data-state="succeeded">
+            <span class="tag" aria-hidden="true">#3</span><i class="port in on" data-w="d2"></i><i class="port out"></i>
+            <div class="name"><strong>codex</strong> <span class="kind codex">codex</span></div>
+            <div class="st">✓ succeeded</div>
+            <div class="note">attempt 2</div>
+          </li>
+          <li class="wires join" aria-hidden="true"><i class="w up"></i><i class="w down"></i><i class="w up on" data-w="j1"></i><i class="w down on" data-w="j2"></i></li>
+          <li class="node d" id="n-pi" data-state="succeeded">
+            <span class="tag" aria-hidden="true">#4</span><i class="port in one on" data-w="j1"></i><i class="port in two on" data-w="j2"></i><i class="port out"></i>
+            <div class="name"><strong>pi</strong> <span class="kind pi">pi</span></div>
+            <div class="st">✓ succeeded</div>
+            <div class="note">joins both reviews</div>
+          </li>
+        </ol>
+        <div class="status"><p id="run-status">Retry complete. codex and pi ran. diff and claude were kept.</p><span>Illustration, not a live run</span></div>
+        <div class="keys" id="keys" hidden>
+          <button type="button" class="key" id="play">Run</button>
+          <button type="button" class="key" id="retry" aria-disabled="true">Retry codex</button>
+        </div>
+        <figcaption>
+          <p><strong>Fork.</strong> claude and codex start together when diff succeeds.</p>
+          <p><strong>Join.</strong> pi waits for both. If codex fails, pi is blocked.</p>
+          <p><strong>Retry.</strong> Only codex and pi run again. Successful results stay.</p>
+        </figcaption>
+      </figure>
     </div>
 
-    <section id="preview" aria-labelledby="preview-title">
-      <div class="section-head">
-        <h2 id="preview-title"><span class="number">01</span>One line, two jobs</h2>
-        <span class="assurance">Offline preview · No account or API key</span>
-      </div>
+    <section class="step" id="preview" aria-labelledby="preview-title">
+      <span class="tag" aria-hidden="true">#1</span><i class="port in" aria-hidden="true"></i><i class="track" aria-hidden="true"></i>
+      <div class="step-head"><h2 id="preview-title">One line, two jobs</h2><span class="state" aria-hidden="true"></span></div>
       <p id="hint"><span id="invitation" hidden>Edit <strong>start</strong>. </span>The <strong>heading</strong> and <strong>count</strong> cards can run together. <strong>combine</strong> waits for both.</p>
-      <div class="map">
-        <div class="node start">
-          <h3>start</h3>
+      <div class="graph live" id="live">
+        <div class="node a">
+          <span class="tag" aria-hidden="true">#1</span><i class="port out"></i>
+          <div class="name"><h3>start</h3> <span class="kind pi">text_input</span></div>
           <label for="phrase">Provide text</label>
           <textarea id="phrase" rows="2" maxlength="48" autocomplete="off" spellcheck="false" aria-describedby="hint" readonly>staged changes</textarea>
         </div>
-        <svg class="wire" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <path id="fork" vector-effect="non-scaling-stroke" d="M0 50H20C60 50 40 0 80 0H100M20 50C60 50 40 100 80 100H100"/>
-        </svg>
-        <div class="node heading">
-          <h3>heading</h3>
+        <div class="wires fork" aria-hidden="true"><i class="w up"></i><i class="w down"></i><i class="w up on"></i><i class="w down on"></i></div>
+        <div class="node b">
+          <span class="tag" aria-hidden="true">#2</span><i class="port in on"></i><i class="port out"></i>
+          <div class="name"><h3>heading</h3> <span class="kind pack">headline</span></div>
           <p>Make a heading</p>
           <code id="heading"># STAGED CHANGES</code>
         </div>
-        <div class="node count">
-          <h3>count</h3>
+        <div class="node c">
+          <span class="tag" aria-hidden="true">#3</span><i class="port in on"></i><i class="port out"></i>
+          <div class="name"><h3>count</h3> <span class="kind shell">shell</span></div>
           <p>Count words</p>
           <code id="count">2</code>
         </div>
-        <svg class="wire join" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <use href="#fork"/>
-        </svg>
-        <div class="node combine">
-          <h3>combine</h3>
-          <p>Collect results</p>
-          <div class="result-label">Combined result · JSON</div>
+        <div class="wires join" aria-hidden="true"><i class="w up"></i><i class="w down"></i><i class="w up on"></i><i class="w down on"></i></div>
+        <div class="node d">
+          <span class="tag" aria-hidden="true">#4</span><i class="port in one on"></i><i class="port in two on"></i>
+          <div class="name"><h3>combine</h3> <span class="kind shell">shell</span></div>
+          <p>Combined result, JSON</p>
           <pre aria-live="polite" aria-atomic="true" id="result">{
   "heading": "# STAGED CHANGES\n",
   "words": 2
@@ -81,18 +103,14 @@
         </div>
       </div>
       <div class="map-foot">
-        <p class="small">Weave packs the two named inputs into one JSON object. The <code>\n</code> ends the line. Your edits stay in this browser.</p>
-        <button id="reset" hidden>
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M3 3v6h6M3 9a7 7 0 1 1 1 5"/>
-          </svg>
-          Reset example
-        </button>
+        <p class="small">Runs in this browser. No account or API key. Weave packs the two named inputs into one JSON object. The <code>\n</code> ends the line.</p>
+        <button type="button" class="key" id="reset" hidden>Reset example</button>
       </div>
     </section>
 
-    <section id="get" aria-labelledby="get-title">
-      <h2 id="get-title"><span class="number">02</span>Get Weave</h2>
+    <section class="step" id="get" aria-labelledby="get-title">
+      <span class="tag" aria-hidden="true">#2</span><i class="port in" aria-hidden="true"></i><i class="track" aria-hidden="true"></i>
+      <div class="step-head"><h2 id="get-title">Get Weave</h2><span class="state" aria-hidden="true"></span></div>
       <div class="install">
         <div>
           <p><span id="acquire">Download the archive for your machine from the person sharing this preview.</span> Already have a <code>weave/</code> folder? Skip extraction.</p>
@@ -122,8 +140,9 @@
       </div>
     </section>
 
-    <section id="run" aria-labelledby="run-title">
-      <h2 id="run-title"><span class="number">03</span>Your first run</h2>
+    <section class="step" id="run" aria-labelledby="run-title">
+      <span class="tag" aria-hidden="true">#3</span><i class="port in" aria-hidden="true"></i><i class="track" aria-hidden="true"></i>
+      <div class="step-head"><h2 id="run-title">Your first run</h2><span class="state" aria-hidden="true"></span></div>
       <div class="shots">
         <figure>
           <figcaption>
@@ -166,18 +185,22 @@
       </div>
     </section>
 
-    <section id="next" aria-labelledby="next-title">
-      <h2 id="next-title"><span class="number">04</span>What will you weave?</h2>
+    <section class="step" id="next" aria-labelledby="next-title">
+      <span class="tag" aria-hidden="true">#4</span><i class="port in" aria-hidden="true"></i><i class="track" aria-hidden="true"></i>
+      <div class="step-head"><h2 id="next-title">What will you weave?</h2><span class="state" aria-hidden="true"></span></div>
       <p class="next-intro">Run these from the same folder. For Nix, use <code>./result/bin/weave</code> in place of <code>./bin/weave</code>.</p>
+      <div class="bus" aria-hidden="true"></div>
       <div class="projects">
-        <article>
+        <article class="node">
+          <span class="tag" aria-hidden="true">4a</span><i class="port in" aria-hidden="true"></i>
           <h3>Repeat a task</h3>
           <p>Pass each draft back to the first card. After three passes you’ll see three lines of <code>DRAFT</code>.</p>
           <pre tabindex="0"><code>./bin/weave run examples/repeat.json</code></pre>
           <p class="small">Local · No account needed</p>
           <a href="../examples/repeat.json">View repeat.json <span aria-hidden="true">↗</span></a>
         </article>
-        <article>
+        <article class="node">
+          <span class="tag" aria-hidden="true">4b</span><i class="port in" aria-hidden="true"></i>
           <h3>Retry a failed step</h3>
           <p>The review fails on purpose. Replace <code>ID</code> with the run ID to retry it and keep the original ticket.</p>
           <pre tabindex="0"><code>./bin/weave run examples/recovery.json
@@ -185,7 +208,8 @@
           <p class="small">Local simulation · No account needed</p>
           <a href="../examples/recovery.json">View recovery.json <span aria-hidden="true">↗</span></a>
         </article>
-        <article>
+        <article class="node">
+          <span class="tag" aria-hidden="true">4c</span><i class="port in" aria-hidden="true"></i>
           <h3>Connect coding agents</h3>
           <p>Claude Code and Codex review staged changes. Pi combines their findings. Open the example to explore it without running it.</p>
           <pre tabindex="0"><code>./bin/weave edit examples/review.json</code></pre>
@@ -195,15 +219,19 @@
       </div>
     </section>
   </main>
-  <footer>
-    <div class="references">
-      <span>Reference (Markdown)</span>
-      <a href="editor.md">Editor and keys</a>
-      <a href="workflows.md">Workflows</a>
-      <a href="routing.md">Routing</a>
-      <a href="recovery.md">Recovery</a>
-    </div>
-    <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+  <footer id="reference">
+    <span>Reference (Markdown)</span>
+    <a href="editor.md">Editor and keys</a>
+    <a href="workflows.md">Workflows</a>
+    <a href="routing.md">Routing</a>
+    <a href="recovery.md">Recovery</a>
+    <a href="#top">Back to top</a>
   </footer>
+  <nav class="keybar" aria-label="In this guide">
+    <a href="#preview"><b aria-hidden="true">#1</b> Try it</a>
+    <a href="#get"><b aria-hidden="true">#2</b> Get</a>
+    <a href="#run"><b aria-hidden="true">#3</b> First run</a>
+    <a href="#next"><b aria-hidden="true">#4</b> Next</a>
+  </nav>
 </body>
 </html>

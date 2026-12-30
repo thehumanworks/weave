@@ -23,7 +23,7 @@ pub(super) const MINT: u32 = 0x63e6c4;
 pub(super) const MUTED: u32 = 0x8da3bb;
 const VIOLET: u32 = 0xc2a5fc;
 pub(super) const SKY: u32 = 0x83c7fb;
-const GOLD: u32 = 0xf5c77e;
+pub(super) const GOLD: u32 = 0xf5c77e;
 const CORAL: u32 = 0xff907e;
 
 fn style(fg: u32, bg: u32) -> Style {
@@ -107,6 +107,9 @@ impl View {
     fn buttons(self, e: &Editor) -> Vec<(&'static str, Action)> {
         use Action::*;
         match &e.mode {
+            Mode::Canvas if e.selected_wire.is_some() => {
+                vec![("Back", Back), ("Delete wire", Delete)]
+            }
             Mode::Canvas => {
                 let stop = e.live.running();
                 if e.phone {
@@ -212,7 +215,20 @@ impl View {
                     (second.label(), Help(second)),
                 ]
             }
-            Mode::Inspect | Mode::Review(_) => vec![
+            Mode::Inspect => vec![
+                ("Back", Back),
+                (
+                    if self.cols < 30 { "↑" } else { "Up" },
+                    Scroll(-(self.page() as isize)),
+                ),
+                (
+                    if self.cols < 30 { "↓" } else { "Down" },
+                    Scroll(self.page() as isize),
+                ),
+                ("Copy", Copy),
+                (if self.cols < 30 { "More" } else { "Blocks" }, Blocks),
+            ],
+            Mode::Review(_) => vec![
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
                 ("Down", Scroll(self.page() as isize)),
@@ -226,13 +242,19 @@ impl View {
             return Vec::new();
         }
         let right = i32::from(self.cols) - if e.live.running() { 8 } else { 6 };
+        let mut buttons = Vec::new();
+        if self.cols >= 112 && !e.sidebar {
+            let left = right - if e.phone { 8 } else { 16 };
+            buttons.push((left - 12, 11, "Inspect I".into(), Action::Sidebar));
+        }
         if e.phone {
-            return vec![(right - 8, 8, "Canvas".into(), Action::Mobile)];
+            buttons.push((right - 8, 8, "Canvas".into(), Action::Mobile));
+            return buttons;
         }
         if self.cols < 35 && (e.zoom == Zoom::Normal || e.live.running()) {
             return vec![(right - 4, 4, "Flow".into(), Action::Mobile)];
         }
-        vec![
+        buttons.extend([
             (right - 16, 3, "−".into(), Action::Zoom(-1)),
             (
                 right - 13,
@@ -242,6 +264,17 @@ impl View {
             ),
             (right - 8, 3, "+".into(), Action::Zoom(1)),
             (right - 5, 5, "Flow".into(), Action::Mobile),
+        ]);
+        buttons
+    }
+
+    // Share cell ranges with hit testing. Keep the entire two-row target.
+    fn sidebar_buttons(self) -> [(i32, u16, &'static str, Action); 3] {
+        let x = i32::from(self.w);
+        [
+            (x, 12, "INSPECT ↗", Action::Inspect),
+            (x + 12, 10, "Copy c", Action::Copy),
+            (x + 22, 10, "Hide I", Action::Sidebar),
         ]
     }
 
@@ -268,6 +301,9 @@ impl View {
                 return None;
             }
         }
+        if matches!(e.mode, Mode::Edit(..)) && y == 0 && x >= i32::from(self.cols) - 8 {
+            return Some(Action::Copy);
+        }
         if let Mode::Menu(m) = &e.mode {
             if (self.menu_left()..self.menu_left() + i32::from(self.cols.min(56))).contains(&x)
                 && y >= 2
@@ -290,6 +326,13 @@ impl View {
             && y >= self.y
             && y < self.bar() - 1
         {
+            if y < self.y + 2 {
+                for (left, width, _, action) in self.sidebar_buttons() {
+                    if (left..left + i32::from(width)).contains(&x) {
+                        return Some(action);
+                    }
+                }
+            }
             return Some(Action::Inspect);
         }
         None
@@ -323,7 +366,13 @@ impl Editor {
                 self.mobile_first = self.draw_mobile(&mut grid, view);
                 false
             } else {
-                let (scene, nodes) = self.scene(view);
+                let (mut scene, nodes) = self.scene(view);
+                // Paint the selected branch over shared trunks in both renderers.
+                if let Some(id) = self.selected_wire
+                    && let Some(index) = self.wire_ids().position(|wire| wire == id)
+                {
+                    scene.wires[index..].rotate_left(1);
+                }
                 let painted =
                     kitty && pixels.paint(out, &scene, size, (0, view.y as u16, view.w, view.h));
                 self.draw_scene(&mut grid, view, &scene, nodes, painted);
@@ -332,13 +381,15 @@ impl Editor {
             if view.w < view.cols {
                 let x = i32::from(view.w);
                 grid.fill(x, view.y, 32, view.h, style(INK, PANEL));
-                grid.text(
-                    x + 2,
-                    view.y + 1,
-                    28,
-                    "INSPECT   ↗  Enter",
-                    bold(MUTED, PANEL),
-                );
+                if matches!(self.mode, Mode::Canvas) {
+                    for (left, width, label, _) in view.sidebar_buttons() {
+                        let st = bold(INK, 0x243042);
+                        grid.fill(left, view.y, width - 1, 2, st);
+                        center(&mut grid, left, view.y + 1, width - 1, label, st);
+                    }
+                } else {
+                    grid.text(x + 2, view.y + 1, 28, "INSPECT", bold(MUTED, PANEL));
+                }
                 self.details(
                     &mut grid,
                     (x + 2, view.y + 3, 28, view.h.saturating_sub(4)),
@@ -435,6 +486,8 @@ impl Editor {
         g.fill(0, y - 1, v.cols, 3, style(INK, PANEL));
         let hint = if !self.message.is_empty() {
             self.message.clone()
+        } else if let Some(wire) = self.selected_wire {
+            format!("{} · Delete · Esc back", wire.label(self.graph()))
         } else if matches!(self.mode, Mode::Canvas)
             && let Some(summary) = self.live.summary(v.cols)
         {
@@ -477,6 +530,7 @@ impl Editor {
                         "Tab vars · Enter apply · ^N new line · ^U clear · Esc cancel".into()
                     }
                 }
+                Mode::Edit(Field::Timeout, _) => "Blank = no timeout · 1–86400000 ms".into(),
                 Mode::Edit(Field::Repeats(_), input) => {
                     input.value().trim().parse::<u8>().map_or_else(
                         |_| "0–255 extra passes".into(),
@@ -489,7 +543,9 @@ impl Editor {
                 }
                 Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
                 Mode::Help(_) => "↑↓ scroll · Tab page".into(),
-                Mode::Inspect | Mode::Review(_) => "↑↓ scroll · Esc back".into(),
+                Mode::Inspect if v.cols >= 42 => "c copy · C blocks · ↑↓ scroll · Esc back".into(),
+                Mode::Inspect => "c copy · C blocks".into(),
+                Mode::Review(_) => "↑↓ scroll · Esc back".into(),
             }
         };
         let tone = if self.error || hint.contains(" failed") || hint.contains(" limited") {
@@ -506,7 +562,7 @@ impl Editor {
             let x = i * v.cols as usize / n;
             let w = ((i + 1) * v.cols as usize / n - x) as u16;
             let st = match action {
-                Action::Stop | Action::Confirm => bold(BG, CORAL),
+                Action::Stop | Action::Confirm | Action::Delete => bold(BG, CORAL),
                 Action::Run | Action::Place | Action::Apply | Action::Targets(_) => bold(BG, MINT),
                 Action::Add => bold(MINT, 0x22363c),
                 _ => bold(INK, 0x243042),
@@ -769,7 +825,15 @@ impl Editor {
             _ => return,
         };
         g.fill(0, 0, v.cols, 1, style(INK, PANEL));
-        g.text(1, 0, v.cols - 2, title, bold(MINT, PANEL));
+        if matches!(self.mode, Mode::Edit(..)) {
+            g.text(1, 0, v.cols - 10, title, bold(MINT, PANEL));
+            let st = bold(INK, 0x243042);
+            let left = i32::from(v.cols) - 8;
+            g.fill(left, 0, 8, 1, st);
+            center(g, left, 0, 8, "Copy ^O", st);
+        } else {
+            g.text(1, 0, v.cols - 2, title, bold(MINT, PANEL));
+        }
         match &self.mode {
             Mode::Menu(m) => {
                 let start = m.focus / v.page() * v.page();
@@ -1099,7 +1163,7 @@ impl Editor {
                 let count = top_k.map_or_else(|| "all".into(), |k| k.to_string());
                 blocks.push((
                     MUTED,
-                    format!("\nDECISION · top {count} · {} ms", p.timeout_ms()).into(),
+                    format!("\nDECISION · top {count} · {}", edit::timeout_label(p)).into(),
                 ));
                 for arm in arms {
                     blocks.push((
@@ -1171,7 +1235,13 @@ impl Editor {
         if let Some(model) = p.model() {
             blocks.push((MUTED, format!("Model · {model}").into()));
         }
-        blocks.push((MUTED, format!("\nTimeout · {} ms", p.timeout_ms()).into()));
+        if p.agent().is_some() {
+            blocks.push((
+                MUTED,
+                format!("Reasoning effort · {}", p.effort().unwrap_or("default")).into(),
+            ));
+        }
+        blocks.push((MUTED, format!("\n{}", edit::timeout_label(p)).into()));
     }
 }
 

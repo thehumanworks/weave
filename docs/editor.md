@@ -171,6 +171,8 @@ the project root. [Read the file and media contract](workflows.md#text-json-and-
 | Manage files | **b**, then **n** New, **o** Open, **r** Recent, **m** Rename, **c** Duplicate or **d** Delete |
 | Add controls | **a b** Decision, **a J** Join, **a l** conditional Loop |
 | Manage fixed repeats | **L** or **Menu → Loops** |
+| Reasoning effort | **e r** on Claude, Codex or Pi. Pick a level or **d** for the agent’s default. |
+| Set a timeout | **e t** sets milliseconds for this node. Leave blank for no timeout. **Ctrl+U**, **Enter** clears a limit. |
 | Set a limit or a schema | **e l** max steps, **e o** agent output example |
 | Configure a Decision | **e e** boolean path or arms, **e m** mode, **e K** top K, **e a** fallback |
 | Select or find | **Tab**, **Shift+Tab**, **n** or **#** then a number and **Enter**. Indices follow file order from 1. Moving leaves them unchanged. Deleting closes gaps. |
@@ -178,18 +180,26 @@ the project root. [Read the file and media contract](workflows.md#text-json-and-
 | Zoom and fit | **+** or **=** zooms in, **-** zooms out, **0** resets, **f** fits the graph or centres the selection. |
 | Switch views | **M** toggles Flow and Canvas. **↑ ↓** select cards in Flow. |
 | Move and pan on the canvas | **Arrows** move the selection. **h j k l** pan. |
-| Connect or disconnect | **w** starts at an output, **W** at an input. Drag or tap ports in either order. **x** removes a wire. |
+| Connect | **w** starts at an output, **W** at an input. Drag or tap ports in either order. |
+| Disconnect | Tap a wire or its connected input, then **Delete**, **Backspace** or **Delete wire**. Tap again on a shared line to cycle branches. Or press **x** on a card, choose a wire and press **Delete** or **Enter**. |
 | Edit, rename, delete | **e** opens fields. **d** deletes the selection and its incident wires. |
 | Edit text | **Ctrl+U** clears, **Ctrl+N** inserts a line, **Enter** applies, **Esc** cancels. Multiline paste works in fields. |
 | Reuse | **e p** saves a primitive preset. **g** packages a subgraph. Both appear under **a**. |
 | Undo or redo | **z** or **y** |
 | Validate, run or stop | **v**, **r**. The editor runs its current draft, including unsaved edits. |
 | Inspect output, errors and logs | **Enter** or **i**, **Tab** to switch nodes, arrows or Page Up/Down to scroll |
+| Hide or show the Inspect sidebar | **I** (Shift+i) or tap **Hide I** / **Inspect I**. |
+| Copy | **c** or **Copy** copies the selected result, or the literal, prompt or command before a run. In a field, use **Ctrl+O** or **Copy** for the draft text. |
+| Choose a block to copy | In full-screen Inspect, press **C** or tap **Blocks** (**More** on narrow screens). Pick a command, prompt, input, output, error or diagnostic. |
 | Recover a saved run | **u**, choose a run, **s** retry selected, **t** retry failures, **m** resume, **f** fresh, **b** rollback, **x** resolve, **y** apply |
 | Configure rollback | **e b** edits a primitive’s command. **Space b** toggles automatic rollback on failure. |
 | Save or reload | **s** or **o** |
 | Switch between graphics and text on a compatible terminal | **t** or tap **KITTY** / **TEXT** in the header |
 | All actions, help, back, quit | **Space**, **?** for I/O or **H** for Flow, **Esc**, **q** |
+
+Disconnecting a wire or deleting its source removes the corresponding shell, agent or Join input and its active template references. Undo with **z**. Fixed ports, such as a Text output’s **in**, still need a source. [What happens to templates and presets](workflows.md#use-a-wired-value).
+
+Copy uses the original text, including trailing newlines. It uses `pbcopy` on macOS, `wl-copy` on Wayland or `xclip` on X11. Over SSH or without a working clipboard helper, Weave sends an OSC 52 clipboard request. Your terminal must allow it and may limit the size.
 
 The editor needs at least 22 columns and 9 rows. At narrow widths the inspector opens full-screen. Below 30 columns, **Find** and **Wire** are in **Menu**. Touch needs a terminal that forwards SGR mouse presses and releases.
 

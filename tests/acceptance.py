@@ -1,10 +1,12 @@
 """End-to-end editor and CLI acceptance on a real PTY. Run in the Nix shell."""
 
 import argparse
+import base64
 import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -485,6 +487,74 @@ def gestures(binary, root):
     print("PASS narrow toolbar, long port labels and connected input edits")
 
 
+def edit_wires_and_copy(binary, root):
+    # Observe the remote terminal protocol without modifying a desktop clipboard.
+    class Clipboard(Screen):
+        copied = None
+
+        def decode(self, frame):
+            def capture(match):
+                self.copied = base64.b64decode(match[1], validate=True)
+                return b""
+
+            return re.sub(rb"\x1b\]52;c;([^\x07]*)\x07", capture, frame)
+
+    value = "a 🧵\nsecond line\n\n"
+    path = root / "clipboard.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "nodes": [
+            {"id": "src", "position": {"x": 0, "y": 0},
+             "task": {"kind": "text_input", "value": value}},
+            {"id": "sink", "position": {"x": 36, "y": 0},
+             "task": {"kind": "shell", "inputs": {"src": "text"},
+                      "template": True, "command": "{{src.out}} | tr a-z A-Z"}},
+        ],
+        "edges": [{"from": "src.out", "to": "sink.src"}],
+    }))
+    env = dict(os.environ, SSH_TTY="/dev/test")
+    with Clipboard([binary, "edit", path], root, env=env) as ui:
+        ui.tap("Copy c")
+        assert ui.copied == value.encode()
+        ui.tap("Hide I")
+        ui.find("Inspect I")
+        assert "Hide I" not in ui.text()
+        ui.send(b"I")
+        ui.find("Hide I")
+        ui.send(b"I")
+        ui.tap("Inspect I")
+        ui.send(b"e")
+        ui.send(b"e")
+        ui.send(b"!")
+        ui.send(b"\x0f")
+        assert ui.copied == (value + "!").encode()
+        ui.send(b"\x1b")
+        ui.tap("─→")  # a routed canvas segment, not the sidebar's port list
+        ui.find("Delete wire")
+        ui.send(b"\x1b[3~")
+        ui.tap("Save", last=True)
+        saved = json.loads(path.read_bytes())
+        assert not saved["edges"] and len(saved["nodes"]) == 2
+        assert saved["nodes"][1]["task"] == {"kind": "shell", "command": "cat | tr a-z A-Z"}
+        ui.send(b"r")
+        ui.wait_for("Run complete")
+        ui.send(b"z")
+        ui.send(b"s")
+        ui.send(b"r")
+        ui.wait_for("Run complete")
+        ui.send(b"\t")
+        ui.send(b"i")
+        ui.send(b"c")
+        assert ui.copied == value.upper().encode()
+        ui.tap("Blocks")
+        ui.tap("Input src")
+        assert ui.copied == value.encode()
+        ui.tap("Copy", last=True)
+        assert ui.copied == value.upper().encode()
+        ui.tap("Back")
+    print("PASS wire selection, delete, rerun, undo, sidebar and exact clipboard bytes")
+
+
 def wire_variables(binary, root):
     work = root / "variables"
     work.mkdir()
@@ -854,6 +924,7 @@ if __name__ == "__main__":
         os.environ["WEAVE_STATE_DIR"] = str(root / "state")
         exercise(binary, root)
         gestures(binary, root)
+        edit_wires_and_copy(binary, root)
         wire_variables(binary, root)
         native_nodes(binary, root)
         presets(binary, root)

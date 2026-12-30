@@ -199,16 +199,18 @@ fn wiring_prefills_only_the_default_and_undo_restores_the_single_input() {
     e.action(Action::Undo, v).unwrap();
     assert_eq!(instruction(&e), ("{{shell.out}}", true));
 
-    // The alias stays local to the receiving port when its source changes.
-    e.action(Action::Cut(0), v).unwrap();
+    // A disconnected variable is gone. Reconnecting creates a fresh alias.
+    e.action(Action::Cut(WireId::Edge(0)), v).unwrap();
+    assert_eq!(instruction(&e), ("cat", false));
+    e.graph().validate().unwrap();
     e.wire_hit(Hit::Output(1, 0), Hit::Input(2, 0), v).unwrap();
-    assert_eq!(instruction(&e), ("{{shell.out}}", true));
-    assert_eq!(e.graph().edges[0].to, "sink.shell");
+    assert_eq!(instruction(&e), ("{{other.out}}", true));
+    assert_eq!(e.graph().edges[0].to, "sink.other");
     e.action(Action::Field(Field::Instruction), v).unwrap();
     e.event(Event::Paste(" > test.txt".into()), v).unwrap();
     e.action(Action::Apply, v).unwrap();
-    e.wire_hit(Hit::Output(0, 0), Hit::Card(2), v).unwrap();
-    assert_eq!(instruction(&e), ("{{shell.out}} > test.txt", true));
+    e.wire_hit(Hit::Output(1, 0), Hit::Card(2), v).unwrap();
+    assert_eq!(instruction(&e), ("{{other.out}} > test.txt", true));
     for key in [
         Key::Char('e'),
         Key::Char('e'),
@@ -221,7 +223,7 @@ fn wiring_prefills_only_the_default_and_undo_restores_the_single_input() {
     }
     assert_eq!(
         instruction(&e),
-        ("{{shell.out}} {{shell_2.out}} > test.txt", true)
+        ("{{other.out}} {{other_2.out}} > test.txt", true)
     );
 }
 
@@ -379,7 +381,7 @@ fn output_path_changes_clear_overwrite_permission() {
         panic!()
     };
     assert_eq!(p.compensate(), Some("cleanup"));
-    assert_eq!(p.timeout_ms(), 123);
+    assert_eq!(p.timeout_ms(), Some(123));
     assert!(p.overwrite());
     keys(&mut e, "aof\n");
     let path = instruction(&e).0.to_owned();
@@ -657,9 +659,122 @@ fn reverse_drag_tap_and_keyboard_wire_the_same_named_input() {
             "{gesture}"
         );
         assert_eq!(e.undo.len(), 1);
-        assert!(e.mouse(Mouse::Down, input, v).is_err());
+        e.mouse(Mouse::Down, input, v).unwrap();
+        e.mouse(Mouse::Up, input, v).unwrap();
+        assert_eq!(e.selected_wire, Some(WireId::Edge(0)));
         assert_eq!(e.undo.len(), 1);
         keys(&mut e, "z");
+        assert!(!e.dirty());
+    }
+}
+
+#[test]
+fn tapping_a_shared_wire_cycles_branches_and_deletes_only_the_selected_one() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"src","position":{"x":0,"y":4},"task":{"kind":"text_input","value":"a"}},
+        {"id":"a","position":{"x":32,"y":0},"task":{"kind":"shell","command":"cat","inputs":{"src":"text"}}},
+        {"id":"b","position":{"x":32,"y":9},"task":{"kind":"shell","command":"cat","inputs":{"src":"text"}}}
+    ],"edges":[{"from":"src.out","to":"a.src"},{"from":"src.out","to":"b.src"}]}));
+    let v = screen();
+    e.camera = pos(4, 1);
+    let (x, y) = e.scene(v).0.wires[0].points[0];
+    let point = (x + 1, y + v.y);
+    for i in [0, 1] {
+        e.mouse(Mouse::Down, point, v).unwrap();
+        e.mouse(Mouse::Up, point, v).unwrap();
+        assert_eq!(e.selected_wire, Some(WireId::Edge(i)));
+        assert_eq!(e.scene(v).0.wires[i].color, view::GOLD);
+    }
+    assert!(!e.dirty());
+    e.event(Event::Key(Key::Delete), v).unwrap();
+    assert_eq!(e.graph().nodes.len(), 3);
+    assert_eq!(
+        e.graph().edges,
+        [weave::model::Edge::new("src", "a", "src")]
+    );
+    assert_eq!(e.selected_wire, None);
+    e.graph().validate().unwrap();
+    keys(&mut e, "z");
+    assert!(!e.dirty());
+    keys(&mut e, "x");
+    e.event(Event::Key(Key::Backspace), v).unwrap();
+    assert_eq!(
+        e.graph().edges,
+        [weave::model::Edge::new("src", "b", "src")]
+    );
+    e.graph().validate().unwrap();
+}
+
+#[test]
+fn deleting_a_producer_prunes_all_its_bindings_and_only_active_references() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"gone","task":{"kind":"text_input","value":"x"}},
+        {"id":"keep","task":{"kind":"text_input","value":"y"}},
+        {"id":"a","task":{"kind":"claude","prompt":"Use {{x.out}}{{y.out}}{{x.out}}","template":true,"inputs":{"x":"text","y":"text"}}},
+        {"id":"b","task":{"kind":"shell","command":"{{x.out}} | sort","template":true,"inputs":{"x":"text"}}},
+        {"id":"c","task":{"kind":"join","inputs":{"x":"text","y":"text"}}},
+        {"id":"literal","task":{"kind":"pi","prompt":"Literal {{x.out}}","inputs":{"x":"text"}}},
+        {"id":"preset","task":{"use":"agent"}}
+    ],"definitions":{"agent":{"kind":"codex","prompt":"{{x.out}}","template":true,"inputs":{"x":"text"}}},
+    "edges":[{"from":"gone.out","to":"a.x"},{"from":"keep.out","to":"a.y"},
+             {"from":"gone.out","to":"b.x"},{"from":"gone.out","to":"c.x"},
+             {"from":"keep.out","to":"c.y"},{"from":"gone.out","to":"literal.x"},
+             {"from":"gone.out","to":"preset.x"}]}));
+    let before = e.graph().clone();
+    keys(&mut e, "d");
+    let graph = e.graph();
+    let task = |id| graph.primitive(&graph.node(id).unwrap().task).unwrap();
+    assert_eq!(task("a").instruction(), "Use {{y.out}}");
+    assert!(task("a").is_template());
+    assert_eq!(task("b").instruction(), "cat | sort");
+    assert!(!task("b").is_template());
+    assert_eq!(task("c").inputs().len(), 1);
+    assert_eq!(task("literal").instruction(), "Literal {{x.out}}");
+    assert!(!task("literal").is_template());
+    assert!(task("preset").inputs().is_empty());
+    assert_eq!(graph.definitions, before.definitions);
+    parse(&e.current).unwrap().validate().unwrap();
+    keys(&mut e, "z");
+    assert_eq!(e.graph(), &before);
+    keys(&mut e, "y");
+    e.graph().validate().unwrap();
+}
+
+#[test]
+fn required_fixed_ports_and_unrelated_unwired_inputs_remain_required() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"source","task":{"kind":"text_input","value":"test"}},
+        {"id":"show","task":{"kind":"text_output"}},
+        {"id":"shell","task":{"kind":"shell","command":"cat","inputs":{"manual":"text","data":"text"}}}
+    ],"edges":[{"from":"source.out","to":"show.in"},{"from":"source.out","to":"shell.data"}]}));
+    keys(&mut e, "d");
+    e.draft.missing.sort();
+    assert_eq!(e.draft.missing, ["shell.manual", "show.in"]);
+}
+
+#[test]
+fn effort_and_timeout_are_optional_and_editable_per_agent() {
+    for kind in ["pi", "codex", "claude"] {
+        let mut e = editor(json!({"version":1,"nodes":[
+            {"id":"ask","task":{"kind":kind,"prompt":"Review."}}
+        ],"edges":[]}));
+        keys(&mut e, "et");
+        assert!(matches!(&e.mode, Mode::Edit(Field::Timeout, input) if input.value().is_empty()));
+        keys(&mut e, "900000\ner");
+        let Mode::Menu(menu) = &e.mode else { panic!() };
+        assert_eq!(menu.focus, 0);
+        let key = menu
+            .items
+            .iter()
+            .find(|(_, name, _)| name == "high")
+            .unwrap()
+            .0;
+        e.event(Event::Key(Key::Char(key)), screen()).unwrap();
+        let saved = parse(&e.current).unwrap();
+        let task = saved.primitive(&saved.nodes[0].task).unwrap();
+        assert_eq!(task.effort(), Some("high"));
+        assert_eq!(task.timeout_ms(), Some(900000));
+        keys(&mut e, "erdet\x15\n");
         assert!(!e.dirty());
     }
 }

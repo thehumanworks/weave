@@ -279,12 +279,12 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "\nWiring"),
     (
         INK,
-        "w   Choose a target\nx   Disconnect a wire\nW   Choose a source\nDrag between ports in either direction or tap them one at a time. Tap the card to use a free input. Shells and agents can add inputs.",
+        "w   Choose a target\nx   Choose a wire to remove\nTap a wire or connected input, then Delete. Tap shared lines again to cycle. This removes the variable too. Fixed ports still need a source.\nW   Choose a source\nDrag between ports in either direction or tap them one at a time. Tap the card to use a free input. Shells and agents can add inputs.",
     ),
     (MINT, "\nEditing"),
     (
         INK,
-        "e   Edit configuration or make preset\ne e   Edit the main field\ne f   File or shell format\ne w   Toggle overwrite for a path\ng   Package a subgraph ending here\nd   Delete node and attached wires\nz / y   Undo / redo\ns / o   Save / reload\nSpace   All actions, including Save copy\nCtrl+U   Clear field\nCtrl+N   New line\nTab   Insert a variable in a command or prompt",
+        "e   Edit configuration or make preset\ne e   Edit the main field\ne r   Reasoning effort (agent default unless set)\ne t   Timeout in ms (blank: no timeout)\nCtrl+O   Copy the current field\ne f   File or shell format\ne w   Toggle overwrite for a path\ng   Package a subgraph ending here\nd   Delete node and attached wires\nz / y   Undo / redo\ns / o   Save / reload\nSpace   All actions, including Save copy\nCtrl+U   Clear field\nCtrl+N   New line\nTab   Insert a variable in a command or prompt",
     ),
     (MINT, "\nWorkflow files   b"),
     (
@@ -298,7 +298,7 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "\nExecution"),
     (
         INK,
-        "L   Counted loops\na b   Decision · If or model\na l   Conditional Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nTab   Change node while inspecting\nu   Runs & recovery",
+        "L   Counted loops\na b   Decision · If or model\na l   Conditional Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nI   Show or hide Inspect sidebar\nc   Copy result or node text\nC   Choose a block to copy in Inspect\nTab   Change node while inspecting\nu   Runs & recovery",
     ),
     (MINT, "\nRecovery"),
     (

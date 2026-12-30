@@ -309,6 +309,10 @@ impl Live {
             .map(|(step, _)| step)
     }
 
+    pub fn output<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        self.primary(id, false)?.1.state.output()
+    }
+
     pub fn iteration(&self, id: &str) -> Option<u32> {
         self.focus(id).map(round).filter(|&n| n > 0)
     }

@@ -149,6 +149,19 @@ fn deadlines_still_apply_after_early_eof_with_or_without_pending_input() {
 }
 
 #[test]
+fn no_deadline_still_polls_for_cancellation() {
+    let cancel = AtomicBool::new(false);
+    let result = run(
+        &mut shell("printf ready; exec sleep 1"),
+        &[],
+        None,
+        &cancel,
+        |_, _| cancel.store(true, Ordering::Relaxed),
+    );
+    assert!(result.stdout.unwrap_err().contains("cancelled"));
+}
+
+#[test]
 fn cancels_and_reaps_the_leader_and_stops_descendants_holding_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("escaped");

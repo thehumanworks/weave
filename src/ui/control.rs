@@ -32,6 +32,8 @@ pub(super) enum Attribute {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Control {
+    Effort,
+    SetEffort(Option<&'static str>),
     UseModel,
     ConfirmIf,
     UseIf,
@@ -115,11 +117,18 @@ pub(super) fn settings(m: &mut Menu, p: &Primitive) {
             );
             m.add('i', "All inputs · JSON", Action::Field(Field::Inputs));
         }
-        _ => m.add(
-            'o',
-            format!("JSON example · {}", p.output().name()),
-            edit(Setting::Example),
-        ),
+        _ => {
+            m.add(
+                'o',
+                format!("JSON example · {}", p.output().name()),
+                edit(Setting::Example),
+            );
+            m.add(
+                'r',
+                format!("Reasoning effort · {} ›", p.effort().unwrap_or("default")),
+                Action::Control(Control::Effort),
+            );
+        }
     }
     if matches!(
         p,
@@ -144,6 +153,21 @@ impl Editor {
             bail!("Detach before editing");
         };
         let mut menu = match (control, p) {
+            (Effort, _) => {
+                let mut m = Menu::new(format!("{} · reasoning effort", p.kind()));
+                m.add(
+                    'd',
+                    "Default · use agent settings",
+                    Action::Control(SetEffort(None)),
+                );
+                for (i, &level) in p.effort_levels().iter().enumerate() {
+                    if p.effort() == Some(level) {
+                        m.focus = i + 1;
+                    }
+                    m.add(digit(i), level, Action::Control(SetEffort(Some(level))));
+                }
+                m
+            }
             (ConfirmIf, _) => {
                 let mut m = Menu::new("Replace model arms?");
                 m.add('n', "Keep model", Action::Back);
@@ -271,6 +295,13 @@ impl Control {
             bail!("Detach before editing")
         };
         Ok(match (self, p) {
+            (
+                Self::SetEffort(level),
+                Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a),
+            ) => {
+                a.effort = level.map(str::to_owned);
+                "Updated reasoning effort"
+            }
             (Self::UseModel, Primitive::Decision(d)) => {
                 let Decision::If { pointer } = d else {
                     bail!("Already using model")

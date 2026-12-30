@@ -242,7 +242,7 @@ impl Editor {
             let target = format!("{}.{name}", node.id);
             (want == ty && !graph.edges.iter().any(|e| e.to == target)).then_some((name, target))
         });
-        // Reconnect a retained template input before offering a fresh name.
+        // Reuse a compatible free loop input before offering a fresh name.
         let reuse = free.clone().find(|(name, _)| loop_name(name));
         if reuse.is_none()
             && edit::can_extend(&node.task, ty).is_ok()
@@ -313,21 +313,8 @@ fn loop_name(name: &str) -> bool {
             .is_some_and(|n| (2..=weave::model::MAX_PORTS).contains(&n))
 }
 
-// The file records a normal input, without ownership metadata. Prune only
-// conventional names that the editor generates and never rewrite instructions.
 fn release_input(graph: &mut Workflow, previous: Option<String>) -> Option<String> {
-    let previous = previous?;
-    let (id, name) = previous.split_once('.')?;
-    if loop_name(name)
-        && let Some(node) = graph.nodes.iter_mut().find(|n| n.id == id)
-        && let Task::Primitive(p) = &mut node.task
-        && !p.instruction().contains(&Primitive::reference(name))
-        && let Some(inputs) = p.inputs_mut()
-    {
-        inputs.remove(name);
-        return None;
-    }
-    Some(previous)
+    previous.filter(|to| !edit::release_input(graph, to))
 }
 
 #[cfg(test)]
@@ -386,7 +373,7 @@ mod tests {
                 .to_string()
                 .contains("Loop")
         );
-        assert!(e.action(Action::Cut(0), view()).is_err());
+        assert!(e.action(Action::Cut(WireId::Edge(0)), view()).is_err());
         assert!(e.action(Action::Delete, view()).is_err());
         keys(&mut e, "z");
         assert_eq!(e.graph(), &original);
@@ -406,12 +393,11 @@ mod tests {
         let before = e.graph().clone();
         keys(&mut e, "L\nfn");
         assert_eq!(e.graph().loops[0].feedback, None);
-        assert_eq!(e.graph().nodes, before.nodes);
-        assert_eq!(e.draft.missing, ["write.loop"]);
-        assert!(e.message.contains("write.loop open"));
-        keys(&mut e, "L\nff");
-        assert_eq!(e.graph(), &before);
-        keys(&mut e, "zz");
+        let p = e.graph().primitive(&e.selected().unwrap().task).unwrap();
+        assert_eq!(p.instruction(), "Improve this ");
+        assert!(!p.is_template() && p.inputs().is_empty());
+        e.graph().validate().unwrap();
+        keys(&mut e, "z");
         assert_eq!(e.graph(), &before);
     }
 
@@ -486,6 +472,6 @@ mod tests {
         assert_eq!(e.graph().loops[0].feedback.as_deref(), Some("start.free"));
         assert_eq!(e.graph().loops[0].repeats, 3);
         keys(&mut e, "L\nd");
-        assert_eq!(e.draft.missing, ["start.free", "start.wrong"]);
+        assert_eq!(e.draft.missing, ["start.wrong"]);
     }
 }

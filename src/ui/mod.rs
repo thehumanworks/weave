@@ -1,6 +1,7 @@
 //! The editor operates on the same document that the CLI reads. A preview
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
 mod browser;
+mod clipboard;
 mod control;
 mod credential;
 mod edit;
@@ -31,7 +32,7 @@ use self::{
     help::Guide,
     input::Input,
     live::Live,
-    scene::{Hit, View},
+    scene::{Hit, View, WireId},
 };
 use anyhow::{Result, ensure};
 use weave::{
@@ -112,6 +113,8 @@ struct Editor {
     doc: Document,
     draft: Draft,
     selected: usize,
+    selected_wire: Option<WireId>,
+    sidebar: bool,
     camera: Position,
     zoom: Zoom,
     phone: bool,
@@ -150,6 +153,8 @@ impl Editor {
             draft,
             jobs,
             selected: 0,
+            selected_wire: None,
+            sidebar: true,
             camera: Position::default(),
             zoom: Zoom::default(),
             phone: false,
@@ -190,6 +195,7 @@ impl Editor {
     }
 
     fn pick(&mut self, index: usize, view: View) {
+        self.selected_wire = None;
         self.selected = index;
         self.scroll = 0;
         if let Ok(n) = self.selected() {
@@ -198,6 +204,7 @@ impl Editor {
     }
 
     fn escape(&mut self) {
+        self.selected_wire = None;
         self.grab = None;
         self.mode = Mode::Canvas;
         self.scroll = 0;
@@ -209,6 +216,9 @@ impl Editor {
         self.escape();
         match previous {
             Mode::Place { .. } => self.pick(self.selected, view),
+            Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::CopyBlock(_)))) => {
+                self.mode = Mode::Inspect;
+            }
             Mode::Menu(Menu {
                 instruction: Some(input),
                 ..
@@ -255,6 +265,11 @@ impl Editor {
             Key::Esc => {
                 self.cancel(view);
                 return Ok(());
+            }
+            Key::Ctrl('o')
+                if matches!(self.mode, Mode::Canvas | Mode::Inspect | Mode::Edit(..)) =>
+            {
+                return self.action(Action::Copy, view);
             }
             Key::Ctrl('c') if self.live.running() => return self.action(Action::Stop, view),
             Key::Ctrl('c') if !matches!(self.mode, Mode::Canvas) => {
@@ -304,6 +319,12 @@ impl Editor {
                 self.action(Action::Help(next), view)?;
             }
             Mode::Inspect | Mode::Help(_) | Mode::Review(_) => match key {
+                Key::Char('c') if matches!(self.mode, Mode::Inspect) => {
+                    self.action(Action::Copy, view)?
+                }
+                Key::Char('C') if matches!(self.mode, Mode::Inspect) => {
+                    self.action(Action::Blocks, view)?
+                }
                 Key::Char('y') if matches!(self.mode, Mode::Review(_)) => self.confirm()?,
                 Key::Enter | Key::Char('q' | 'i' | '?') => self.escape(),
                 Key::Tab if matches!(self.mode, Mode::Inspect) => self.next(1, view),
@@ -342,8 +363,10 @@ impl Editor {
                 _ => self.pan_key(key),
             },
             Mode::Canvas => {
-                if let Some((dx, dy)) = arrow(key) {
-                    if self.zoom.overview() {
+                if key == Key::Backspace && self.selected_wire.is_some() {
+                    self.action(Action::Delete, view)?;
+                } else if let Some((dx, dy)) = arrow(key) {
+                    if self.selected_wire.is_some() || self.zoom.overview() {
                         self.pan(dx, dy);
                         return Ok(());
                     }
@@ -496,6 +519,7 @@ impl Editor {
                     Mode::Canvas => {
                         if let Some(hit) = self.hit(view, world) {
                             let i = hit.index();
+                            self.selected_wire = None;
                             if self.zoom.overview() {
                                 self.grab = Some(Grab::Overview(i));
                                 return Ok(());
@@ -504,6 +528,10 @@ impl Editor {
                             let p = self.zoom.project(self.graph().nodes[i].position.unwrap());
                             if !matches!(hit, Hit::Card(_)) {
                                 if matches!(hit, Hit::Input(..)) {
+                                    if self.input_wire(hit).is_some() {
+                                        self.grab = Some(Grab::Target(hit));
+                                        return Ok(());
+                                    }
                                     self.check_open(hit)?;
                                 }
                                 self.mode = Mode::Wire {
@@ -581,6 +609,16 @@ impl Editor {
                         view,
                     )?;
                 }
+                Some(Grab::Pan { at, camera })
+                    if matches!(self.mode, Mode::Canvas)
+                        && at == screen
+                        && camera == self.camera =>
+                {
+                    self.selected_wire = self.wire_at(view, screen);
+                }
+                Some(Grab::Target(hit)) if matches!(self.mode, Mode::Canvas) => {
+                    self.selected_wire = self.input_wire(hit);
+                }
                 Some(Grab::Target(hit)) => {
                     if let Mode::Wire { from, .. } = self.mode {
                         self.wire_hit(from, hit, view)?;
@@ -654,7 +692,7 @@ pub fn edit(
             usize::from(current.cols) * usize::from(current.rows) <= 1_000_000,
             "terminal reports an excessive size"
         );
-        let view = View::new(current);
+        let view = View::new(current).sidebar(editor.sidebar);
         // Showing an on-screen keyboard can change the height mid-gesture.
         // Decide once, so Down never silently changes from select to move.
         if size.rows == 0 && size.cols == 0 {
@@ -707,7 +745,7 @@ pub fn edit(
         if redraw {
             bytes.clear();
             bytes.extend_from_slice(b"\x1b[?2026h");
-            let frame = editor.draw(view, size, &mut pixels, &mut bytes);
+            let frame = editor.draw(view.sidebar(editor.sidebar), size, &mut pixels, &mut bytes);
             frame.write(last.as_ref(), &mut bytes);
             bytes.extend_from_slice(b"\x1b[0m\x1b[?2026l");
             output.write_all(&bytes)?;
