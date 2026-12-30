@@ -1,0 +1,42 @@
+name: Publish field guide
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      # The guide links to Markdown and examples relative to the repository so it
+      # works offline. On the site, open those files on GitHub instead.
+      - name: Build site
+        run: |
+          mkdir _site
+          cp -R docs/index.html docs/guide.css docs/guide.js docs/images _site/
+          blob="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main"
+          sed -E \
+            -e "s|href=\"\.\./([^\"]+)\"|href=\"$blob/\1\"|g" \
+            -e "s|href=\"([A-Za-z0-9_.-]+\.md)|href=\"$blob/docs/\1|g" \
+            docs/index.html > _site/index.html
+          grep -o "$blob/[^\"#]*" _site/index.html | sort -u | while read -r url; do
+            test -f "${url#"$blob"/}" || { echo "Missing link target: $url"; exit 1; }
+          done
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+      - id: deployment
+        uses: actions/deploy-pages@v5
