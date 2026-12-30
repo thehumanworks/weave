@@ -10,6 +10,114 @@ from acceptance import ROOT, Screen
 from graphics import Graphics
 
 
+def editor(binary, path, screen, cols, rows, *options):
+    env = {
+        "HOME": str(path.parent),
+        "WEAVE_STATE_DIR": str(path.parent / "state"),
+        "LANG": "en_US.UTF-8",
+    }
+    argv = [binary, "edit", path, *options]
+    if screen is Screen:
+        argv.append("--text")
+    return screen(argv, path.parent, env, cols, rows)
+
+
+def viewport(binary, root, screen):
+    path = root / "repeat.json"
+    original = (ROOT / "examples/repeat.json").read_bytes()
+    path.write_bytes(original)
+    with editor(binary, path, screen, 38, 20, "--mobile") as ui:
+        # Match card titles, since the same names also appear in edge labels.
+        draft, review, publish = (
+            ui.find(f"│ {name}") for name in ("draft", "review", "publish")
+        )
+        assert draft[1] < review[1] < publish[1], ui.text()
+        ui.tap(review)
+        assert "Node details" not in ui.text(), ui.text()
+        ui.tap("│ review")
+        ui.find("Node details")
+        ui.find("review   /")
+        ui.send(b"\x1b")
+        for key, name in ((b"\x1b[B", "publish"), (b"\x1b[A", "review")):
+            ui.send(key)
+            ui.send(b"\r")
+            ui.find("Node details")
+            ui.find(f"{name}   /")
+            ui.send(b"\x1b")
+
+        ui.send(b"M")
+        ui.find("100%")
+        assert "#3" not in ui.text(), ui.text()
+        for key, percent in (
+            (b"+", 140),
+            (b"=", 200),
+            (b"-", 140),
+            (b"-", 100),
+            (b"-", 65),
+            (b"-", 35),
+            (b"0", 100),
+            (b"\x1b[<80;10;10M", 140),  # Ctrl+wheel up
+            (b"\x1b[<81;10;10M", 100),
+            (b"f", 35),
+        ):
+            ui.send(key)
+            assert f"{percent}%" in ui.screen.display[0], ui.text()
+        for label in ("#1", "#2", "#3"):
+            ui.find(label)
+        if screen is Graphics:
+            assert ui.image is not None
+        ui.resize(124, 35)
+        ui.frame()
+        ui.find("35%")
+        ui.resize(38, 20)
+        ui.frame()
+        ui.find("35%")
+        ui.tap("#3")
+        ui.find("100%")
+        ui.find("publish")
+        ui.tap("+")
+        ui.find("140%")
+        ui.tap("−")
+        ui.find("100%")
+        ui.tap("Flow")
+        if screen is Graphics:
+            assert ui.image is None
+        ui.tap("Canvas")
+        ui.find("100%")
+        ui.send(b"s")
+        ui.wait_for("Saved")
+        assert json.loads(path.read_bytes()) == json.loads(original)
+    # Keyboard appearance changes the height. Down must still select a card.
+    with editor(binary, path, screen, 38, 26) as ui:
+        ui.find("Canvas")
+        ui.resize(38, 13)
+        ui.frame()
+        ui.send(b"\x1b[B")
+        ui.send(b"\x1b[B")
+        target = ui.find("│ review")
+        ui.tap(target)
+        ui.tap(target)
+        ui.find("Node details")
+        ui.find("review   /")
+        ui.send(b"\x1b")
+        ui.resize(22, 9)
+        ui.frame()
+        ui.find("│ review")
+        ui.drag((6, 5), (6, 2))
+        ui.find("│ publish")
+        ui.tap("Canvas")
+        for level in (140, 200):
+            ui.send(b"+")
+            ui.find(f"{level}%")
+            ui.find("publish")
+            ui.find("out")
+        ui.send(b"0")
+        ui.send(b"f")
+        ui.send(b"\x1b[C")
+        assert "*" not in ui.screen.display[0], ui.text()
+    print(f"PASS {screen.__name__} mobile selection, inspection, zoom, fit and resize")
+
+
 def exercise(binary, root, screen, cols, rows):
     # The third node is offscreen even on desktop. Its position and name put
     # it first in spatial and alphabetical order, but last in file order.
@@ -40,15 +148,7 @@ def exercise(binary, root, screen, cols, rows):
     }
     path = root / "navigation.json"
     path.write_text(json.dumps(graph))
-    env = {
-        "HOME": str(root),
-        "WEAVE_STATE_DIR": str(root / "state"),
-        "LANG": "en_US.UTF-8",
-    }
-    argv = [binary, "edit", path]
-    if screen is Screen:
-        argv.append("--text")
-    with screen(argv, root, env, cols, rows) as ui:
+    with editor(binary, path, screen, cols, rows) as ui:
         mode = "KITTY" if screen is Graphics else "TEXT"
         ui.find(mode)
         center = ui.find("#1")
@@ -107,3 +207,5 @@ if __name__ == "__main__":
         for screen in (Screen, Graphics):
             with tempfile.TemporaryDirectory() as directory:
                 exercise(binary, Path(directory), screen, cols, rows)
+                if cols == 38:
+                    viewport(binary, Path(directory), screen)

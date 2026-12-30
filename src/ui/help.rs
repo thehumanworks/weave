@@ -169,7 +169,25 @@ const DATA: &[(u32, &str)] = &[
 ];
 
 const FLOW: &[(u32, &str)] = &[
-    (MINT, "A local decision   a b"),
+    (MINT, "Counted loops   L"),
+    (
+        INK,
+        "Wire the steps first. Choose Menu → Loops → New loop. Pick Start and End. Pick the same card twice to repeat one step. Enter the number of extra passes, then choose feedback or none.",
+    ),
+    (SKY, "Draft → Review → Publish\nL1 start +2"),
+    (
+        INK,
+        "L1 marks the first loop. With Draft as Start and Review as End, +2 runs both three times. Each new pass waits for Review to succeed. Only the final Review feeds Publish. Set repeats to 0 for a single pass.",
+    ),
+    (
+        INK,
+        "For feedback, send Review.out to a free text or JSON input on Draft. It starts with empty text or {}. Each later pass gets the previous Review. Use Vars in the prompt to insert it.",
+    ),
+    (
+        INK,
+        "Every path from Start to End repeats. Only End can feed steps outside. Loops cannot overlap or nest. Press Enter to inspect passes or L to edit or remove a loop.",
+    ),
+    (MINT, "\nA local decision   a b"),
     (
         INK,
         "New Decisions use If. Wire a JSON value to in. Leave e e blank for a true or false value. For an object, enter approved or /review/approved. A string like \"false\" fails.",
@@ -215,7 +233,7 @@ const FLOW: &[(u32, &str)] = &[
         INK,
         "Join waits for every selected input and sends a JSON object keyed by input name. No active inputs means skip. A failed active input blocks it. Other nodes require every wired input.",
     ),
-    (MINT, "\nLoop   a l"),
+    (MINT, "\nConditional Loop   a l"),
     (
         SKY,
         "Seed → Loop → Generate → Review → If\nfalse → Loop.again\ntrue → Publish",
@@ -256,7 +274,7 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "Canvas"),
     (
         INK,
-        "a   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\n#   Jump to a number, then Enter. Numbers follow file order from 1. Moving preserves them. Deleting closes gaps.\nF   Focus selected\nArrows   Move one cell\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\np   Tap to pan\nWheel   Pan vertically. Shift for horizontal.\nf   Frame graph or center selection\nt   Toggle text / Kitty",
+        "a   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\n#   Jump to a number, then Enter. Numbers follow file order from 1. Moving preserves them. Deleting closes gaps.\nM   Mobile flow / canvas. Swipe or use ↑ ↓ to select. Tap again to inspect.\n+ or =   Zoom in\n-   Zoom out\n0   Reset zoom\nCtrl+wheel   Zoom if sent by your terminal\nf   Fit workflow\nF   Focus selected\nArrows   Move one cell on canvas\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\np   Tap to pan\nWheel   Pan vertically. Shift for horizontal.\nt   Toggle text / Kitty",
     ),
     (MINT, "\nWiring"),
     (
@@ -280,7 +298,7 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "\nExecution"),
     (
         INK,
-        "a b   Decision · If or model\na l   Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nTab   Change node while inspecting\nu   Runs & recovery",
+        "L   Counted loops\na b   Decision · If or model\na l   Conditional Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nTab   Change node while inspecting\nu   Runs & recovery",
     ),
     (MINT, "\nRecovery"),
     (

@@ -1,12 +1,14 @@
 //! Both renderers use one card scene. Labels and controls stay terminal
 //! text, including in graphics mode. The toolbar also defines its hit boxes.
+mod mobile;
+mod zoom;
 use super::grid::Style;
 use super::*;
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave::{
-    model::{Decision, Definition, Primitive},
+    model::{DataType, Decision, Definition, Primitive, Repeat},
     pixels::{Card, Scene},
     process::Stream,
 };
@@ -107,9 +109,21 @@ impl View {
         match &e.mode {
             Mode::Canvas => {
                 let stop = e.live.running();
+                if e.phone {
+                    let mut buttons = vec![("↑", MobileBy(-1)), ("↓", MobileBy(1))];
+                    if self.cols >= 30 {
+                        buttons.extend([("Add", Add), ("Edit", Edit)]);
+                    }
+                    buttons.extend([
+                        ("Menu", Menu),
+                        ("Save", Save),
+                        if stop { ("Stop", Stop) } else { ("Run", Run) },
+                    ]);
+                    return buttons;
+                }
                 if self.cols >= 68 {
                     vec![
-                        ("+ Add  a", Add),
+                        ("Add  a", Add),
                         ("Nodes  n", Nodes),
                         ("Wire  w", Wire),
                         ("Edit  e", Edit),
@@ -206,6 +220,31 @@ impl View {
         }
     }
 
+    // Reserve the same cells for header labels and touch targets.
+    fn view_buttons(self, e: &Editor) -> Vec<(i32, u16, String, Action)> {
+        if !matches!(e.mode, Mode::Canvas) {
+            return Vec::new();
+        }
+        let right = i32::from(self.cols) - if e.live.running() { 8 } else { 6 };
+        if e.phone {
+            return vec![(right - 8, 8, "Canvas".into(), Action::Mobile)];
+        }
+        if self.cols < 35 && (e.zoom == Zoom::Normal || e.live.running()) {
+            return vec![(right - 4, 4, "Flow".into(), Action::Mobile)];
+        }
+        vec![
+            (right - 16, 3, "−".into(), Action::Zoom(-1)),
+            (
+                right - 13,
+                5,
+                format!("{}%", e.zoom.percent()),
+                Action::Zoom(0),
+            ),
+            (right - 8, 3, "+".into(), Action::Zoom(1)),
+            (right - 5, 5, "Flow".into(), Action::Mobile),
+        ]
+    }
+
     fn menu_left(self) -> i32 {
         i32::from(self.cols.saturating_sub(56)) / 2
     }
@@ -219,6 +258,16 @@ impl View {
             let i = ((x as usize + 1) * buttons.len() - 1) / (self.cols as usize).max(1);
             return buttons.get(i).map(|b| b.1.clone());
         }
+        if matches!(e.mode, Mode::Canvas) {
+            for (left, width, _, action) in self.view_buttons(e) {
+                if (left..left + i32::from(width)).contains(&x) && y == 0 {
+                    return Some(action);
+                }
+            }
+            if y < self.y && (e.phone || y != 0) {
+                return None;
+            }
+        }
         if let Mode::Menu(m) = &e.mode {
             if (self.menu_left()..self.menu_left() + i32::from(self.cols.min(56))).contains(&x)
                 && y >= 2
@@ -231,7 +280,7 @@ impl View {
             }
         } else if matches!(e.mode, Mode::Canvas)
             && y < self.y
-            && x >= i32::from(self.cols) - 7
+            && x >= i32::from(self.cols) - 6
             && !e.live.running()
             && e.renderer != Renderer::TextOnly
         {
@@ -248,6 +297,11 @@ impl View {
 }
 
 impl Editor {
+    fn counted_loop(&self, id: &str) -> Option<(usize, &Repeat)> {
+        let &index = self.draft.repeat_members.get(id)?;
+        Some((index + 1, &self.graph().loops[index]))
+    }
+
     pub fn draw(&mut self, view: View, size: Size, pixels: &mut Pixels, out: &mut Vec<u8>) -> Grid {
         let mut grid = Grid::new(view.cols, view.rows, style(INK, BG));
         let canvas = matches!(
@@ -255,7 +309,8 @@ impl Editor {
             Mode::Canvas | Mode::Pan | Mode::Place { .. } | Mode::Wire { .. }
         );
 
-        let kitty = self.renderer == Renderer::Kitty;
+        let mobile = matches!(self.mode, Mode::Canvas) && self.phone;
+        let kitty = self.renderer == Renderer::Kitty && !mobile;
         if !kitty || !canvas || !view.usable() {
             pixels.clear(out);
         }
@@ -264,10 +319,16 @@ impl Editor {
             return grid;
         }
         if canvas {
-            let (scene, nodes) = self.scene();
-            let graphic =
-                kitty && pixels.paint(out, &scene, size, (0, view.y as u16, view.w, view.h));
-            self.draw_scene(&mut grid, view, &scene, nodes, graphic);
+            let graphic = if mobile {
+                self.mobile_first = self.draw_mobile(&mut grid, view);
+                false
+            } else {
+                let (scene, nodes) = self.scene(view);
+                let painted =
+                    kitty && pixels.paint(out, &scene, size, (0, view.y as u16, view.w, view.h));
+                self.draw_scene(&mut grid, view, &scene, nodes, painted);
+                painted
+            };
             if view.w < view.cols {
                 let x = i32::from(view.w);
                 grid.fill(x, view.y, 32, view.h, style(INK, PANEL));
@@ -295,7 +356,7 @@ impl Editor {
 
     fn header(&self, g: &mut Grid, v: View, graphic: bool) {
         g.fill(0, 0, v.cols, v.y as u16, style(INK, PANEL));
-        let wide = v.cols >= 64;
+        let wide = v.cols >= 72;
         let filename = browser::label(Path::new(self.doc.path().file_name().unwrap_or_default()));
         let modified = if self.dirty() { "* " } else { "" };
         let label = if wide { "◆ WEAVE" } else { "◆" };
@@ -303,35 +364,61 @@ impl Editor {
         let start = if wide { 11 } else { 3 };
         let status = if self.live.running() {
             "RUNNING"
+        } else if matches!(self.mode, Mode::Canvas) && self.phone {
+            "FLOW"
         } else if graphic {
             "KITTY"
         } else {
             "TEXT"
         };
-        let info = if wide {
-            format!(
-                "{} nodes   {} wires    {status} ",
+        let buttons = v.view_buttons(self);
+        let status_x = v.cols - (status.len() as u16 + 1);
+        let limit = buttons
+            .first()
+            .map_or(status_x, |(x, _, _, _)| (*x).max(0) as u16);
+        let mut right = limit;
+        if wide {
+            let feedback = self
+                .graph()
+                .loops
+                .iter()
+                .filter(|r| r.feedback.is_some())
+                .count();
+            let counts = format!(
+                "{} nodes   {} wires  ",
                 self.graph().nodes.len(),
-                self.graph().edges.len()
-            )
-        } else {
-            format!("{status} ")
-        };
-        let right = v.cols.saturating_sub(info.len() as u16);
+                self.graph().edges.len() + feedback
+            );
+            right = limit.saturating_sub(counts.len() as u16);
+            g.text(right.into(), 0, limit - right, &counts, style(MUTED, PANEL));
+        }
+        let space = right.saturating_sub(start as u16);
         g.text(
             start,
             0,
-            right.saturating_sub(start as u16 + 1),
-            &format!("{modified}{filename}"),
+            space,
+            &preview(&format!("{modified}{filename}"), space),
             bold(INK, PANEL),
         );
         g.text(
-            i32::from(right),
+            status_x.into(),
             0,
-            info.len() as u16,
-            &info,
+            status.len() as u16,
+            status,
             style(if self.live.running() { MINT } else { MUTED }, PANEL),
         );
+        for (x, w, label, action) in buttons {
+            let st = if action == Action::Mobile {
+                bold(MINT, 0x22363c)
+            } else {
+                bold(INK, 0x243042)
+            };
+            g.fill(x, 0, w, 1, st);
+            center(g, x, 0, w, &label, st);
+        }
+        if self.dirty() && space < 2 {
+            g.text(0, 0, 1, "*", bold(GOLD, PANEL));
+        }
         if v.y == 2 {
             g.text(
                 0,
@@ -359,6 +446,9 @@ impl Editor {
                     format!("Open input · {}", self.draft.missing[0])
                 }
                 Mode::Canvas if self.graph().nodes.is_empty() => "Tap Add or press a".into(),
+                Mode::Canvas if self.phone && v.cols < 34 => "Tap again to inspect".into(),
+                Mode::Canvas if self.phone => "Swipe ↕ · tap again to inspect".into(),
+                Mode::Canvas if self.zoom.overview() => "Tap a card to zoom in".into(),
                 Mode::Canvas if v.cols < 28 => "Tap either port".into(),
                 Mode::Canvas if v.cols < 64 => "Tap either port · ? help".into(),
                 Mode::Canvas => {
@@ -386,6 +476,12 @@ impl Editor {
                     } else {
                         "Tab vars · Enter apply · ^N new line · ^U clear · Esc cancel".into()
                     }
+                }
+                Mode::Edit(Field::Repeats(_), input) => {
+                    input.value().trim().parse::<u8>().map_or_else(
+                        |_| "0–255 extra passes".into(),
+                        |n| format!("{} total · Enter", u16::from(n) + 1),
+                    )
                 }
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
                 Mode::Review(r) if matches!(r.decision, Some(runs::Decision::Delete)) => {
@@ -465,16 +561,6 @@ impl Editor {
                 continue;
             }
             self.draw_card(g, v, node, index, card, graphic);
-            g.text(
-                card.x + 2,
-                card.y + v.y,
-                6,
-                &format!(" #{} ", index + 1),
-                style(
-                    if card.selected { MINT } else { MUTED },
-                    if card.selected { ACTIVE } else { CARD },
-                ),
-            );
         }
     }
 
@@ -485,6 +571,15 @@ impl Editor {
         let h = i32::from(c.h);
         let rim = style(if c.selected { MINT } else { BORDER }, bg);
         g.fill(x, y, c.w, c.h, style(INK, bg));
+        let label = if c.selected && matches!(self.mode, Mode::Place { .. }) {
+            "placing"
+        } else {
+            self.live.label(&node.id)
+        };
+        if c.w < CARD_WIDTH {
+            self.draw_overview(g, y, node, index, c, label);
+            return;
+        }
         if !graphic {
             for dy in 1..h - 1 {
                 g.text(x, y + dy, 1, "│", rim);
@@ -494,8 +589,28 @@ impl Editor {
             g.text(x, y, c.w, &format!("╭{line}╮"), rim);
             g.text(x, y + h - 1, c.w, &format!("╰{line}╯"), rim);
         }
+        g.text(
+            x + 2,
+            y,
+            6,
+            &format!(" #{} ", index + 1),
+            style(if c.selected { MINT } else { MUTED }, bg),
+        );
+        let counted = self.counted_loop(&node.id);
+        if let Some((number, region)) = counted {
+            // Reserve six cells for the index, both corners, a gap and padding.
+            let tag = loop_tag(node, number, region, usize::from(c.w - 11));
+            let width = tag.len() as u16 + 2;
+            g.text(
+                x + w - 1 - i32::from(width),
+                y,
+                width,
+                &format!(" {tag} "),
+                bold(SKY, bg),
+            );
+        }
         let kind = kind(node);
-        let suffix = node.id != kind && kind.len() + node.id.len() <= 17;
+        let suffix = node.id != kind && kind.len() + node.id.len() < usize::from(c.w - 4);
         g.text(
             x + 2,
             y + 1,
@@ -512,15 +627,43 @@ impl Editor {
                 style(c.accent, bg),
             );
         }
-        if let Task::Primitive(p) = &node.task
+        let enlarged = self.zoom.percent() > 100;
+        let status = if !matches!(label, "ready" | "placing")
+            && let Some(round) = self.live.iteration(&node.id)
+        {
+            Cow::Owned(format!("{label} · @{round}"))
+        } else {
+            Cow::Borrowed(label)
+        };
+        if enlarged {
+            g.text(
+                x + 2,
+                y + 2,
+                c.w - 4,
+                &status,
+                style(state_color(label), bg),
+            );
+            if let Task::Primitive(p) = &node.task {
+                let ty = p.output().name();
+                g.text(
+                    x + w - 2 - ty.len() as i32,
+                    y + 2,
+                    5,
+                    ty,
+                    style(c.accent, bg),
+                );
+            }
+        } else if let Task::Primitive(p) = &node.task
             && (p.is_writer() || (p.inputs().is_empty() && !scene::expandable(&node.task)))
         {
             let offset = if p.is_writer() { 6 } else { 2 };
             g.text(x + offset, y + 2, 8, p.output().name(), style(c.accent, bg));
         }
-        for port in self.sockets(node, index) {
+        let mut footer = y + 3;
+        for port in self.sockets(v, node, index) {
             let output = matches!(port.hit, Hit::Output(..));
             let py = y + port.point.1;
+            footer = footer.max(py + 1);
             if !graphic {
                 g.text(
                     x + port.point.0,
@@ -530,13 +673,12 @@ impl Editor {
                     bold(c.accent, bg),
                 );
             }
+            let target = format!("{}.{}", node.id, port.name);
             let color = if output {
                 c.accent
-            } else if self
-                .draft
-                .missing
-                .contains(&format!("{}.{}", node.id, port.name))
-            {
+            } else if counted.is_some_and(|(_, r)| r.feedback.as_ref() == Some(&target)) {
+                SKY
+            } else if self.draft.missing.contains(&target) {
                 GOLD
             } else {
                 MUTED
@@ -555,47 +697,63 @@ impl Editor {
             };
             g.text(x + port.label_x, py, port.width, &label, style(color, bg));
         }
-        let state = self.live.label(&node.id);
-        let label = if c.selected && matches!(self.mode, Mode::Place { .. }) {
-            "placing"
+        let desc = if label == "ready" || enlarged {
+            card_desc(node)
         } else {
-            state
+            status
         };
-        let desc = if label == "ready" {
-            match &node.task {
-                Task::Use { name } => Cow::Owned(format!("use {name}")),
-                Task::Primitive(p) if p.is_result() && p.destination().is_none() => {
-                    Cow::Borrowed("Result only")
-                }
-                Task::Primitive(Primitive::TextInput { value }) if value.is_empty() => {
-                    Cow::Borrowed("(empty text)")
-                }
-                Task::Primitive(Primitive::Decision(Decision::If { pointer })) => {
-                    Cow::Owned(format!("If {pointer}"))
-                }
-                Task::Primitive(Primitive::Decision(Decision::Model { arms, .. })) => {
-                    Cow::Owned(format!("{} predicates", arms.len()))
-                }
-                Task::Primitive(Primitive::Loop { max_iterations, .. }) => {
-                    Cow::Owned(format!("≤ {max_iterations} iterations"))
-                }
-                Task::Primitive(Primitive::Join { .. }) => Cow::Borrowed("Join active inputs"),
-                Task::Primitive(p) => Cow::Borrowed(p.instruction()),
-            }
-        } else if label != "placing"
-            && let Some(round) = self.live.iteration(&node.id)
-        {
-            Cow::Owned(format!("{label} · @{round}"))
-        } else {
-            Cow::Borrowed(label)
-        };
-        g.text(
+        let first = if enlarged { footer } else { y + h - 2 };
+        zoom::draw_preview(
+            g,
             x + 2,
-            y + h - 2,
+            first..y + h - 1,
             c.w - 4,
-            &preview(&desc, c.w - 4),
-            style(state_color(label), bg),
+            &desc,
+            style(if enlarged { MUTED } else { state_color(label) }, bg),
         );
+    }
+}
+
+fn loop_tag(node: &Node, number: usize, region: &Repeat, width: usize) -> String {
+    let role = match (node.id == region.start, node.id == region.end) {
+        (true, true) => "solo",
+        (true, false) => "start",
+        (false, true) => "end",
+        (false, false) => "body",
+    };
+    let repeats = region.repeats;
+    let tag = format!("L{number} {role} +{repeats}");
+    if tag.len() <= width {
+        return tag;
+    }
+    let short = format!("L{number} +{repeats}");
+    if short.len() <= width {
+        short
+    } else {
+        format!("+{repeats}")
+    }
+}
+
+fn card_desc(node: &Node) -> Cow<'_, str> {
+    match &node.task {
+        Task::Use { name } => Cow::Owned(format!("use {name}")),
+        Task::Primitive(p) if p.is_result() && p.destination().is_none() => {
+            Cow::Borrowed("Result only")
+        }
+        Task::Primitive(Primitive::TextInput { value }) if value.is_empty() => {
+            Cow::Borrowed("(empty text)")
+        }
+        Task::Primitive(Primitive::Decision(Decision::If { pointer })) => {
+            Cow::Owned(format!("If {pointer}"))
+        }
+        Task::Primitive(Primitive::Decision(Decision::Model { arms, .. })) => {
+            Cow::Owned(format!("{} predicates", arms.len()))
+        }
+        Task::Primitive(Primitive::Loop { max_iterations, .. }) => {
+            Cow::Owned(format!("≤ {max_iterations} iterations"))
+        }
+        Task::Primitive(Primitive::Join { .. }) => Cow::Borrowed("Join active inputs"),
+        Task::Primitive(p) => Cow::Borrowed(p.instruction()),
     }
 }
 
@@ -738,6 +896,20 @@ impl Editor {
         let separator = if area.2 < 24 { " / " } else { "   /   " };
         let mut blocks: Vec<(u32, Cow<'_, str>)> =
             vec![(accent(n), format!("{}{separator}{}", n.id, kind(n)).into())];
+        let counted = self.counted_loop(&n.id);
+        if let Some((number, region)) = counted {
+            let repeats = region.repeats;
+            blocks.push((
+                SKY,
+                format!("L{number} +{repeats} · {} total", repeats + 1).into(),
+            ));
+            blocks.push((INK, format!("{} → {}", region.start, region.end).into()));
+            if let Some(port) = &region.feedback {
+                blocks.push((SKY, format!("{}.out → {port}", region.end).into()));
+            } else {
+                blocks.push((MUTED, "No feedback".into()));
+            }
+        }
         let state = self.live.label(&n.id);
         let steps = self.live.details(&n.id);
         if steps
@@ -844,14 +1016,26 @@ impl Editor {
         }
         for (port, ty) in inputs {
             let end = format!("{}.{port}", n.id);
-            let value = self
-                .graph()
-                .edges
-                .iter()
-                .find(|e| e.to == end)
-                .map_or("unconnected", |e| e.from.as_str());
-            blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
-            if matches!(&n.task, Task::Primitive(p) if p.is_process()) && value != "unconnected" {
+            let source = self.graph().edges.iter().find(|e| e.to == end);
+            let feedback = counted.filter(|(_, r)| r.feedback.as_ref() == Some(&end));
+            if let Some((_, region)) = feedback {
+                let initial = if *ty == DataType::Json {
+                    "{}"
+                } else {
+                    "empty text"
+                };
+                blocks.push((
+                    SKY,
+                    format!("{port} ← previous {}.out ({ty:?})", region.end).into(),
+                ));
+                blocks.push((MUTED, format!("First pass · {initial}").into()));
+            } else {
+                let value = source.map_or("unconnected", |e| e.from.as_str());
+                blocks.push((INK, format!("{port} ← {value} ({ty:?})").into()));
+            }
+            if matches!(&n.task, Task::Primitive(p) if p.is_process())
+                && (source.is_some() || feedback.is_some())
+            {
                 blocks.push((SKY, Primitive::reference(port).into()));
             }
         }
@@ -863,6 +1047,12 @@ impl Editor {
             let from = format!("{}.{name}", n.id);
             for edge in self.graph().edges.iter().filter(|e| e.from == from) {
                 blocks.push((INK, format!("→ {}", edge.to).into()));
+            }
+            if let Some((_, region)) = counted
+                && region.end == n.id
+                && let Some(to) = &region.feedback
+            {
+                blocks.push((SKY, format!("→ {to} · next pass").into()));
             }
         }
         if let Some(max) = n.max_steps {
@@ -1018,6 +1208,82 @@ fn wrap_narrow_reviews_without_splitting_words_or_clusters() {
     assert_eq!(paragraph_row("from review", 4), ("from ", "review"));
     assert_eq!(paragraph_row("  longname", 6), ("  long", "name"));
     assert_eq!(paragraph_row("界e\u{301}界", 3), ("界e\u{301}", "界"));
+}
+
+#[test]
+fn counted_cards_share_their_labels_and_feedback_route_in_text_and_kitty() {
+    let graph = weave::document::parse(br#"{
+        "version":1,
+        "nodes":[
+            {"id":"draft","task":{"kind":"shell","command":"cat","inputs":{"base":"text","review":"text"}}},
+            {"id":"check","task":{"kind":"shell","command":"cat","inputs":{"in":"text"}}},
+            {"id":"edit","task":{"kind":"shell","command":"cat","inputs":{"in":"text"}}},
+            {"id":"solo","task":{"kind":"shell","command":"true"}}
+        ],
+        "edges":[{"from":"draft.out","to":"check.in"},{"from":"check.out","to":"edit.in"}],
+        "loops":[
+            {"start":"draft","end":"edit","repeats":2,"feedback":"draft.review"},
+            {"start":"solo","end":"solo","repeats":0}
+        ]
+    }"#).unwrap();
+    let mut e = Editor::load(Document::create(Path::new("unused.json"), graph), 1).unwrap();
+    let (scene, nodes) = e.scene(View::new(Size {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    }));
+    let card = |id| &scene.cards[nodes.iter().position(|n| n.id == id).unwrap()];
+    assert_eq!(scene.wires.len(), 3);
+    let feedback = &scene.wires[2];
+    assert_eq!(feedback.color, SKY);
+    assert_eq!(feedback.points[0], card("edit").ports[0]);
+    assert_eq!(feedback.points.last(), Some(&card("draft").ports[2]));
+
+    let render = |editor: &mut Editor, cols, rows| {
+        let size = Size {
+            cols,
+            rows,
+            pixel_width: cols * 8,
+            pixel_height: rows * 16,
+        };
+        let mut pixels = Vec::new();
+        editor.focus(View::new(size));
+        let grid = editor.draw(View::new(size), size, &mut Pixels::default(), &mut pixels);
+        let mut out = Vec::new();
+        grid.write(None, &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    for renderer in [Renderer::TextOnly, Renderer::Kitty] {
+        e.renderer = renderer;
+        for (index, tag) in ["L1 start +2", "L1 body +2", "L1 end +2", "L2 solo +0"]
+            .iter()
+            .enumerate()
+        {
+            e.selected = index;
+            let phone = render(&mut e, 22, 9);
+            assert!(phone.contains(if renderer == Renderer::Kitty {
+                "KITTY"
+            } else {
+                "TEXT"
+            }));
+            assert!(phone.contains(tag));
+            assert!(phone.contains(&format!("#{}", index + 1)));
+        }
+    }
+    e.selected = 0;
+    e.mode = Mode::Inspect;
+    let detail = render(&mut e, 60, 30);
+    assert!(detail.contains("L1 +2 · 3 total"));
+    assert!(detail.contains("edit.out → draft.review"));
+    assert!(detail.contains("review ← previous edit.out"));
+    assert!(detail.contains("First pass · empty text"));
+    assert!(detail.contains("{{review.out}}"));
+    e.mode = Mode::Edit(
+        Field::Repeats(loops::Count::Change(0)),
+        Input::new("255".into()),
+    );
+    assert!(render(&mut e, 22, 9).contains("256 total"));
 }
 
 fn paragraphs(

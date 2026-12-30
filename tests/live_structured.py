@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from recording import MODELS
+from recording import MODELS, check_recorded_argv
 from structured_providers import ARGV, SCHEMA, SCHEMA_TEXT, graph
 
 PROMPT = ('Classify this synthetic test. Approve only if all checks passed. '
@@ -43,7 +43,8 @@ def intercept(tool, argv, directory):
     assert args == expected
     if "LIVE_EXECUTABLE" not in os.environ:
         meta, inp, output, end = map(json.loads, path.read_bytes().splitlines())
-        assert meta["source"] == "configured-cli" and meta["argv"] == [tool, *args]
+        assert meta["source"] == "configured-cli"
+        check_recorded_argv(tool, args, meta["argv"])
         assert inp[1:] == ["i", want] and output[1] == "o" and end[1] == "m"
         sys.stdout.buffer.write(output[2].encode())
         return meta["exit"]

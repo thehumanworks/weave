@@ -197,6 +197,7 @@ impl Input {
 fn mouse(args: &str, last: u8) -> Option<Event> {
     let mut fields = args.strip_prefix('<')?.split(';');
     let button = fields.next()?.parse::<u8>().ok()?;
+    let control = button & 16 != 0;
     let shifted = button & 4 != 0;
     let button = button & !(4 | 8 | 16);
     let x = fields.next()?.parse::<u16>().ok()?.checked_sub(1)?;
@@ -208,6 +209,8 @@ fn mouse(args: &str, last: u8) -> Option<Event> {
         (0, b'M') => Mouse::Down,
         (32, b'M') => Mouse::Drag,
         (0 | 3, b'm') => Mouse::Up,
+        (64, b'M') if control => Mouse::ZoomIn,
+        (65, b'M') if control => Mouse::ZoomOut,
         (64 | 65, b'M') if shifted => {
             if button == 64 {
                 Mouse::ScrollLeft

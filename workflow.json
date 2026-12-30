@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "text_input",
+      "task": {
+        "kind": "text_input",
+        "value": "Add customer facing docs. Be creative, outside your comfort zone impressive. Use image generation. Keep content simple as we are still building the app."
+      },
+      "position": {
+        "x": -25,
+        "y": 2
+      }
+    },
+    {
+      "id": "codex",
+      "task": {
+        "kind": "codex",
+        "prompt": "{{text_input.out}}\n\nPi's previous review\n{{loop.out}}\n\nIf the review is empty, create the docs in this project. Otherwise, inspect the current files and use the review to improve them in place. Check the result, then list the files you created or modified and summarize your work.",
+        "template": true,
+        "inputs": {
+          "loop": "text",
+          "text_input": "text"
+        },
+        "timeout_ms": 1800000
+      },
+      "position": {
+        "x": 4,
+        "y": 2
+      }
+    },
+    {
+      "id": "pi",
+      "task": {
+        "kind": "pi",
+        "prompt": "Codex's change summary\n{{codex.out}}\n\nReview the customer-facing docs in the project. Inspect the files and visual assets. Identify weaknesses in clarity and visual quality. Give the next round concrete, prioritized improvements with file references.",
+        "template": true,
+        "inputs": {
+          "codex": "text"
+        },
+        "timeout_ms": 900000
+      },
+      "position": {
+        "x": 35,
+        "y": 2
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "text_input.out",
+      "to": "codex.text_input"
+    },
+    {
+      "from": "codex.out",
+      "to": "pi.codex"
+    }
+  ],
+  "loops": [
+    {
+      "start": "codex",
+      "end": "pi",
+      "repeats": 1,
+      "feedback": "codex.loop"
+    }
+  ]
+}

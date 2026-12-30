@@ -306,7 +306,7 @@ impl Snapshot {
                     needed.extend(
                         step.inputs
                             .values()
-                            .flat_map(|binding| binding.0.iter().map(|c| c.index)),
+                            .flat_map(|binding| binding.candidates().iter().map(|c| c.index)),
                     );
                 }
             }

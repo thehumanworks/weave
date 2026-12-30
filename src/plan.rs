@@ -30,7 +30,27 @@ pub struct Plan {
 /// All candidates of a binding are mutually exclusive. Only wires leaving
 /// a loop have multiple candidates, one per iteration in ascending order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Binding(pub Vec<Candidate>);
+pub(crate) enum Binding {
+    Steps(Vec<Candidate>),
+    /// The first pass has a real input, but no producing occurrence.
+    Initial(&'static str),
+}
+
+impl Binding {
+    pub fn candidates(&self) -> &[Candidate] {
+        match self {
+            Self::Steps(steps) => steps,
+            Self::Initial(_) => &[],
+        }
+    }
+}
+
+/// Used to keep historical results out of the published output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepeatRole {
+    Internal,
+    FinalEnd,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Candidate {
@@ -46,6 +66,7 @@ pub(crate) struct Step {
     pub inputs: BTreeMap<String, Binding>,
     pub max_steps: Option<u32>,
     pub last_feedback: Option<String>,
+    pub repeat: Option<RepeatRole>,
     pub may_skip: bool,
     // A subgraph starts as a unit. No internal root may run before *all*
     // its external inputs arrive, even if it consumes just a subset.
@@ -107,6 +128,19 @@ impl Plan {
         self.steps.is_empty()
     }
 
+    /// Default display is disabled by any explicit result, even one inside
+    /// a loop. Hiding the internal result must never reveal unrelated data.
+    pub fn default_display_steps(&self) -> BTreeSet<&str> {
+        if self.steps.iter().any(|s| s.task.is_result()) {
+            return BTreeSet::new();
+        }
+        self.steps
+            .iter()
+            .filter(|s| s.repeat != Some(RepeatRole::Internal))
+            .map(|s| s.id.as_str())
+            .collect()
+    }
+
     pub fn outputs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.outputs
             .iter()
@@ -119,6 +153,8 @@ impl Plan {
 pub struct Draft {
     pub outputs: BTreeMap<String, DataType>,
     pub missing: Vec<String>,
+    /// Top-level node ID to its counted loop in Workflow.loops.
+    pub repeat_members: BTreeMap<String, usize>,
     destinations: BTreeMap<PathBuf, usize>,
 }
 
@@ -147,15 +183,17 @@ struct Source {
 impl Source {
     fn placeholder(ty: DataType) -> Self {
         Self {
-            binding: Binding(Vec::new()),
+            binding: Binding::Steps(Vec::new()),
             ty,
         }
     }
 
     fn arm(&self, name: &str) -> Self {
         let mut source = self.clone();
-        for candidate in &mut source.binding.0 {
-            candidate.arm = Some(name.to_owned());
+        if let Binding::Steps(steps) = &mut source.binding {
+            for candidate in steps {
+                candidate.arm = Some(name.to_owned());
+            }
         }
         source
     }
@@ -169,6 +207,7 @@ struct Compiler<'a> {
     stack: Vec<String>,
     missing: Vec<String>,
     config_bytes: usize,
+    repeat_members: BTreeMap<String, usize>,
     destinations: BTreeMap<PathBuf, usize>,
 }
 
@@ -194,7 +233,7 @@ impl Workflow {
             steps: compiler.steps,
             outputs: outputs
                 .into_iter()
-                .map(|(id, source)| (id, source.binding.0.last().unwrap().index))
+                .map(|(id, source)| (id, source.binding.candidates().last().unwrap().index))
                 .collect(),
         })
     }
@@ -207,6 +246,7 @@ impl Workflow {
                 .map(|(id, source)| (id, source.ty))
                 .collect(),
             missing: compiler.missing,
+            repeat_members: compiler.repeat_members,
             destinations: compiler.destinations,
         })
     }
@@ -220,6 +260,7 @@ impl Workflow {
             missing: Vec::new(),
             stack: Vec::new(),
             config_bytes: 0,
+            repeat_members: BTreeMap::new(),
             destinations: BTreeMap::new(),
         };
         // A typo in a library should not lie dormant until its first use.
@@ -329,7 +370,7 @@ impl Compiler<'_> {
         all.extend(
             bindings
                 .values()
-                .filter(|v| !v.binding.0.is_empty())
+                .filter(|v| !v.binding.candidates().is_empty())
                 .map(|v| v.binding.clone()),
         );
         let mut inputs = bindings.clone();
@@ -507,10 +548,13 @@ impl Compiler<'_> {
         );
         let inputs: BTreeMap<_, _> = bindings
             .iter()
-            .filter(|(_, v)| !v.binding.0.is_empty())
+            .filter(|(_, v)| !matches!(&v.binding, Binding::Steps(steps) if steps.is_empty()))
             .map(|(k, v)| (k.clone(), v.binding.clone()))
             .collect();
-        let mut candidates = gates.iter().chain(inputs.values()).flat_map(|b| &b.0);
+        let mut candidates = gates
+            .iter()
+            .chain(inputs.values())
+            .flat_map(Binding::candidates);
         let dependencies = candidates.clone().map(|c| c.index).collect();
         let may_skip = candidates.any(|c| c.arm.is_some() || self.steps[c.index].may_skip);
         self.steps.push(Step {
@@ -520,12 +564,13 @@ impl Compiler<'_> {
             inputs,
             max_steps,
             last_feedback: None,
+            repeat: None,
             may_skip,
             gates: gates.iter().cloned().collect(),
             dependencies,
         });
         Ok(Source {
-            binding: Binding(vec![Candidate { index, arm: None }]),
+            binding: Binding::Steps(vec![Candidate { index, arm: None }]),
             ty: p.output(),
         })
     }
@@ -536,7 +581,10 @@ impl Compiler<'_> {
         let mut pending = vec![(binding, pointer)];
         let mut seen = BTreeSet::new();
         while let Some((binding, pointer)) = pending.pop() {
-            for candidate in &binding.0 {
+            if let Binding::Initial(value) = binding {
+                crate::structured::boolean_at(value, pointer).context("first feedback value")?;
+            }
+            for candidate in binding.candidates() {
                 if !seen.insert((candidate.index, pointer)) {
                     continue;
                 }

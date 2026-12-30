@@ -1,6 +1,6 @@
 # Decisions, structured results and bounded loops
 
-[Try the local loop](../examples/loop.json) with no account. It increments a draft number, reviews it and publishes only the approved object.
+[Try the local conditional loop](../examples/loop.json) with no account. It increments a draft number, reviews it and publishes only the approved object. To run a chain a fixed number of times, use the [fixed repeat example](../examples/repeat.json).
 
 ```sh
 weave validate examples/loop.json
@@ -67,7 +67,24 @@ For independent reviews, use **Add → Join** (**a J**). Wire each review into a
 
 A `skipped` record has a reason, no output, no attempt and no compensation. Only active explicit results reach stdout. If all results skip, the pipe receives no bytes. Branch status, scores and diagnostics remain available through `--json`.
 
-## Build a loop
+## Repeat a fixed number of times
+
+Open the [local repeat](../examples/repeat.json). `draft` appends a `draft` line to the previous text and `review` uppercases it. `publish` receives the final text after three passes.
+
+```sh
+weave run examples/repeat.json
+weave edit examples/repeat.json
+```
+
+1. Connect the cards with ordinary wires. Open **Menu → Loops** (**L**), choose **New loop** (**n**), then choose the start and end cards. Choose the same card twice to repeat a single task.
+2. Enter the number of extra repeats from 0 through 255. Enter 2 for three total passes.
+3. Choose a compatible free input on the start card, choose **Add** (**f**) where offered, or choose **No feedback** (**n**). To insert the new input into a command or prompt, use **e e** and **Tab** or **Vars**. Save with **s**.
+
+The loop covers all cards on paths from start to end. Inputs from outside keep their original sources. Only the end card's `out` can feed outside, and only from the final pass. The end waits for all other cards in its pass to succeed or skip. Each subsequent pass waits for the preceding end to succeed. With feedback, the start receives empty text or `{}` on the first pass and the preceding `out` on later passes. Without feedback, the same execution order applies.
+
+Open **Loops** again and select the loop to change its count, feedback or endpoints, or remove it. During inspection, use occurrence IDs such as `review/@2` to find a specific pass. The [workflow format](workflows.md#fixed-repeats) describes the JSON and limits.
+
+## Repeat until a decision stops
 
 ```text
 Seed ──► Loop ──► Generate ──► Review ──► If ──true──► Publish
@@ -75,7 +92,7 @@ Seed ──► Loop ──► Generate ──► Review ──► If ──true�
           └──────────── false ──────────────┘
 ```
 
-1. Add **Loop** with **a l**. Choose JSON with **e f**. Set the maximum number of rounds with **e e**. Start with 4.
+1. Add the conditional **Loop** with **a l**. Choose JSON with **e f**. Set the maximum number of rounds with **e e**. Start with 4.
 2. Wire an object to `seed` and `Loop.out` to Generate. In the first round Generate gets the seed. In subsequent rounds it gets the previous decision's full value.
 3. Wire Generate through Review to an If that tests `/approved`. Send `true` to Publish and `false` back to `Loop.again`. Connect feedback last and disconnect it first when restructuring the body.
 4. In [the example](../examples/loop.json) change `max_iterations` from 4 to 2. Round two selects feedback and reaches the limit. Inspect `decide/@2` to see why Publish never started.
@@ -86,7 +103,7 @@ Use separate non-overlapping loops. Unstructured cycles, nested loops, bypass ex
 
 ## Budget, retry and undo
 
-`max_iterations` is required on Loop and includes the first round. A positive `max_steps` is optional on each primitive node or preset instance. It sits alongside `id` and `task`. In the editor use **e l** and clear to remove. For a package, configure its internal nodes.
+`max_iterations` is required on the conditional Loop node and includes the first round. A fixed loop's `repeats` counts only the extra passes. A positive `max_steps` is optional on each primitive node or preset instance. It sits alongside `id` and `task`. In the editor use **e l** and clear to remove. For a package, configure its internal nodes.
 
 Each committed forward start costs one step, including retries, failed attempts and starts interrupted after intent. The counter covers every round of the same logical node in this run. A skipped, blocked or refused start costs nothing. Compensation is separate. Selecting feedback on the last round records the decision and marks it `limited`. A budget refusal also marks the affected occurrence `limited`. Its consumers get no value. Other independent branches can finish.
 

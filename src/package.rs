@@ -38,6 +38,10 @@ impl Workflow {
         selected.insert(output.to_owned());
         for id in &selected {
             ensure!(draft.outputs.contains_key(id), "unknown node {id}");
+            ensure!(
+                !draft.repeat_members.contains_key(id),
+                "{id} belongs to a counted loop. Package the nodes before adding the loop"
+            );
         }
         ensure!(
             !matches!(

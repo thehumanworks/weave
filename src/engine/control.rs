@@ -5,6 +5,8 @@ use crate::document::parse;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+mod repeat;
+
 fn plan(graph: serde_json::Value) -> Plan {
     parse(&serde_json::to_vec(&graph).unwrap())
         .unwrap()

@@ -28,6 +28,12 @@ EXAMPLE = ROOT / "examples/review.json"
 ENDPOINTS = {"/v1/messages": "claude", "/v1/responses": "codex", "/v1/chat/completions": "pi"}
 ANSWERS = {"claude": "Claude says “α” $(false)", "codex": "Codex says 'β'\nline two", "pi": "Merged ✓"}
 
+BASE_ARGS = {
+    "claude": ["--print", "--no-session-persistence"],
+    "codex": ["exec", "--ephemeral", "--color", "never", "--skip-git-repo-check"],
+    "pi": ["--print", "--no-session"],
+}
+
 
 def events(tool, model, text, *, limited=False, structured=False):
     """One assistant turn in Anthropic Messages, Responses or Chat Completions SSE."""
@@ -340,7 +346,8 @@ def check_streams(server, home, graph, patch, *, verbose=False):
         # A single Claude launch can make multiple internal HTTP retries on 400.
         assert set(server.seen[name]) == {expected}, server.seen[name]
         argv = (home / f"{name}.argv").read_bytes().decode().split("\0")[:-1]
-        assert argv.count("exec" if name == "codex" else "--print") == 1, argv
+        output = {"claude": ["--output-format", "text"], "codex": ["-"], "pi": []}
+        assert argv == [*BASE_ARGS[name], *output[name]], argv
         if verbose:
             print(shlex.join([name, *argv]), "←", len(raw), "bytes")
 

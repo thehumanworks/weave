@@ -22,6 +22,12 @@
         "$ref": "#/$defs/Edge"
       }
     },
+    "loops": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Repeat"
+      }
+    },
     "nodes": {
       "type": "array",
       "items": {
@@ -804,6 +810,40 @@
       "format": "double",
       "maximum": 1,
       "minimum": 0
+    },
+    "Repeat": {
+      "description": "A counted region includes both endpoints. Only the last End can feed\ndownstream nodes. Optional feedback names a declared input on Start.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "feedback": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}\\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "repeats": {
+          "description": "Extra passes after the initial pass.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "start": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end",
+        "repeats"
+      ]
     },
     "Task": {
       "anyOf": [

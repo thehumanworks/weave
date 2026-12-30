@@ -1,0 +1,34 @@
+{
+  "$schema": "../schema/workflow-v1.json",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "draft",
+      "task": {
+        "kind": "shell",
+        "inputs": { "loop": "text" },
+        "command": "cat && printf 'draft\\n'"
+      },
+      "position": { "x": 0, "y": 0 }
+    },
+    {
+      "id": "review",
+      "task": {
+        "kind": "shell",
+        "inputs": { "draft": "text" },
+        "command": "tr '[:lower:]' '[:upper:]'"
+      },
+      "position": { "x": 28, "y": 0 }
+    },
+    {
+      "id": "publish",
+      "task": { "kind": "text_output" },
+      "position": { "x": 56, "y": 0 }
+    }
+  ],
+  "edges": [
+    { "from": "draft.out", "to": "review.draft" },
+    { "from": "review.out", "to": "publish.in" }
+  ],
+  "loops": [{ "start": "draft", "end": "review", "repeats": 2, "feedback": "draft.loop" }]
+}

@@ -19,6 +19,7 @@ use weave::{
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Field {
     Setting(Setting),
+    Repeats(loops::Count),
     Instruction,
     Text,
     Object,
@@ -40,6 +41,7 @@ impl Field {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Setting(field) => field.title(),
+            Self::Repeats(_) => "Extra repeats 0–255",
             Self::Instruction => "Command or prompt",
             Self::Text => "Literal text · no variables",
             Self::Object => "JSON object",
@@ -70,6 +72,7 @@ impl Field {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Action {
     Control(Control),
+    Loops(loops::Command),
     Credential(credential::Credential),
     Add,
     Inputs,
@@ -107,6 +110,9 @@ pub(super) enum Action {
     Scroll(isize),
     Page(isize),
     Center,
+    Zoom(i32),
+    Mobile,
+    MobileBy(i32),
     Focus,
     Pan,
     PanBy(i32, i32),
@@ -137,8 +143,13 @@ impl Action {
         use Action::*;
         Some(match key {
             Key::Char('K') => Credential(credential::Credential::Menu),
+            Key::Char('L') => Loops(loops::Command::List),
             Key::Char('b') => File(browser::File::Home),
-            Key::Char('a' | '+') => Add,
+            Key::Char('a') => Add,
+            Key::Char('+' | '=') => Zoom(1),
+            Key::Char('-' | '_') => Zoom(-1),
+            Key::Char('0') => Zoom(0),
+            Key::Char('M') => Mobile,
             Key::Char('n') => Nodes,
             Key::Char('w') => Wire,
             Key::Char('W') => WireInput,
@@ -307,6 +318,7 @@ impl Editor {
         use Action::*;
         match action {
             Control(control) => self.control(control)?,
+            Loops(command) => self.loops(command, view)?,
             Credential(op) => self.credential(op)?,
             Menu => self.actions(),
             Add => {
@@ -327,7 +339,7 @@ impl Editor {
                 }
                 m.add('b', "Decision · If / model", Create("decision".into()));
                 m.add('J', "Join · active inputs", Create("join".into()));
-                m.add('l', "Loop · bounded", Create("loop".into()));
+                m.add('l', "Loop · conditional", Create("loop".into()));
                 self.menu(m);
             }
             Inputs | Outputs => {
@@ -349,6 +361,7 @@ impl Editor {
             Create(kind) => self.create(&kind, view)?,
             Place => self.place(view)?,
             Move => {
+                self.focus(view);
                 self.mode = Mode::Place {
                     node: self.selected()?.clone(),
                     moving: true,
@@ -383,6 +396,18 @@ impl Editor {
                 {
                     m.add(' ', format!("{} → {}", e.from, e.to), Cut(i));
                 }
+                if let Some(&i) = self.draft.repeat_members.get(id) {
+                    let region = &self.graph().loops[i];
+                    if (region.start == *id || region.end == *id)
+                        && let Some(port) = &region.feedback
+                    {
+                        m.add(
+                            'L',
+                            format!("Loop feedback · {port} ›"),
+                            Loops(loops::Command::Edit(i)),
+                        );
+                    }
+                }
                 ensure!(!m.items.is_empty(), "No wires on {id}");
                 self.menu(m);
             }
@@ -393,7 +418,10 @@ impl Editor {
                 self.notice("Wire removed · input open");
             }
             Delete => {
-                self.selected()?;
+                ensure!(
+                    !self.draft.repeat_members.contains_key(&self.selected()?.id),
+                    "Remove the loop first (L)"
+                );
                 let mut next = self.graph().clone();
                 let node = next.nodes.remove(self.selected);
                 next.edges.retain(|e| !e.touches(&node.id));
@@ -560,17 +588,28 @@ impl Editor {
                 }
             }
             Back => self.cancel(view),
-            Pan => self.mode = Mode::Pan,
+            Pan => {
+                self.phone = false;
+                self.mode = Mode::Pan;
+            }
+            Zoom(delta) => self.set_zoom(delta, view),
+            MobileBy(delta) => self.mobile_by(delta, view),
+            Mobile => {
+                self.escape();
+                self.phone = !self.phone;
+                self.focus(view);
+            }
             PanBy(dx, dy) => self.pan(dx, dy),
             Focus => {
                 self.selected()?;
                 self.escape();
+                self.phone = false;
+                if self.zoom.overview() {
+                    self.zoom = viewport::Zoom::Normal;
+                }
                 self.focus(view);
             }
-            Center => {
-                self.escape();
-                self.fit(view);
-            }
+            Center => self.frame_graph(view),
             Save | SaveQuit => {
                 self.save_workflow()?;
                 self.quit = matches!(action, SaveQuit);
@@ -658,6 +697,7 @@ impl Editor {
         if self.selected().is_ok() {
             m.add('i', "Inspect results & logs", Inspect);
             m.add('e', "Edit node", Edit);
+            m.add('L', "Loops", Loops(loops::Command::List));
             m.add('m', "Move node", Move);
             m.add('x', "Disconnect", Disconnect);
             m.add('g', "Make reusable subgraph", Group);
@@ -686,7 +726,12 @@ impl Editor {
         m.add('y', "Redo", Redo);
         m.add('v', "Validate", Validate);
         m.add('p', "Pan canvas", Pan);
-        m.add('f', "Frame workflow", Center);
+        m.add('f', "Fit workflow", Center);
+        m.add('a', "Add a node", Add);
+        m.add('M', "Mobile / canvas", Mobile);
+        m.add('+', "Zoom in", Zoom(1));
+        m.add('-', "Zoom out", Zoom(-1));
+        m.add('0', "Reset to 100%", Zoom(0));
         if self.renderer != Renderer::TextOnly {
             m.add('t', "Switch text / Kitty", ToggleRenderer);
         }
@@ -797,8 +842,8 @@ impl Editor {
 
     pub(super) fn position_new(&mut self, world: Point, view: View) {
         if let Mode::Place { node, .. } = &mut self.mode {
-            let w = i32::from(CARD_WIDTH);
-            let h = i32::from(card_height(&self.doc.workflow, node));
+            let w = i32::from(self.zoom.width(view));
+            let h = i32::from(self.zoom.height(card_height(&self.doc.workflow, node)));
             let x = (world.0 - w / 2).clamp(
                 self.camera.x,
                 self.camera.x + (i32::from(view.w) - w).max(0),
@@ -807,7 +852,7 @@ impl Editor {
                 self.camera.y,
                 self.camera.y + (i32::from(view.h) - h).max(0),
             );
-            node.position = Some(pos(x, y));
+            node.position = Some(self.zoom.unproject(x, y));
         }
     }
 
@@ -833,6 +878,7 @@ impl Editor {
                 Task::Primitive(Primitive::Loop {..}) => "Wire seed and again",
                 Task::Primitive(Primitive::Join {..}) => "Wire in · e e inputs",
                 Task::Primitive(p) if p.is_writer() => "Wire to in · e to edit",
+                _ if self.phone || self.zoom.overview() => "Placed · Menu → Wire output",
                 Task::Primitive(p) if !p.is_process() => "e e to edit · tap out to wire",
                 _ => "Placed · tap an output to wire",
             });
@@ -852,7 +898,7 @@ impl Editor {
 
 // Fixed ports never grow, even if the user drops on the card body.
 // The keyboard picker and a direct drop must agree on valid destinations.
-fn can_extend(task: &Task, ty: DataType) -> Result<()> {
+pub(super) fn can_extend(task: &Task, ty: DataType) -> Result<()> {
     let Task::Primitive(p) = task else {
         anyhow::bail!("Choose a free package input");
     };
@@ -910,13 +956,31 @@ fn add_shell_input(s: &mut Shell, name: &str, ty: DataType, output_free: bool) {
 }
 
 impl Editor {
+    fn feedback_for(&self, id: &str) -> Option<&str> {
+        let region = &self.graph().loops[*self.draft.repeat_members.get(id)?];
+        region.feedback.as_deref().filter(|_| region.start == id)
+    }
+
+    pub(super) fn check_open(&self, hit: Hit) -> Result<()> {
+        if !self.open_inputs(hit.index()).contains(&hit) {
+            let id = &self.graph().nodes[hit.index()].id;
+            ensure!(
+                self.feedback_for(id) != Some(self.port_label(hit).as_str()),
+                "Loop feedback · L to edit"
+            );
+            anyhow::bail!("Input wired · x to cut");
+        }
+        Ok(())
+    }
+
     pub(super) fn open_inputs(&self, i: usize) -> Vec<Hit> {
         let node = &self.graph().nodes[i];
         let inputs = self.graph().inputs(&node.task).unwrap();
         let mut ports = Vec::new();
+        let feedback = self.feedback_for(&node.id);
         for (slot, key) in inputs.keys().enumerate() {
             let end = format!("{}.{key}", node.id);
-            if !self.graph().edges.iter().any(|e| e.to == end) {
+            if feedback != Some(&end) && !self.graph().edges.iter().any(|e| e.to == end) {
                 ports.push(Hit::Input(i, slot));
             }
         }
@@ -1019,12 +1083,13 @@ impl Editor {
         // An already closed loop restricts both exits and internal links.
         // Ask the planner about the exact proposed graph, including any new
         // input, instead of mirroring its region rules in the editor.
-        let loops = self.graph().nodes.iter().any(|n| {
-            matches!(
-                self.graph().primitive(&n.task),
-                Some(Primitive::Loop { .. })
-            )
-        });
+        let loops = !self.graph().loops.is_empty()
+            || self.graph().nodes.iter().any(|n| {
+                matches!(
+                    self.graph().primitive(&n.task),
+                    Some(Primitive::Loop { .. })
+                )
+            });
         let allowed = |a, b, slot, output: &str, upstream: &BTreeSet<String>| {
             self.compatible(a, b, slot, upstream).is_ok()
                 && (!loops || self.proposal(a, output, b, slot).draft().is_ok())
@@ -1050,10 +1115,7 @@ impl Editor {
                 );
             }
             Hit::Input(b, slot) => {
-                ensure!(
-                    self.open_inputs(b).contains(&from),
-                    "Input wired · x to cut"
-                );
+                self.check_open(from)?;
                 for (a, src) in self.graph().nodes.iter().enumerate() {
                     let upstream = self.graph().ancestors(&src.id);
                     for (out, name) in self.graph().output_names(&src.task).into_iter().enumerate()
@@ -1100,10 +1162,7 @@ impl Editor {
         let inputs = self.graph().inputs(&dest.task).unwrap();
         let slot = match target {
             Hit::Input(_, slot) => {
-                ensure!(
-                    self.open_inputs(b).contains(&target),
-                    "Input wired · x to cut"
-                );
+                self.check_open(target)?;
                 slot
             }
             Hit::Card(_) => {
@@ -1193,10 +1252,15 @@ impl Editor {
 
     pub(super) fn wired_inputs(&self) -> impl Iterator<Item = &str> {
         let id = self.selected().ok().map(|node| node.id.as_str());
-        self.graph().edges.iter().filter_map(move |edge| {
-            let (target, port) = edge.to.split_once('.')?;
-            (Some(target) == id).then_some(port)
-        })
+        self.graph()
+            .edges
+            .iter()
+            .map(|e| e.to.as_str())
+            .chain(id.and_then(|id| self.feedback_for(id)))
+            .filter_map(move |endpoint| {
+                let (target, port) = endpoint.split_once('.')?;
+                (Some(target) == id).then_some(port)
+            })
     }
 
     fn variables(&mut self) {
@@ -1308,7 +1372,7 @@ impl Editor {
         } else {
             let node = self.selected()?;
             match (&node.task, &field) {
-                (_, Jump) => String::new(),
+                (_, Jump | Repeats(_)) => String::new(),
                 (_, Id) => node.id.clone(),
                 (_, Preset | Package(_)) => {
                     let suffix = if matches!(field, Preset) {
@@ -1345,6 +1409,13 @@ impl Editor {
             return Ok(());
         };
         let value = input.value();
+        if let Repeats(count) = field {
+            let repeats = value
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| anyhow::anyhow!("Enter 0 to 255 extra repeats"))?;
+            return self.apply_repeats(*count, u32::from(repeats));
+        }
         if matches!(field, Jump) {
             let count = self.graph().nodes.len();
             let n = value.trim().parse::<usize>().unwrap_or(0);
@@ -1355,6 +1426,19 @@ impl Editor {
             let setting = setting.clone();
             let mut next = self.graph().clone();
             let message = setting.apply(&mut next, self.selected, value)?;
+            if let control::Setting::Input {
+                previous: Some(port),
+                ..
+            } = &setting
+            {
+                let id = &self.selected()?.id;
+                let old = format!("{id}.{port}");
+                for region in &mut next.loops {
+                    if region.feedback.as_ref() == Some(&old) {
+                        region.feedback = Some(format!("{id}.{value}"));
+                    }
+                }
+            }
             self.commit(next, self.selected)?;
             setting.resume(self)?;
             self.notice(message);
@@ -1398,6 +1482,18 @@ impl Editor {
         match (field, &mut node.task) {
             (Id, _) => {
                 identifier(value)?;
+                for region in &mut next.loops {
+                    if region.start == node.id {
+                        region.start = value.into();
+                        if let Some(feedback) = &mut region.feedback {
+                            let (_, port) = feedback.split_once('.').unwrap();
+                            *feedback = format!("{value}.{port}");
+                        }
+                    }
+                    if region.end == node.id {
+                        region.end = value.into();
+                    }
+                }
                 for e in &mut next.edges {
                     for endpoint in [&mut e.from, &mut e.to] {
                         if let Some((id, port)) = endpoint.split_once('.')
@@ -1438,6 +1534,11 @@ impl Editor {
             }
             (Inputs, Task::Primitive(p)) => {
                 let ports = weave::document::parse_ports(value.as_bytes())?;
+                if let Some((_, port)) = self.feedback_for(&node.id).and_then(|s| s.split_once('.'))
+                    && ports.get(port) != p.inputs().get(port)
+                {
+                    anyhow::bail!("Change loop feedback first (L)");
+                }
                 for edge in &next.edges {
                     if let Some((id, port)) = edge.to.split_once('.')
                         && id == node.id

@@ -64,6 +64,9 @@ pub enum Command {
         /// Skip the Kitty probe and use text graphics.
         #[arg(long)]
         text: bool,
+        /// Start in the vertical, touch-friendly workflow view.
+        #[arg(long)]
+        mobile: bool,
         #[command(flatten)]
         workers: Workers,
     },

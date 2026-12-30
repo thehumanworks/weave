@@ -15,9 +15,28 @@ import sys
 import tempfile
 import time
 
+from providers import BASE_ARGS
+
 HERE = Path(__file__).resolve().parent
 MODELS = {"claude": "claude-opus-5-6", "codex": "gpt-6.2-sol", "pi": "openai-codex/gpt-6.2-sol:low"}
 PATCH = "def average(values):\n    return sum(values) / len(values) if values else None\n"
+
+
+def check_recorded_argv(tool, argv, recorded):
+    # Old captures retain the policy flags used when they were recorded.
+    # Only their headers may carry these flags. Check today's invocation exactly.
+    legacy = {
+        "claude": ["--print", "--safe-mode", "--restricted", "--strict-mcp-config",
+                   "--permission-prompts", "none", "--tools", "", "--no-session-persistence"],
+        "codex": ["exec", "--sandbox", "read-only", "--ephemeral", "--color", "never",
+                  "--skip-git-repo-check", "--no-read-memories", "--no-subagents",
+                  "--web-search", "disabled"],
+        "pi": ["--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
+               "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--offline"],
+    }
+    base = BASE_ARGS[tool]
+    assert argv[:len(base)] == base
+    assert recorded in ([tool, *argv], [tool, *legacy[tool], *argv[len(base):]])
 
 
 def capture(path, tool, argv, data, env):
@@ -104,7 +123,8 @@ def intercept(tool, argv):
     # Closed replay. Missing tapes and changed inputs can never call a provider.
     tape = HERE / "recordings" / f"{name}.cast"
     meta, *events = map(json.loads, tape.read_bytes().splitlines())
-    assert meta["version"] == 2 and meta["argv"] == [tool, *argv], name
+    assert meta["version"] == 2, name
+    check_recorded_argv(tool, argv, meta["argv"])
     assert data == "".join(v for _, k, v in events if k == "i").encode(), name
     assert events[-1][1] == "m"
     speed = float(os.environ["PLAYBACK_SPEED"])

@@ -19,6 +19,7 @@ use weave::{
     engine::{Record, Report, State, Update},
     layout,
     model::{OnFailure, Workflow},
+    plan::Plan,
     recovery::{self, Action, Preview, Resolution, Saved, Status, Summary},
 };
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
     let command = args.command.unwrap_or_else(|| Command::Edit {
         file: "workflow.json".into(),
         text: false,
+        mobile: false,
         workers: Workers {
             jobs: cli::DEFAULT_JOBS,
         },
@@ -94,8 +96,15 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Edit {
             file,
             text,
+            mobile,
             workers,
-        } => ui::edit(&file, text, workers.jobs.into(), interrupt_flag()?.as_ref())?,
+        } => ui::edit(
+            &file,
+            text,
+            mobile,
+            workers.jobs.into(),
+            interrupt_flag()?.as_ref(),
+        )?,
         Command::Run {
             file,
             workers,
@@ -106,14 +115,12 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let cancel = interrupt_flag()?;
             let jobs = workers.jobs.into();
             if ephemeral {
-                let report =
-                    workflow
-                        .validate()?
-                        .run_at(Some(&file), jobs, &cancel, observe(json))?;
+                let plan = workflow.validate()?;
+                let report = plan.run_at(Some(&file), jobs, &cancel, observe(json))?;
                 if json {
                     write_json(&report)?;
                 } else {
-                    results(&report)?;
+                    results(&report, &plan)?;
                 }
                 return Ok(exit(report.success, &cancel));
             }
@@ -285,7 +292,7 @@ fn finish(saved: &Saved, json: bool, rollback: bool, cancel: &AtomicBool) -> Res
         if rollback {
             outputs(&saved.report.rollback, "rollback:");
         } else {
-            results(&saved.report)?;
+            results(&saved.report, &saved.plan)?;
         }
         eprintln!("{}", summary(&saved.info));
         guidance(saved);
@@ -308,9 +315,11 @@ fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
     }
 }
 
-fn results(report: &Report) -> Result<()> {
+fn results(report: &Report, plan: &Plan) -> Result<()> {
     if report.results.is_empty() {
-        outputs(&report.nodes, "");
+        for id in plan.default_display_steps() {
+            output(id, &report.nodes[id], "");
+        }
         return Ok(());
     }
     let pipe = !io::stdout().is_terminal();

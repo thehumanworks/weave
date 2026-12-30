@@ -119,7 +119,7 @@ fn dag(mask: usize) -> (Plan, Vec<Vec<usize>>) {
             .map(|&j| {
                 (
                     format!("n{j}"),
-                    Binding(vec![Candidate {
+                    Binding::Steps(vec![Candidate {
                         index: j,
                         arm: None,
                     }]),

@@ -1,6 +1,6 @@
 //! First verify the forward DAG and its loop boundaries. Then emit a repeated
-//! region at its decision's position. All invariant inputs are available there,
-//! and no earlier consumer can need the body: only the decision has exits.
+//! region at its end's position. All invariant inputs are available there,
+//! and no earlier consumer can need the body: only the end has exits.
 use super::*;
 
 type Inputs<'a> = BTreeMap<&'a str, (&'a str, &'a str)>;
@@ -13,9 +13,20 @@ struct Graph<'a> {
     feedback: BTreeMap<&'a str, (&'a str, &'a str)>,
 }
 
+#[derive(Clone, Copy)]
+enum Control<'a> {
+    Guarded {
+        arm: &'a str,
+    },
+    Counted {
+        index: usize,
+        feedback: Option<(&'a str, DataType)>,
+    },
+}
+
 struct Region<'a> {
     header: &'a str,
-    arm: &'a str,
+    control: Control<'a>,
     rounds: u32,
     body: Vec<&'a str>,
 }
@@ -204,20 +215,79 @@ impl<'a> Graph<'a> {
         Ok(order)
     }
 
+    fn check_repeat(
+        &self,
+        workflow: &Workflow,
+        repeat: &'a Repeat,
+    ) -> Result<Option<(&'a str, DataType)>> {
+        let (start, end) = (repeat.start.as_str(), repeat.end.as_str());
+        let first = self
+            .nodes
+            .get(start)
+            .with_context(|| format!("unknown loop start {start}"))?;
+        let last = self
+            .nodes
+            .get(end)
+            .with_context(|| format!("unknown loop end {end}"))?;
+        ensure!(
+            repeat.repeats < MAX_STEPS as u32,
+            "repeats must be below {MAX_STEPS}"
+        );
+        ensure!(
+            !matches!(workflow.primitive(&last.task), Some(Primitive::Decision(_))),
+            "loop end {end} must have a single out port"
+        );
+        let Some(target) = &repeat.feedback else {
+            return Ok(None);
+        };
+        let (id, port) = endpoint(target)?;
+        ensure!(
+            id == start,
+            "feedback {target} must target loop start {start}"
+        );
+        let ty = *workflow
+            .inputs(&first.task)
+            .unwrap()
+            .get(port)
+            .with_context(|| format!("unknown feedback input {target}"))?;
+        ensure!(!ty.is_media(), "feedback {target} requires text or JSON");
+        ensure!(
+            !self.incoming[id].contains_key(port),
+            "multiple sources for {target}"
+        );
+        Ok(Some((port, ty)))
+    }
+
     fn regions(
         &self,
         workflow: &Workflow,
         order: &[&'a str],
+        loops: &'a [Repeat],
     ) -> Result<BTreeMap<&'a str, Region<'a>>> {
-        let mut regions = BTreeMap::new();
-        let mut claimed = BTreeSet::new();
-        for (&header, &(decision, arm)) in &self.feedback {
+        ensure!(loops.len() <= self.nodes.len(), "more loops than nodes");
+        let mut boundaries = Vec::new();
+        for (&header, &(end, arm)) in &self.feedback {
             let Some(Primitive::Loop { max_iterations, .. }) =
                 workflow.primitive(&self.nodes[header].task)
             else {
                 unreachable!("checked feedback target")
             };
-            let mut ancestors = BTreeSet::from([decision]);
+            boundaries.push((header, end, *max_iterations, Control::Guarded { arm }));
+        }
+        for (index, repeat) in loops.iter().enumerate() {
+            let (start, end) = (repeat.start.as_str(), repeat.end.as_str());
+            let feedback = self.check_repeat(workflow, repeat)?;
+            boundaries.push((
+                start,
+                end,
+                repeat.repeats + 1,
+                Control::Counted { index, feedback },
+            ));
+        }
+        let mut regions = BTreeMap::new();
+        let mut claimed = BTreeSet::new();
+        for (header, end, rounds, control) in boundaries {
+            let mut ancestors = BTreeSet::from([end]);
             for &id in order.iter().rev() {
                 if ancestors.contains(id) {
                     ancestors.extend(self.incoming[id].values().map(|&(src, _)| src));
@@ -225,7 +295,7 @@ impl<'a> Graph<'a> {
             }
             ensure!(
                 ancestors.contains(header),
-                "feedback {decision}.{arm} is not downstream of Loop {header}"
+                "loop end {end} is not downstream of start {header}"
             );
             let mut members = BTreeSet::from([header]);
             let mut body = Vec::new();
@@ -239,36 +309,110 @@ impl<'a> Graph<'a> {
                 }
                 if members.contains(id) {
                     ensure!(claimed.insert(id), "overlapping or nested loops at {id}");
+                    if matches!(control, Control::Counted { .. }) {
+                        ensure!(
+                            !matches!(
+                                workflow.primitive(&self.nodes[id].task),
+                                Some(Primitive::Loop { .. })
+                            ),
+                            "nested loops at {id}"
+                        );
+                    }
                     body.push(id);
                 }
             }
             for (&dest, ports) in &self.incoming {
                 for &(src, output) in ports.values() {
+                    if let Control::Guarded { arm } = control {
+                        ensure!(
+                            (src, output) != (end, arm),
+                            "feedback arm {end}.{arm} cannot also exit the loop"
+                        );
+                    }
                     ensure!(
-                        (src, output) != (decision, arm),
-                        "feedback arm {decision}.{arm} cannot also exit the loop"
-                    );
-                    ensure!(
-                        !members.contains(src) || members.contains(dest) || src == decision,
-                        "wire {src}.{output} → {dest} bypasses Loop {header} exit Decision {decision}"
+                        !members.contains(src) || members.contains(dest) || src == end,
+                        "wire {src}.{output} → {dest} bypasses loop {header} exit {end}"
                     );
                 }
             }
             ensure!(
-                *max_iterations > 0 && *max_iterations as usize <= MAX_STEPS / body.len(),
-                "Loop {header} max_iterations must be positive and expansion cannot exceed {MAX_STEPS} steps"
+                rounds > 0 && rounds as usize <= MAX_STEPS / body.len(),
+                "Loop {header} must have at least one pass and expansion cannot exceed {MAX_STEPS} steps"
             );
             regions.insert(
-                decision,
+                end,
                 Region {
                     header,
-                    arm,
-                    rounds: *max_iterations,
+                    control,
+                    rounds,
                     body,
                 },
             );
         }
         Ok(regions)
+    }
+}
+
+impl Region<'_> {
+    fn start_pass(
+        &self,
+        previous: Option<&Source>,
+        required: &mut BTreeSet<Binding>,
+        bindings: &mut Sources,
+    ) {
+        let Control::Counted { feedback, .. } = self.control else {
+            return; // A guarded Loop already has its seed or feedback arm.
+        };
+        // A Join with an active invariant must still wait for the previous
+        // End, even when there is no feedback port.
+        if let Some(source) = previous {
+            required.insert(source.binding.clone());
+        }
+        if let Some((port, ty)) = feedback {
+            let initial = if ty == DataType::Json { "{}" } else { "" };
+            bindings.insert(
+                port.into(),
+                previous.cloned().unwrap_or(Source {
+                    binding: Binding::Initial(initial),
+                    ty,
+                }),
+            );
+        }
+    }
+
+    fn finish_pass(
+        &self,
+        steps: &mut [Step],
+        first: usize,
+        round: u32,
+        id: &str,
+        end: &Source,
+    ) -> Result<Option<Candidate>> {
+        let output = &end.binding.candidates()[0];
+        match self.control {
+            Control::Guarded { arm } => {
+                if round == self.rounds {
+                    steps[output.index].last_feedback = Some(arm.into());
+                }
+                Ok(Some(output.clone()))
+            }
+            Control::Counted { feedback, .. } => {
+                if let Some((port, ty)) = feedback {
+                    ensure!(
+                        end.ty == ty,
+                        "incompatible feedback {id}.out → {}.{port}",
+                        self.header
+                    );
+                }
+                for step in &mut steps[first..] {
+                    step.repeat = Some(RepeatRole::Internal);
+                }
+                if round == self.rounds {
+                    steps[output.index].repeat = Some(RepeatRole::FinalEnd);
+                }
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -289,8 +433,24 @@ impl Compiler<'_> {
         {
             bail!("unconnected package input {prefix}{port}");
         }
-        self.missing.extend(missing);
-        let regions = graph.regions(self.workflow, &order)?;
+        let loops = if prefix.is_empty() {
+            self.workflow.loops.as_slice()
+        } else {
+            &[]
+        };
+        let regions = graph.regions(self.workflow, &order, loops)?;
+        let feedback: BTreeSet<_> = loops.iter().filter_map(|r| r.feedback.as_deref()).collect();
+        self.missing.extend(
+            missing
+                .into_iter()
+                .filter(|port| !feedback.contains(port.as_str())),
+        );
+        for region in regions.values() {
+            if let Control::Counted { index, .. } = region.control {
+                self.repeat_members
+                    .extend(region.body.iter().map(|&node| (node.to_owned(), index)));
+            }
+        }
         ensure!(
             regions.is_empty() || !prefix.contains("/@"),
             "nested loops in {prefix}"
@@ -313,11 +473,18 @@ impl Compiler<'_> {
                 let mut required = gates.clone();
                 for &name in body {
                     let node = graph.nodes[name];
-                    let bindings = graph.bindings(self.workflow, name, round, external, &done)?;
+                    let mut bindings =
+                        graph.bindings(self.workflow, name, round, external, &done)?;
+                    if let Some(region) = region
+                        && name == region.header
+                    {
+                        region.start_pass(done.get(id), &mut required, &mut bindings);
+                    }
                     let mut path = format!("{prefix}{name}");
                     if region.is_some() {
                         path.push_str(&format!("/@{round}"));
                     }
+                    let entry = self.steps.len();
                     let source = match &node.task {
                         Task::Primitive(p) => {
                             self.primitive(&path, p, &bindings, &required, node.max_steps)
@@ -332,30 +499,38 @@ impl Compiler<'_> {
                         ),
                     }
                     .with_context(|| format!("node {path}"))?;
-                    // An invariant input must never let a Join (or a package
-                    // containing one) start an inactive round on its own.
-                    if region.is_some_and(|r| name == r.header) {
-                        required.insert(source.binding.clone());
+                    if let Some(region) = region {
+                        let start = name == region.header;
+                        let end = name == id;
+                        if end {
+                            // A skipped consumer can hide an unfinished producer.
+                            // Hold every effect inside End until the body settles.
+                            for step in &mut self.steps[entry..] {
+                                step.dependencies.extend(first..entry);
+                            }
+                        }
+                        if start || end {
+                            // A package boundary includes all its internal work.
+                            let output = source.binding.candidates()[0].index;
+                            self.steps[output].dependencies.extend(entry..output);
+                        }
+                        if start {
+                            required.insert(source.binding.clone());
+                        }
                     }
                     done.insert(name.into(), source);
                 }
-                if let Some(region) = region {
-                    let decision = done[id].binding.0[0].clone();
-                    // A skipped consumer can let a Join finish before a
-                    // producer in the same round. Closing requires every
-                    // body member to settle, including expanded packages.
-                    // The same dependencies reopen the close on repair.
-                    self.steps[decision.index]
-                        .dependencies
-                        .extend(first..decision.index);
-                    if round == rounds {
-                        self.steps[decision.index].last_feedback = Some(region.arm.into());
-                    }
-                    exits.push(decision);
+                if let Some(region) = region
+                    && let Some(exit) =
+                        region.finish_pass(&mut self.steps, first, round, id, &done[id])?
+                {
+                    exits.push(exit);
                 }
             }
-            if region.is_some() {
-                done.get_mut(id).unwrap().binding = Binding(exits);
+            // Only guarded loops have alternative exits. Counted loops
+            // leave the most recent End in place, even if it will skip.
+            if !exits.is_empty() {
+                done.get_mut(id).unwrap().binding = Binding::Steps(exits);
             }
         }
         Ok(done)

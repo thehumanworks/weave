@@ -17,7 +17,7 @@ use crate::{
     adapter,
     decision::{self, Trace},
     model::{OnFailure, Primitive},
-    plan::{Binding, Plan},
+    plan::{Binding, Plan, RepeatRole},
     process::{Outcome, Stream},
     storage::Store,
     value::Value,
@@ -137,6 +137,7 @@ pub(crate) struct Run<'a> {
 }
 
 enum Source {
+    Initial(&'static str),
     Active(usize),
     Inactive,
     Waiting { conditional: bool },
@@ -174,7 +175,10 @@ impl<'a> Run<'a> {
     // An exit binding has one candidate per possible round. Earlier choices
     // either take the exit, take feedback, or disable all remaining rounds.
     fn resolve(&self, binding: &Binding) -> Source {
-        for candidate in &binding.0 {
+        if let Binding::Initial(value) = binding {
+            return Source::Initial(value);
+        }
+        for candidate in binding.candidates() {
             let i = candidate.index;
             let record = &self.records[i];
             match &record.state {
@@ -220,11 +224,11 @@ impl<'a> Run<'a> {
                     // For a loop exit report the last real choice, ignoring
                     // the suffix of inactive occurrences in the static plan.
                     let cause = binding
-                        .0
+                        .candidates()
                         .iter()
                         .rev()
                         .find(|c| self.records[c.index].decision.is_some())
-                        .unwrap_or(&binding.0[0]);
+                        .unwrap_or(&binding.candidates()[0]);
                     let source = &self.plan.steps[cause.index].id;
                     let reason = match (&cause.arm, &self.records[cause.index].decision) {
                         (Some(arm), Some(trace)) => {
@@ -239,7 +243,7 @@ impl<'a> Run<'a> {
                     return Readiness::Skip(reason);
                 }
                 Source::Inactive => (),
-                Source::Active(_) => active_join_input |= !required,
+                Source::Active(_) | Source::Initial(_) => active_join_input |= !required,
                 Source::Failed(p) => {
                     failed.get_or_insert(p);
                 }
@@ -316,11 +320,16 @@ impl<'a> Run<'a> {
             .inputs
             .iter()
             .filter_map(|(port, binding)| {
-                let Source::Active(source) = self.resolve(binding) else {
-                    return None;
+                let value = match self.resolve(binding) {
+                    Source::Active(source) => self.records[source]
+                        .state
+                        .value()
+                        .expect("active source")
+                        .clone(),
+                    Source::Initial(value) => value.to_owned().into(),
+                    _ => return None,
                 };
-                let value = self.records[source].state.value().expect("active source");
-                Some((port.as_str(), value.clone()))
+                Some((port.as_str(), value))
             })
             .collect()
     }
@@ -653,7 +662,11 @@ impl Report {
             .iter()
             .map(|(name, &i)| {
                 let step = &plan.steps[i];
-                let id = latest[&step.logical_id()];
+                let id = if step.repeat == Some(RepeatRole::FinalEnd) {
+                    step.id.as_str()
+                } else {
+                    latest[&step.logical_id()]
+                };
                 (name.clone(), id.to_owned())
             })
             .collect();
@@ -662,7 +675,7 @@ impl Report {
             results: plan
                 .steps
                 .iter()
-                .filter(|s| s.task.is_result())
+                .filter(|s| s.task.is_result() && s.repeat != Some(RepeatRole::Internal))
                 .map(|s| s.id.clone())
                 .collect(),
             outputs,

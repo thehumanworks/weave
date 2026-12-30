@@ -51,6 +51,8 @@ pub enum Mouse {
     ScrollDown,
     ScrollLeft,
     ScrollRight,
+    ZoomIn,
+    ZoomOut,
 }
 
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[?2004h";

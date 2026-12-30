@@ -13,7 +13,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
-from providers import ROOT, Provider, isolated_clis, native_binaries
+from providers import BASE_ARGS, ROOT, Provider, isolated_clis, native_binaries
+from recording import check_recorded_argv
 
 TAPES = Path(__file__).resolve().parent / "recordings/structured"
 PROMPT = "Approve the release only if every check passed. Summarize the evidence."
@@ -30,14 +31,9 @@ CASES = {
     "invalid": ("41 passed, 1 failed", {"approved": "false", "summary": "One check failed."}),
 }
 ARGV = {
-    "claude": ["--print", "--safe-mode", "--restricted", "--strict-mcp-config",
-               "--permission-prompts", "none", "--tools", "", "--no-session-persistence",
-               "--output-format", "json", "--json-schema", SCHEMA_TEXT],
-    "codex": ["exec", "--sandbox", "read-only", "--ephemeral", "--color", "never",
-              "--skip-git-repo-check", "--no-read-memories", "--no-subagents",
-              "--web-search", "disabled", "--output-schema", "<schema>", "-"],
-    "pi": ["--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
-           "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--offline"],
+    "claude": [*BASE_ARGS["claude"], "--output-format", "json", "--json-schema", SCHEMA_TEXT],
+    "codex": [*BASE_ARGS["codex"], "--output-schema", "<schema>", "-"],
+    "pi": BASE_ARGS["pi"],
 }
 
 
@@ -141,7 +137,8 @@ def replay(tool, case, argv):
     tape = TAPES / f"{tool}-{case}.cast"
     meta, inp, out, end = map(json.loads, tape.read_bytes().splitlines())
     assert meta["version"] == 2 and meta["source"] == "loopback-200" and meta["request"] == wire(tool, SCHEMA)
-    assert meta["argv"] == normalize(tool, argv, replay=True)
+    normalize(tool, argv, replay=True)
+    check_recorded_argv(tool, argv, meta["argv"])
     assert inp[1] == "i" and out[1] == "o" and end[1] == "m"
     assert sys.stdin.buffer.read() == inp[2].encode()
     sys.stdout.buffer.write(out[2].encode())

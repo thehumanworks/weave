@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--update|--traces) ;;
+    *) echo "usage: ./formal/region/check [--update|--traces]" >&2; exit 2 ;;
+esac
+export LC_ALL=C
+if ! command -v tlc >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/region/check "$@"
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Region.tla ./*.cfg "$work/"
+cd "$work"
+check_region() {
+    rc=0
+    tlc -workers 1 -fp 0 -config "$1" Region > "$1.log" 2>&1 || rc=$?
+    if [ "$rc" != "$2" ] || ! grep -Fq "$3" "$1.log"; then
+        cat "$1.log" >&2
+        exit 1
+    fi
+    printf 'Region %s  ' "$1"
+    grep '^[0-9]* states generated' "$1.log"
+}
+check_region Check 0 'No error has been found.'
+check_region Spill 12 'Invariant ExactBody is violated.'
+check_region Bypass 12 'Invariant ExactBoundary is violated.'
+if [ "$*" = --traces ]; then cat Spill.log Bypass.log; fi

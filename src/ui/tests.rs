@@ -23,7 +23,7 @@ fn same_spelling_on_opposite_ports_does_not_redirect_a_wire() {
         {"id":"mid","task":{"kind":"shell","command":"cat","inputs":{"out":"text"}}},
         {"id":"end","task":{"kind":"shell","command":"cat","inputs":{"mid":"text"}}}
     ],"edges":[{"from":"out.out","to":"mid.out"},{"from":"mid.out","to":"end.mid"}]}));
-    let (scene, nodes) = e.scene();
+    let (scene, nodes) = e.scene(screen());
     let i = nodes.iter().position(|n| n.id == "mid").unwrap();
     let middle = &scene.cards[i];
     assert_eq!(scene.wires[0].points.last(), Some(&middle.ports[1]));
@@ -37,7 +37,7 @@ fn a_label_tap_cannot_fall_through_to_another_free_port() {
         {"id":"source","task":{"kind":"shell","command":"true"}},
         {"id":"sink","task":{"kind":"shell","command":"cat","inputs":{"abc":"text","def":"text"}},"position":{"x":3,"y":12}}
     ],"edges":[{"from":"source.out","to":"sink.def"}]}));
-    let hit = e.hit((7, 16)).unwrap();
+    let hit = e.hit(screen(), (7, 16)).unwrap();
     assert!(matches!(hit, Hit::Input(1, 1)));
     assert!(e.wire_hit(Hit::Output(0, 0), hit, screen()).is_err());
     assert_eq!(e.graph().edges.len(), 1);
@@ -115,7 +115,7 @@ fn two_reviewers_do_not_share_a_vertical_line_into_a_join() {
         {"id":"high","task":{"kind":"shell","command":"true"},"position":{"x":30,"y":1}},
         {"id":"join","task":{"kind":"shell","command":"cat","inputs":{"a":"text","b":"text"}},"position":{"x":57,"y":3}}
     ],"edges":[{"from":"low.out","to":"join.a"},{"from":"high.out","to":"join.b"}]}));
-    let (scene, _) = e.scene();
+    let (scene, _) = e.scene(screen());
     let [low, high] = &scene.wires[..] else {
         panic!()
     };
@@ -326,15 +326,18 @@ fn native_inputs_preserve_literal_bytes_and_reject_invalid_objects_in_place() {
     );
     for node in &e.graph().nodes {
         let p = node.position.unwrap();
-        assert!(matches!(e.hit((p.x, p.y + 2)), Some(Hit::Card(_))));
+        assert!(matches!(
+            e.hit(screen(), (p.x, p.y + 2)),
+            Some(Hit::Card(_))
+        ));
     }
-    assert!(e.scene().0.cards.iter().all(|c| c.ports.len() == 1));
+    assert!(e.scene(screen()).0.cards.iter().all(|c| c.ports.len() == 1));
     e.mode = Mode::Wire {
         from: Hit::Output(1, 0),
         tip: None,
     };
     let source = e.graph().nodes[0].position.unwrap();
-    assert_eq!(e.hit((source.x, source.y + 2)), None);
+    assert_eq!(e.hit(screen(), (source.x, source.y + 2)), None);
 }
 
 #[test]
@@ -624,15 +627,15 @@ fn reverse_drag_tap_and_keyboard_wire_the_same_named_input() {
     let output = (18, 3);
     for gesture in ["drag", "tap", "keyboard", "picker"] {
         let mut e = editor(original.clone());
-        assert_eq!(e.hit((3, 1)), Some(Hit::Card(0)));
-        assert_eq!(e.hit((2, 8)), Some(Hit::Card(1)));
+        assert_eq!(e.hit(screen(), (3, 1)), Some(Hit::Card(0)));
+        assert_eq!(e.hit(screen(), (2, 8)), Some(Hit::Card(1)));
         if gesture == "keyboard" {
             keys(&mut e, "\tW\t\n\n");
         } else {
             e.mouse(Mouse::Down, input, v).unwrap();
             if gesture == "drag" {
                 e.mouse(Mouse::Drag, output, v).unwrap();
-                let (scene, _) = e.scene();
+                let (scene, _) = e.scene(screen());
                 assert_eq!(scene.wires[0].points.last(), Some(&(0, 11)));
                 e.mouse(Mouse::Up, output, v).unwrap();
             } else {
@@ -678,18 +681,18 @@ fn named_ports_use_the_same_order_for_labels_hits_and_offscreen_pickers() {
         pixel_height: 0,
     });
     e.focus(v);
-    let (scene, _) = e.scene();
+    let (scene, _) = e.scene(screen());
     let card = scene.cards.last().unwrap();
     assert_eq!(card.h, 9);
     for slot in 0..3 {
         let (x, y) = card.ports[slot];
         assert_eq!(
-            e.hit((x + e.camera.x, y + e.camera.y)),
+            e.hit(screen(), (x + e.camera.x, y + e.camera.y)),
             Some(Hit::Output(0, slot))
         );
     }
-    assert_eq!(e.hit((19, 3)), Some(Hit::Output(0, 1)));
-    assert_eq!(e.hit((12, 1)), Some(Hit::Input(0, 0)));
+    assert_eq!(e.hit(screen(), (19, 3)), Some(Hit::Output(0, 1)));
+    assert_eq!(e.hit(screen(), (12, 1)), Some(Hit::Input(0, 0)));
     e.action(Action::Wire, v).unwrap();
     let Mode::Menu(m) = &e.mode else { panic!() };
     assert_eq!(m.items[0].1, "classify.zz_long_prefix_first");
@@ -700,7 +703,7 @@ fn named_ports_use_the_same_order_for_labels_hits_and_offscreen_pickers() {
     }
     assert_eq!(e.graph().edges[0].from, "classify.zz_long_prefix_second");
     assert_eq!(e.graph().edges[0].to, "join.classify");
-    let (scene, _) = e.scene();
+    let (scene, _) = e.scene(screen());
     assert_eq!(scene.wires[0].points[0], scene.cards[0].ports[1]);
 }
 
@@ -728,7 +731,7 @@ fn feedback_requires_an_explicit_loop_input_and_an_exclusive_descendant() {
     let edge = e.graph().edges.last().unwrap();
     assert_eq!(edge.from, "test.false");
     assert!(e.graph().feedback(edge));
-    let (scene, _) = e.scene();
+    let (scene, _) = e.scene(screen());
     let wire = scene.wires.last().unwrap();
     let h = scene.cards.last().unwrap();
     assert_eq!(wire.points.last(), Some(&(h.x, h.y + 4)));
@@ -743,4 +746,50 @@ fn feedback_requires_an_explicit_loop_input_and_an_exclusive_descendant() {
     e.cancel(v);
     keys(&mut e, "z");
     assert!(!e.dirty());
+}
+
+#[test]
+fn zoomed_ports_and_drags_use_the_same_projection_even_at_negative_positions() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"work","task":{"kind":"shell","command":"cat","inputs":{"a":"text","b":"text"}},
+         "position":{"x":-25,"y":-7}}
+    ],"edges":[]}));
+    let view = screen();
+    for zoom in [Zoom::Large, Zoom::Detail] {
+        e.zoom = zoom;
+        e.focus(view);
+        let (scene, _) = e.scene(view);
+        let card = &scene.cards[0];
+        for (point, hit) in
+            card.ports
+                .iter()
+                .zip([Hit::Output(0, 0), Hit::Input(0, 0), Hit::Input(0, 1)])
+        {
+            assert!(view.on_canvas((point.0, point.1 + view.y)));
+            assert_eq!(
+                e.hit(view, (point.0 + e.camera.x, point.1 + e.camera.y)),
+                Some(hit)
+            );
+        }
+        let down = (card.x + 4, card.y + view.y + 1);
+        let moved = (down.0 + zoom.scale(5), down.1 + zoom.scale(5));
+        e.mouse(Mouse::Down, down, view).unwrap();
+        e.mouse(Mouse::Drag, moved, view).unwrap();
+        e.mouse(Mouse::Up, moved, view).unwrap();
+        assert_eq!(e.selected().unwrap().position, Some(pos(-20, -2)));
+        e.action(Action::Undo, view).unwrap();
+        assert!(!e.dirty());
+    }
+}
+
+#[test]
+fn projection_round_trips_without_pan_limits_truncating_the_extremes() {
+    for zoom in [Zoom::Normal, Zoom::Large, Zoom::Detail] {
+        for x in [-WORLD_LIMIT, -25, -1, 0, 4, 35, WORLD_LIMIT] {
+            let p = pos(x, -x);
+            let projected = zoom.project(p);
+            assert_eq!(camera(projected.x, projected.y), projected);
+            assert_eq!(zoom.unproject(projected.x, projected.y), p);
+        }
+    }
 }

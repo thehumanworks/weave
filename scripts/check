@@ -49,16 +49,33 @@ for invalid in [
     dict(kind="loop", max_iterations=2, format="video"),
 ]:
     assert not validator.is_valid({"version": 1, "nodes": [{"id": "a", "task": invalid}], "edges":[]})
+repeated = json.loads(Path("examples/repeat.json").read_text())
+loop = repeated["loops"][0]
+for invalid in [dict(loop, repeats=-1), dict(loop, repeats=256), dict(loop, repeats=0.5),
+                dict(loop, feedback="port"), dict(loop, count=2), [*loop.values()]]:
+    assert not validator.is_valid(dict(repeated, loops=[invalid]))
 print("PASS closed control schemas")
 
 with tempfile.TemporaryDirectory() as state:
     os.environ["WEAVE_STATE_DIR"] = state
     report = json.loads(weave("run", "examples/local.json", "--json"))
+    local = json.loads(Path("examples/local.json").read_bytes())
+    start = next(node["task"] for node in local["nodes"] if node["id"] == "start")
+    assert start == {"kind": "text_input", "value": "staged changes\n"}
+    draft = Path(state) / "draft.json"
+    for text in ("don't panic", "100% done", "my first workflow"):
+        start["value"] = text + "\n"
+        draft.write_text(json.dumps(local))
+        edited = json.loads(weave("run", draft, "--ephemeral", "--json"))
+        assert edited["success"] and len(edited["nodes"]) == 5
+        assert json.loads(edited["nodes"]["combine"]["output"]) == {
+            "heading": f"# {text.upper()}\n", "words": len(text.split())
+        }
 assert report["success"] and len(report["nodes"]) == 5
 assert json.loads(report["nodes"]["combine"]["output"]) == {
     "heading": "# STAGED CHANGES\n", "words": 2
 }
-print("PASS local shell example")
+print("PASS local example and literal text edits")
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
@@ -77,6 +94,7 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "docs/images/review.png").write_bytes(source)
     assert json.loads(example("files"))["success"]
     assert (root / "weave-review-copy.png").read_bytes() == source
+    assert weave("run", "examples/repeat.json", "--ephemeral") == b"DRAFT\n" * 3
     loop = json.loads(example("loop"))
     assert loop["success"] and loop["nodes"]["round/@4"]["status"] == "skipped"
     assert json.loads(loop["nodes"]["publish"]["output"]) == {"draft": 3, "approved": True}

@@ -148,9 +148,28 @@ workflow!({
     pub on_failure: OnFailure,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<Repeat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub definitions: BTreeMap<String, Definition>,
 });
+
+/// A counted region includes both endpoints. Only the last End can feed
+/// downstream nodes. Optional feedback names a declared input on Start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Repeat {
+    #[schemars(regex(pattern = r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"))]
+    pub start: String,
+    #[schemars(regex(pattern = r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"))]
+    pub end: String,
+    /// Extra passes after the initial pass.
+    #[schemars(range(max = 255))]
+    pub repeats: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"))]
+    pub feedback: Option<String>,
+}
 
 impl<'de> Deserialize<'de> for Workflow {
     fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
@@ -167,6 +186,7 @@ impl Default for Workflow {
             schema: None,
             nodes: Vec::new(),
             edges: Vec::new(),
+            loops: Vec::new(),
             definitions: BTreeMap::new(),
         }
     }
@@ -193,6 +213,7 @@ impl Workflow {
             && self.on_failure == other.on_failure
             && self.definitions == other.definitions
             && self.edges == other.edges
+            && self.loops == other.loops
             && self
                 .nodes
                 .iter()

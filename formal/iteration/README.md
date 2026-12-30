@@ -122,3 +122,15 @@ eventually schedulable. Crashes and repair are covered separately by
 Iteration. The Rust regression holds the first delay on a real socket,
 observes a durable Join and verifies the permitted start, absence of
 premature publication and a correctly blocked close on failure.
+
+## Entering a package at the end of a counted loop
+
+[PackageEnd.tla](PackageEnd.tla) splits the closing card into setup and
+publication. A skipped branch can let its Join return before a delayed
+producer finishes. Waiting only at publication lets setup change the outside
+world even if that producer then fails. The Premature configuration exposes
+this trace. With the entry guard, TLC checked 21 distinct states over two
+passes. The package can start only after its predecessors have succeeded or
+skipped. Its output also waits for the package's own steps. The CLI regression
+in [repeat_cli.rs](../../tests/repeat_cli.rs) holds a real producer open,
+then fails and repairs it while checking which package steps have started.

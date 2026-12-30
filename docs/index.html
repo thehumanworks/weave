@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Your first workflow · Weave field guide</title>
+  <meta name="description" content="Try a four-card workflow in your browser, then run it in Weave on macOS or Linux. No account or API key needed.">
+  <link rel="stylesheet" href="guide.css">
+  <script defer src="guide.js"></script>
+</head>
+<body id="top">
+  <header>
+    <a class="brand" href="#top">
+      <svg width="43" height="36" viewBox="0 0 43 36" aria-hidden="true">
+        <g fill="none" stroke="currentColor" stroke-width="4.8">
+          <path d="M2 5l10 24q2 5 4 0L26 5M16 5l10 24q2 5 4 0L41 5"/>
+          <path d="M9 5l8 19M34 5l-8 19" stroke="var(--paper)" stroke-width="8"/>
+          <path d="M9 5l8 19M34 5l-8 19"/>
+        </g>
+      </svg>
+      Weave
+    </a>
+    <span class="book">Field guide</span>
+    <nav aria-label="In this guide">
+      <a href="#preview">Try it</a>
+      <a href="#get">Get Weave</a>
+      <a href="#run">First run</a>
+      <a href="#next">Next steps</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <h1>Turn commands<br>into a <em>workflow.</em></h1>
+        <p>Connect commands and coding agents on a terminal canvas. Run tasks in parallel and retry only what failed.</p>
+        <div class="actions">
+          <a class="primary" href="#preview">Try the example <span aria-hidden="true">↓</span></a>
+          <a href="#get">Get Weave <span aria-hidden="true">↘</span></a>
+        </div>
+      </div>
+      <img src="images/thread-valley.webp" width="1536" height="1024" alt="An orange thread winds through a valley of embroidered blue mountains.">
+    </div>
+
+    <section id="preview" aria-labelledby="preview-title">
+      <div class="section-head">
+        <h2 id="preview-title"><span class="number">01</span>One line, two jobs</h2>
+        <span class="assurance">Offline preview · No account or API key</span>
+      </div>
+      <p id="hint"><span id="invitation" hidden>Edit <strong>start</strong>. </span>The <strong>heading</strong> and <strong>count</strong> cards can run together. <strong>combine</strong> waits for both.</p>
+      <div class="map">
+        <div class="node start">
+          <h3>start</h3>
+          <label for="phrase">Provide text</label>
+          <textarea id="phrase" rows="2" maxlength="48" autocomplete="off" spellcheck="false" aria-describedby="hint" readonly>staged changes</textarea>
+        </div>
+        <svg class="wire" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <path id="fork" vector-effect="non-scaling-stroke" d="M0 50H20C60 50 40 0 80 0H100M20 50C60 50 40 100 80 100H100"/>
+        </svg>
+        <div class="node heading">
+          <h3>heading</h3>
+          <p>Make a heading</p>
+          <code id="heading"># STAGED CHANGES</code>
+        </div>
+        <div class="node count">
+          <h3>count</h3>
+          <p>Count words</p>
+          <code id="count">2</code>
+        </div>
+        <svg class="wire join" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <use href="#fork"/>
+        </svg>
+        <div class="node combine">
+          <h3>combine</h3>
+          <p>Collect results</p>
+          <div class="result-label">Combined result · JSON</div>
+          <pre aria-live="polite" aria-atomic="true" id="result">{
+  "heading": "# STAGED CHANGES\n",
+  "words": 2
+}</pre>
+        </div>
+      </div>
+      <div class="map-foot">
+        <p class="small">Weave packs the two named inputs into one JSON object. The <code>\n</code> ends the line. Your edits stay in this browser.</p>
+        <button id="reset" hidden>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M3 3v6h6M3 9a7 7 0 1 1 1 5"/>
+          </svg>
+          Reset example
+        </button>
+      </div>
+    </section>
+
+    <section id="get" aria-labelledby="get-title">
+      <h2 id="get-title"><span class="number">02</span>Get Weave</h2>
+      <div class="install">
+        <div>
+          <p><span id="acquire">Download the archive for your machine from the person sharing this preview.</span> Already have a <code>weave/</code> folder? Skip extraction.</p>
+          <ul class="downloads">
+            <li>Mac · Apple silicon <a data-archive="weave-macos-arm64.tar.gz">weave-macos-arm64.tar.gz</a></li>
+            <li>Linux · Intel or AMD <a data-archive="weave-linux-x86_64.tar.gz">weave-linux-x86_64.tar.gz</a></li>
+            <li>Linux · ARM64 <a data-archive="weave-linux-arm64.tar.gz">weave-linux-arm64.tar.gz</a></li>
+            <li>Source · Mac or Linux <a data-archive="weave-source.tar.gz">weave-source.tar.gz</a></li>
+          </ul>
+          <p class="small">If macOS blocks this preview build, use the source archive and the Nix instructions.</p>
+        </div>
+        <div>
+          <p>Extract the archive with your file manager or run <code>tar -xzf FILENAME</code> in your download folder. Replace <code>FILENAME</code> with the archive name.</p>
+          <p>Open a UTF-8 terminal in the extracted <code>weave/</code> folder and run the commands below. Choose <strong>Bundle</strong> if you see <code>bin/weave</code>. For source, start beside <code>flake.nix</code> with Nix and flakes enabled.</p>
+          <div class="terminal">
+            <div class="toolbar" role="group" aria-label="Installation">
+              <label><input type="radio" name="setup" value="bundle" checked>Bundle</label>
+              <label><input type="radio" name="setup" value="source">Source (Nix)</label>
+              <button id="copy" aria-live="polite" hidden>Copy</button>
+            </div>
+            <pre class="bundle" tabindex="0"><code>./bin/weave edit examples/local.json</code></pre>
+            <pre class="source" tabindex="0"><code>nix build
+./result/bin/weave edit examples/local.json</code></pre>
+          </div>
+          <p class="small">The local example uses standard shell tools. Only run workflows you trust. Commands use your permissions, and Weave keeps a local plaintext history of commands and results.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="run" aria-labelledby="run-title">
+      <h2 id="run-title"><span class="number">03</span>Your first run</h2>
+      <div class="shots">
+        <figure>
+          <figcaption>
+            <h3>Run the four cards</h3>
+            <p>Press <kbd>r</kbd> and wait for <strong>5 succeeded</strong>. You see five steps because <strong>heading</strong> runs two commands. One capitalizes English letters and the other adds <code>#</code>. From <strong>start</strong>, press <kbd>Shift</kbd> + <kbd>Tab</kbd> to select <strong>combine</strong>.</p>
+          </figcaption>
+          <a class="shot canvas" href="images/local.png">
+            <img src="images/local.png" width="1640" height="880" alt="The editor shows card 4, combine, selected and the message Run complete · 5 succeeded.">
+          </a>
+        </figure>
+        <figure>
+          <figcaption>
+            <h3>Inspect the result</h3>
+            <p>Press <kbd>Enter</kbd> to open <strong>Node details</strong>. Look for <code># STAGED CHANGES</code> and <code>2</code> words. The example file starts with the original text, even if you edited the preview.</p>
+          </figcaption>
+          <a class="shot details" href="images/local-details.png">
+            <img src="images/local-details.png" width="1000" height="640" alt="Node details for combine showing the uppercase heading and a word count of 2.">
+          </a>
+        </figure>
+      </div>
+      <div class="practice">
+        <div>
+          <h3>Try your own words</h3>
+          <ol>
+            <li>Press <kbd>Esc</kbd> to go back, then <kbd>Tab</kbd> to return to <strong>start</strong>. Press <kbd>e</kbd> twice to edit the text.</li>
+            <li>Clear it with <kbd>Ctrl</kbd> + <kbd>U</kbd>. Type <code>my first workflow</code> and press <kbd>Ctrl</kbd> + <kbd>N</kbd> to add the final newline.</li>
+            <li>Press <kbd>Enter</kbd> to apply, then <kbd>r</kbd> to run. Inspect <strong>combine</strong> again. The count should be <strong>3</strong>.</li>
+          </ol>
+          <p class="small">Press <kbd>Esc</kbd> to leave Node details. Use <strong>Menu → Save a copy</strong> to keep your draft, or press <kbd>q</kbd> then <kbd>d</kbd> to discard it and quit.</p>
+        </div>
+        <figure class="phone">
+          <a class="shot" href="images/local-flow.png">
+            <img src="images/local-flow.png" width="760" height="1040" alt="A narrow terminal showing the same four cards in vertical Flow view.">
+          </a>
+          <figcaption>
+            <h3>On a phone</h3>
+            <p>Connect to your Mac or Linux machine with a terminal app. If the canvas opens, tap <strong>Flow</strong> or press <kbd>M</kbd> for this list. Use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card, then <kbd>Enter</kbd> to inspect it.</p>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="next" aria-labelledby="next-title">
+      <h2 id="next-title"><span class="number">04</span>What will you weave?</h2>
+      <p class="next-intro">Run these from the same folder. For Nix, use <code>./result/bin/weave</code> in place of <code>./bin/weave</code>.</p>
+      <div class="projects">
+        <article>
+          <h3>Repeat a task</h3>
+          <p>Pass each draft back to the first card. After three passes you’ll see three lines of <code>DRAFT</code>.</p>
+          <pre tabindex="0"><code>./bin/weave run examples/repeat.json</code></pre>
+          <p class="small">Local · No account needed</p>
+          <a href="../examples/repeat.json">View repeat.json <span aria-hidden="true">↗</span></a>
+        </article>
+        <article>
+          <h3>Retry a failed step</h3>
+          <p>The review fails on purpose. Replace <code>ID</code> with the run ID to retry it and keep the original ticket.</p>
+          <pre tabindex="0"><code>./bin/weave run examples/recovery.json
+./bin/weave retry ID --from review</code></pre>
+          <p class="small">Local simulation · No account needed</p>
+          <a href="../examples/recovery.json">View recovery.json <span aria-hidden="true">↗</span></a>
+        </article>
+        <article>
+          <h3>Connect coding agents</h3>
+          <p>Claude Code and Codex review staged changes. Pi combines their findings. Open the example to explore it without running it.</p>
+          <pre tabindex="0"><code>./bin/weave edit examples/review.json</code></pre>
+          <p class="small">To run, sign in to all three tools. Open the example from your Git repository using full paths to Weave and the file. Agents can send code to providers, use paid quota and change files.</p>
+          <a href="../examples/review.json">View review.json <span aria-hidden="true">↗</span></a>
+        </article>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="references">
+      <span>Reference (Markdown)</span>
+      <a href="editor.md">Editor and keys</a>
+      <a href="workflows.md">Workflows</a>
+      <a href="routing.md">Routing</a>
+      <a href="recovery.md">Recovery</a>
+    </div>
+    <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+  </footer>
+</body>
+</html>

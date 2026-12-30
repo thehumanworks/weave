@@ -4,7 +4,7 @@
   "definitions": {
     "caps": {
       "kind": "shell",
-      "command": "tr '[:lower:]' '[:upper:]'",
+      "command": "LC_ALL=C tr '[:lower:]' '[:upper:]'",
       "inputs": { "in": "text" }
     },
     "headline": {
@@ -21,9 +21,9 @@
     }
   },
   "nodes": [
-    { "id": "start", "task": { "kind": "shell", "command": "printf 'staged changes\\n'" } },
+    { "id": "start", "task": { "kind": "text_input", "value": "staged changes\n" } },
     { "id": "heading", "task": { "use": "headline" } },
-    { "id": "count", "task": { "kind": "shell", "command": "wc -w | tr -d ' '", "inputs": { "in": "text" }, "output": "json" } },
+    { "id": "count", "task": { "kind": "shell", "command": "LC_ALL=C wc -w | tr -d ' '", "inputs": { "in": "text" }, "output": "json" } },
     { "id": "combine", "task": { "kind": "shell", "command": "cat", "inputs": { "heading": "text", "words": "json" }, "output": "json" } }
   ],
   "edges": [

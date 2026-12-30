@@ -355,7 +355,7 @@ impl<'de> Visitor<'de> for Check {
         let mut keys = HashSet::new();
 
         while let Some(key) = map.next_key::<String>()? {
-            let list = matches!(key.as_str(), "nodes" | "edges" | "arms");
+            let list = matches!(key.as_str(), "nodes" | "edges" | "arms" | "loops");
             let child = match (self, key.as_str()) {
                 // RawValue rejects this key in first position. Keep acceptance
                 // independent of how another editor orders the object's keys.
@@ -380,7 +380,9 @@ impl<'de> Visitor<'de> for Check {
             };
             let value = map.next_value_seed(child)?;
             if self != Check::Literal && matches!(value, Shape::Array) && !list {
-                return Err(M::Error::custom("only nodes, edges and arms take arrays"));
+                return Err(M::Error::custom(
+                    "only nodes, edges, loops and arms take arrays",
+                ));
             }
         }
         Ok(Shape::Object)
@@ -390,7 +392,7 @@ impl<'de> Visitor<'de> for Check {
         while let Some(item) = seq.next_element_seed(self)? {
             if self != Check::Literal && !matches!(item, Shape::Object) {
                 return Err(S::Error::custom(
-                    "nodes, edges and arms must contain objects",
+                    "nodes, edges, loops and arms must contain objects",
                 ));
             }
         }

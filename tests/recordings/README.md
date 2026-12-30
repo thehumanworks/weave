@@ -4,8 +4,10 @@ Run `python3 -B tests/recording.py --weave target/release/weave` for offline
 replay. Use `--speed 1` for the original stdout and exit timing. Fast replay
 skips waits. Both modes create a disposable Git repository, run the actual
 Weave executable and change the staged file after the first failure. Every
-attempt must match its recorded arguments and stdin byte for byte. A
-mismatch, missing recording or extra launch fails the test. Replay has no
+attempt must match the current CLI launch flags and the recorded model,
+output arguments and stdin. Historical headers retain the old permission
+flags. Only the recorded headers may use those flags. A mismatch, missing
+recording or extra launch fails the test. Replay has no
 route to a live provider.
 
 These [asciinema](https://pypi.org/project/asciinema/2.4.0/) v2 files came from

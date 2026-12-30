@@ -43,51 +43,19 @@ fn command(step: &Step) -> Result<(Command, Option<NamedTempFile>)> {
                 None,
             ));
         }
-        Primitive::Claude(a) => (
-            a,
-            &[
-                "--print",
-                "--safe-mode",
-                "--restricted",
-                "--strict-mcp-config",
-                "--permission-prompts",
-                "none",
-                "--tools",
-                "",
-                "--no-session-persistence",
-            ],
-        ),
+        // Leave permissions and tool selection to each CLI's own configuration.
+        Primitive::Claude(a) => (a, &["--print", "--no-session-persistence"]),
         Primitive::Codex(a) => (
             a,
             &[
                 "exec",
-                "--sandbox",
-                "read-only",
                 "--ephemeral",
                 "--color",
                 "never",
                 "--skip-git-repo-check",
-                "--no-read-memories",
-                "--no-subagents",
-                "--web-search",
-                "disabled",
             ],
         ),
-        Primitive::Pi(a) => (
-            a,
-            &[
-                "--print",
-                "--no-session",
-                "--no-tools",
-                "--no-extensions",
-                "--no-mcp",
-                "--no-skills",
-                "--no-prompt-templates",
-                "--no-context-files",
-                "--no-approve",
-                "--offline",
-            ],
-        ),
+        Primitive::Pi(a) => (a, &["--print", "--no-session"]),
         _ => unreachable!("native nodes never launch subprocesses"),
     };
     let mut cmd = Command::new(task.kind());
@@ -488,6 +456,7 @@ mod tests {
             gates: Vec::new(),
             max_steps: None,
             last_feedback: None,
+            repeat: None,
             may_skip: false,
         };
         let repeated = "{{b.out}}\n";

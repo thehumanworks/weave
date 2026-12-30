@@ -41,6 +41,7 @@ pub struct Live {
     pub run_id: String,
     pub revision: u64,
     aliases: BTreeMap<String, String>,
+    counted_ends: BTreeSet<String>,
     passive: BTreeSet<String>,
     tails: BTreeMap<String, [Vec<u8>; 2]>,
     summary: Option<Result<Status, String>>,
@@ -62,9 +63,18 @@ fn same_output(step: &str, output: &str) -> bool {
 }
 
 impl Live {
+    fn track_loops(&mut self, graph: &Workflow) {
+        self.counted_ends = graph
+            .loops
+            .iter()
+            .map(|region| region.end.clone())
+            .collect();
+    }
+
     pub fn start(path: &Path, graph: &Workflow, jobs: usize) -> anyhow::Result<Self> {
         let mut live = Self::default();
         let plan = graph.validate()?;
+        live.track_loops(graph);
         live.passive.extend(plan.passive_steps().map(str::to_owned));
         live.aliases
             .extend(plan.outputs().map(|(k, v)| (k.to_owned(), v.to_owned())));
@@ -130,6 +140,7 @@ impl Live {
     }
 
     pub fn load(&mut self, saved: Saved) {
+        self.track_loops(&saved.workflow);
         self.run_id = saved.info.run_id;
         self.revision = saved.info.revision;
         self.passive = saved.plan.passive_steps().map(str::to_owned).collect();
@@ -255,11 +266,12 @@ impl Live {
         })
     }
 
-    // The planned output can be a yet-unused iteration. Recovery may instead
-    // point at an earlier occurrence. Compare all iterations of that output
-    // and any other member that needs attention.
+    // Conditional loops can exit early. A counted End only publishes its
+    // exact final output, even when the final pass is skipped or blocked.
+    // Always surface a member needing intervention first.
     fn primary<'a>(&'a self, id: &'a str, undo: bool) -> Option<(&'a str, &'a Record)> {
         let output = self.aliases.get(id).map_or(id, String::as_str);
+        let counted_end = !undo && self.counted_ends.contains(id);
         if !undo && let Some(rec) = self.records.get(id) {
             return Some((id, rec));
         }
@@ -273,6 +285,7 @@ impl Live {
                     State::Failed { .. } | State::Limited { .. } => 6,
                     State::Cancelled => 5,
                     State::Running => 4,
+                    _ if counted_end && step == output => 3,
                     _ if !undo && !same_output(step, output) => return None,
                     State::Succeeded { .. } if !undo => 3,
                     State::Blocked { .. } => 2,
@@ -485,6 +498,51 @@ fn loop_inspector_keeps_the_active_round_then_lists_numeric_history() {
         };
     }
     assert_eq!(live.focus("gen"), Some("gen/@1"));
+}
+
+#[test]
+fn counted_end_shows_the_final_pass_even_if_only_an_earlier_pass_produced_output() {
+    let mut live = Live::default();
+    live.counted_ends.insert("box".into());
+    live.aliases.insert("box".into(), "box/@2/end".into());
+    live.records.insert(
+        "box/@1/end".into(),
+        Record {
+            state: State::Succeeded {
+                output: "old".into(),
+            },
+            ..Record::default()
+        },
+    );
+    for state in [
+        State::Skipped {
+            reason: "inactive".into(),
+        },
+        State::Blocked {
+            error: "prior failure".into(),
+        },
+    ] {
+        let label = state.label();
+        live.records.insert(
+            "box/@2/end".into(),
+            Record {
+                state,
+                ..Record::default()
+            },
+        );
+        assert_eq!(live.label("box"), label);
+        let details = live.details("box");
+        assert_eq!(details[0].0, "box/@2/end");
+        assert_eq!(details[1].1.state.output(), Some("old"));
+    }
+    live.records.insert(
+        "box/@2/work".into(),
+        Record {
+            state: State::Unknown,
+            ..Record::default()
+        },
+    );
+    assert_eq!(live.label("box"), "unknown");
 }
 
 #[test]

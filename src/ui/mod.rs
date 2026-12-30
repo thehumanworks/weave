@@ -8,10 +8,13 @@ mod grid;
 mod help;
 mod input;
 mod live;
+mod loops;
 mod routes;
 mod runs;
 mod scene;
 mod view;
+mod viewport;
+use viewport::{Zoom, camera};
 
 use std::{
     collections::VecDeque,
@@ -86,6 +89,11 @@ enum Grab {
         on_canvas: bool,
     },
     Target(Hit),
+    Overview(usize),
+    Mobile {
+        at: Point,
+        index: Option<usize>,
+    },
 }
 
 struct Snapshot {
@@ -105,6 +113,9 @@ struct Editor {
     draft: Draft,
     selected: usize,
     camera: Position,
+    zoom: Zoom,
+    phone: bool,
+    mobile_first: usize,
     renderer: Renderer,
     grab: Option<Grab>,
     mode: Mode,
@@ -140,6 +151,9 @@ impl Editor {
             jobs,
             selected: 0,
             camera: Position::default(),
+            zoom: Zoom::default(),
+            phone: false,
+            mobile_first: 0,
             renderer: Renderer::TextOnly,
             grab: None,
             mode: Mode::Canvas,
@@ -173,57 +187,6 @@ impl Editor {
     fn notice(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.error = false;
-    }
-
-    fn focus(&mut self, view: View) {
-        let Ok(node) = self.selected() else {
-            return;
-        };
-        let p = node.position.unwrap();
-        let h = card_height(self.graph(), node);
-        self.camera = pos(
-            p.x - (i32::from(view.w) - i32::from(CARD_WIDTH)) / 2,
-            p.y - i32::from(view.h.saturating_sub(h)) / 2,
-        );
-    }
-
-    fn fit(&mut self, view: View) {
-        let mut left = i32::MAX;
-        let mut top = i32::MAX;
-        let mut right = i32::MIN;
-        let mut bottom = i32::MIN;
-        for node in &self.graph().nodes {
-            let p = node.position.unwrap();
-            left = left.min(p.x);
-            top = top.min(p.y);
-            right = right.max(p.x + i32::from(CARD_WIDTH));
-            bottom = bottom.max(p.y + i32::from(card_height(self.graph(), node)));
-        }
-        if left > right {
-            self.camera = pos(-2, -1);
-        } else if right - left <= i32::from(view.w) && bottom - top <= i32::from(view.h) {
-            self.camera = pos(
-                left - (i32::from(view.w) - right + left) / 2,
-                top - (i32::from(view.h) - bottom + top) / 2,
-            );
-        } else {
-            self.focus(view);
-        }
-    }
-
-    fn reveal(&mut self, view: View, p: Position, h: u16) {
-        let x = p.x - self.camera.x;
-        let y = p.y - self.camera.y;
-        if x < 0
-            || y < 0
-            || x + i32::from(CARD_WIDTH) > i32::from(view.w)
-            || y + i32::from(h) > i32::from(view.h)
-        {
-            self.camera = pos(
-                p.x - i32::from(view.w.saturating_sub(CARD_WIDTH)) / 2,
-                p.y - i32::from(view.h.saturating_sub(h)) / 2,
-            );
-        }
     }
 
     fn pick(&mut self, index: usize, view: View) {
@@ -302,6 +265,23 @@ impl Editor {
             _ => (),
         }
         self.notice("");
+        if matches!(self.mode, Mode::Canvas) && self.phone {
+            let page = self.mobile_page(view);
+            let delta = match key {
+                Key::Up | Key::Char('k') => Some(-1),
+                Key::Down | Key::Char('j') => Some(1),
+                Key::PageUp => Some(-page),
+                Key::PageDown => Some(page),
+                Key::Home => Some(i32::MIN),
+                Key::End => Some(i32::MAX),
+                Key::Left | Key::Right => return Ok(()),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                self.mobile_by(delta, view);
+                return Ok(());
+            }
+        }
         match &mut self.mode {
             Mode::Secret(entry) => match key {
                 Key::Enter | Key::Ctrl('s') => self.credential(credential::Credential::Save)?,
@@ -363,6 +343,10 @@ impl Editor {
             },
             Mode::Canvas => {
                 if let Some((dx, dy)) = arrow(key) {
+                    if self.zoom.overview() {
+                        self.pan(dx, dy);
+                        return Ok(());
+                    }
                     let p = self.selected()?.position.unwrap();
                     self.move_node(self.selected, pos(p.x + dx, p.y + dy), view)?;
                 } else if let Some(action) = Action::shortcut(key) {
@@ -401,12 +385,20 @@ impl Editor {
     }
 
     fn pan(&mut self, dx: i32, dy: i32) {
-        self.camera = pos(self.camera.x + dx, self.camera.y + dy);
+        self.camera = camera(self.camera.x + dx, self.camera.y + dy);
     }
 
     fn mouse(&mut self, button: Mouse, screen: Point, view: View) -> Result<()> {
         let (x, y) = screen;
         let world = (x + self.camera.x, y - view.y + self.camera.y);
+        let mobile = matches!(self.mode, Mode::Canvas) && self.phone;
+        if matches!(button, Mouse::ZoomIn | Mouse::ZoomOut) {
+            self.grab = None;
+            if matches!(self.mode, Mode::Canvas) && view.on_canvas(screen) && !mobile {
+                self.set_zoom(if button == Mouse::ZoomIn { 1 } else { -1 }, view);
+            }
+            return Ok(());
+        }
         let wheel = match button {
             Mouse::ScrollUp => Some((0, -1)),
             Mouse::ScrollDown => Some((0, 1)),
@@ -415,6 +407,12 @@ impl Editor {
             _ => None,
         };
         if let Some((dx, dy)) = wheel {
+            if mobile {
+                self.notice("");
+                self.grab = None;
+                self.mobile_by(dy, view);
+                return Ok(());
+            }
             // Scrolling changes the target under a stationary finger.
             self.grab = None;
             match &mut self.mode {
@@ -437,8 +435,11 @@ impl Editor {
         if matches!(button, Mouse::Drag | Mouse::Up) {
             let left = match &self.grab {
                 Some(Grab::Button(action)) => view.button_at(self, screen).as_ref() != Some(action),
+                Some(Grab::Overview(i)) => {
+                    !view.on_canvas(screen) || self.hit(view, world) != Some(Hit::Card(*i))
+                }
                 Some(Grab::Target(hit)) => {
-                    !view.on_canvas(screen) || self.hit(world).as_ref() != Some(hit)
+                    !view.on_canvas(screen) || self.hit(view, world).as_ref() != Some(hit)
                 }
                 _ => false,
             };
@@ -471,7 +472,7 @@ impl Editor {
                         self.grab = Some(Grab::Place { on_canvas: true });
                     }
                     Mode::Wire { .. } => {
-                        if let Some(hit) = self.hit(world) {
+                        if let Some(hit) = self.hit(view, world) {
                             self.grab = Some(Grab::Target(hit));
                         } else {
                             self.grab = Some(Grab::Pan {
@@ -486,17 +487,24 @@ impl Editor {
                             camera: self.camera,
                         });
                     }
+                    Mode::Canvas if mobile => {
+                        self.grab = Some(Grab::Mobile {
+                            at: screen,
+                            index: self.mobile_hit(view, screen),
+                        });
+                    }
                     Mode::Canvas => {
-                        if let Some(hit) = self.hit(world) {
+                        if let Some(hit) = self.hit(view, world) {
                             let i = hit.index();
+                            if self.zoom.overview() {
+                                self.grab = Some(Grab::Overview(i));
+                                return Ok(());
+                            }
                             self.selected = i;
-                            let p = self.graph().nodes[i].position.unwrap();
+                            let p = self.zoom.project(self.graph().nodes[i].position.unwrap());
                             if !matches!(hit, Hit::Card(_)) {
                                 if matches!(hit, Hit::Input(..)) {
-                                    ensure!(
-                                        self.open_inputs(i).contains(&hit),
-                                        "Input wired · x to cut"
-                                    );
+                                    self.check_open(hit)?;
                                 }
                                 self.mode = Mode::Wire {
                                     from: hit,
@@ -524,10 +532,10 @@ impl Editor {
                 Some(Grab::Card {
                     offset, preview, ..
                 }) => {
-                    *preview = Some(pos(world.0 - offset.0, world.1 - offset.1));
+                    *preview = Some(self.zoom.unproject(world.0 - offset.0, world.1 - offset.1));
                 }
                 Some(Grab::Pan { at, camera }) => {
-                    self.camera = pos(camera.x + at.0 - x, camera.y + at.1 - y);
+                    self.camera = viewport::camera(camera.x + at.0 - x, camera.y + at.1 - y);
                 }
                 Some(Grab::Wire) => {
                     if let Mode::Wire { tip, .. } = &mut self.mode {
@@ -542,12 +550,36 @@ impl Editor {
             },
             Mouse::Up => match self.grab.take() {
                 Some(Grab::Button(action)) => self.action(action, view)?,
+                Some(Grab::Overview(index)) => {
+                    self.selected = index;
+                    self.set_zoom(0, view);
+                }
+                Some(Grab::Mobile { at, index }) => {
+                    let distance = at.1 - y;
+                    if distance.abs() >= 2 {
+                        let steps = (distance.abs() / 4).max(1);
+                        self.mobile_by(distance.signum() * steps, view);
+                    } else if let Some(index) = index
+                        && self.mobile_hit(view, screen) == Some(index)
+                        && at.0.abs_diff(x) < 3
+                    {
+                        if self.selected == index {
+                            self.action(Action::Inspect, view)?;
+                        } else {
+                            self.pick(index, view);
+                        }
+                    }
+                }
                 Some(Grab::Card {
                     index,
                     offset,
                     preview: Some(_),
                 }) if view.on_canvas(screen) => {
-                    self.move_node(index, pos(world.0 - offset.0, world.1 - offset.1), view)?;
+                    self.move_node(
+                        index,
+                        self.zoom.unproject(world.0 - offset.0, world.1 - offset.1),
+                        view,
+                    )?;
                 }
                 Some(Grab::Target(hit)) => {
                     if let Mode::Wire { from, .. } = self.mode {
@@ -559,7 +591,7 @@ impl Editor {
                         let from = *from;
                         if tip.take().is_some()
                             && view.on_canvas(screen)
-                            && let Some(hit) = self.hit(world)
+                            && let Some(hit) = self.hit(view, world)
                             && hit.index() != from.index()
                         {
                             self.wire_hit(from, hit, view)?;
@@ -588,8 +620,15 @@ fn arrow(key: Key) -> Option<Point> {
     }
 }
 
-pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Result<()> {
+pub fn edit(
+    path: &Path,
+    text: bool,
+    mobile: bool,
+    jobs: usize,
+    interrupt: &AtomicBool,
+) -> Result<()> {
     let mut editor = Editor::open(path, jobs)?;
+    editor.phone = mobile;
     let mut term = Terminal::open(!text)?;
     if editor.doc.is_published() {
         editor.after_commit(Ok(()), weave::recent::record(editor.doc.path(), None));
@@ -616,6 +655,11 @@ pub fn edit(path: &Path, text: bool, jobs: usize, interrupt: &AtomicBool) -> Res
             "terminal reports an excessive size"
         );
         let view = View::new(current);
+        // Showing an on-screen keyboard can change the height mid-gesture.
+        // Decide once, so Down never silently changes from select to move.
+        if size.rows == 0 && size.cols == 0 {
+            editor.phone |= view.portrait();
+        }
         if !term.kitty() && editor.renderer != Renderer::TextOnly {
             editor.renderer = Renderer::TextOnly;
             redraw = true;

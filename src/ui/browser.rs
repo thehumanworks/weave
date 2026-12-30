@@ -302,6 +302,8 @@ impl Editor {
             }
         };
         next.renderer = self.renderer;
+        next.phone = self.phone;
+        next.zoom = self.zoom;
         next.fit(view);
         *self = next;
         self.published(verb, None, result);
@@ -313,6 +315,8 @@ impl Editor {
         let path = self.doc.path().to_owned();
         let mut fresh = Self::load(Document::create(&path, Workflow::default()), self.jobs)?;
         fresh.renderer = self.renderer;
+        fresh.phone = self.phone;
+        fresh.zoom = self.zoom;
         let result = self.doc.delete();
         if self.doc.is_published() {
             // Leave the confirmation even on failure. Retrying must require

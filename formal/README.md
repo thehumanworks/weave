@@ -10,6 +10,8 @@ with `./formal/check --update` and review the diff.
 ## Conditional execution and files
 
 * [Decision selection, competing guards and active joins](branch/README.md)
+* [Counted loop membership and outgoing wires](region/README.md)
+* [Counted repeats, feedback and final publication](repeat/README.md)
 * [Bounded feedback, start limits, interruption and committed choices](iteration/README.md)
 * [Repeated effects, recovery and compensation](iteration_undo/README.md)
 * [Workflow files, naming conflicts and crash boundaries](browser/README.md)

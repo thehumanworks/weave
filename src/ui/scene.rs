@@ -29,6 +29,10 @@ impl View {
         }
     }
 
+    pub fn portrait(self) -> bool {
+        self.cols <= 56 && u32::from(self.rows) * 3 >= u32::from(self.cols) * 2
+    }
+
     pub fn usable(self) -> bool {
         self.cols >= CARD_WIDTH && self.rows >= 9
     }
@@ -89,29 +93,43 @@ pub(super) fn expandable(task: &Task) -> bool {
 
 impl Editor {
     // Both renderers, edge routing and hit tests use these card-relative cells.
-    pub fn sockets<'a>(&'a self, node: &'a Node, i: usize) -> Vec<Socket<'a>> {
+    pub fn sockets<'a>(&'a self, view: View, node: &'a Node, i: usize) -> Vec<Socket<'a>> {
         let outputs = self.graph().output_names(&node.task);
         let inputs = self.graph().inputs(&node.task).unwrap();
         let mut ports = Vec::with_capacity(outputs.len() + inputs.len().max(1));
+        let w = self.zoom.width(view);
+        let base_height = card_height(self.graph(), node);
+        let h = self.zoom.height(base_height);
+        // Leave a row for live status on enlarged cards. Keep ports close
+        // to the title and use the extra height for the prompt preview.
+        let port_row = |row: i32| match self.zoom {
+            Zoom::Large | Zoom::Detail => 3 + self.zoom.scale(row - 2),
+            Zoom::Map => (row * i32::from(h) / i32::from(base_height)).min(i32::from(h) - 1),
+            _ => self.zoom.scale(row),
+        };
         let single = outputs.len() == 1;
         let named = outputs.as_slice() != ["out"];
         for (slot, name) in outputs.into_iter().enumerate() {
             let row = if single {
-                i32::from(card_height(self.graph(), node)) / 2
+                port_row(i32::from(base_height) / 2)
             } else {
-                2 + slot as i32 * 2
+                port_row(2 + slot as i32 * 2)
             };
-            let width = name.len().min(11) as u16;
+            let width = (name.len() as u16).min(w / 2);
             ports.push(Socket {
                 hit: Hit::Output(i, slot),
                 name,
-                point: (i32::from(CARD_WIDTH) - 1, row),
-                label_x: i32::from(CARD_WIDTH - 2 - width),
+                point: (i32::from(w) - 1, row),
+                label_x: i32::from(w - 2 - width),
                 width,
             });
         }
         let mut input = |slot: usize, name: &'a str| {
-            let width = name.len().min(if named { 6 } else { 13 }) as u16;
+            let width = (name.len() as u16).min(if named {
+                w.saturating_sub(w / 2 + 5)
+            } else {
+                w.saturating_sub(9)
+            });
             // Keep seed above feedback, regardless of map ordering.
             let row = if matches!(
                 self.graph().primitive(&node.task),
@@ -124,7 +142,7 @@ impl Editor {
             ports.push(Socket {
                 hit: Hit::Input(i, slot),
                 name,
-                point: (0, row),
+                point: (0, port_row(row)),
                 label_x: 2,
                 width,
             });
@@ -145,17 +163,20 @@ impl Editor {
             .chain((self.selected < count).then_some(self.selected))
     }
 
-    pub fn hit(&self, (x, y): Point) -> Option<Hit> {
+    pub fn hit(&self, view: View, (x, y): Point) -> Option<Hit> {
         for i in self.order().rev() {
             let node = &self.graph().nodes[i];
-            let p = node.position.unwrap();
+            let p = self.zoom.project(node.position.unwrap());
             let (col, row) = (x - p.x, y - p.y);
-            let width = i32::from(CARD_WIDTH);
-            let h = i32::from(card_height(self.graph(), node));
+            let width = i32::from(self.zoom.width(view));
+            let h = i32::from(self.zoom.height(card_height(self.graph(), node)));
             if !(0..width).contains(&col) || !(0..h).contains(&row) {
                 continue;
             }
-            let ports = self.sockets(node, i);
+            if self.zoom.overview() {
+                return Some(Hit::Card(i));
+            }
+            let ports = self.sockets(view, node, i);
             if let Some(port) = ports.iter().find(|s| s.contains((col, row))) {
                 return Some(port.hit);
             }
@@ -175,19 +196,22 @@ impl Editor {
         None
     }
 
-    pub fn scene(&self) -> (Scene, Vec<&Node>) {
+    pub fn scene(&self, view: View) -> (Scene, Vec<&Node>) {
         let mut scene = Scene::default();
         let mut nodes = Vec::new();
         let mut sources = BTreeMap::new();
         let mut targets = BTreeMap::new();
         let mut start = None;
         let mut card = |i: usize, node: &Node, p: Position, selected: bool| {
+            let p = self.zoom.project(p);
             let (x, y) = (p.x - self.camera.x, p.y - self.camera.y);
-            let h = card_height(self.graph(), node);
+            let h = self.zoom.height(card_height(self.graph(), node));
             let mut sockets = Vec::new();
-            for port in self.sockets(node, i) {
+            for port in self.sockets(view, node, i) {
                 let point = (x + port.point.0, y + port.point.1);
-                sockets.push(point);
+                if !self.zoom.overview() {
+                    sockets.push(point);
+                }
                 let key = format!("{}.{}", node.id, port.name);
                 if matches!(port.hit, Hit::Output(..)) {
                     sources.insert(key, point);
@@ -203,7 +227,7 @@ impl Editor {
             scene.cards.push(Card {
                 x,
                 y,
-                w: CARD_WIDTH,
+                w: self.zoom.width(view),
                 h,
                 accent: accent(node),
                 selected,
@@ -261,6 +285,17 @@ impl Editor {
                     MUTED
                 },
             });
+        }
+        // Counted feedback connects real sockets but lives outside the
+        // forward graph. A repeat without feedback has no data wire.
+        for region in &self.graph().loops {
+            if let Some(to) = &region.feedback {
+                let from = sources[&format!("{}.out", region.end)];
+                scene.wires.push(Wire {
+                    points: router.route(from, targets[to], &scene.cards),
+                    color: SKY,
+                });
+            }
         }
         if let Mode::Wire {
             from,
