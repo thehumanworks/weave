@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "triggers": [
+    {
+      "kind": "schedule",
+      "id": "weekday",
+      "cron": "15 7 * * 1-5",
+      "input": "event"
+    },
+    {
+      "kind": "webhook",
+      "id": "inbox",
+      "input": "event"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "event",
+      "task": {
+        "kind": "json_input",
+        "value": {
+          "kind": "webhook",
+          "trigger": "inbox",
+          "delivery_id": "offline",
+          "body": {"ticket": 42, "title": "Review a report"}
+        }
+      },
+      "position": {"x": 0, "y": 0}
+    },
+    {
+      "id": "received",
+      "task": {"kind": "json_output"},
+      "position": {"x": 30, "y": 0}
+    }
+  ],
+  "edges": [
+    {"from": "event.out", "to": "received.in"}
+  ]
+}

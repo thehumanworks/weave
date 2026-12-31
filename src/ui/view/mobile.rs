@@ -174,9 +174,7 @@ impl Editor {
         let flow = Flow::new(self.graph());
         let total = flow.order.len();
         if total == 0 {
-            let mid = v.y + i32::from(v.h) / 2;
-            center(g, 0, mid - 1, v.w, "◆  WEAVE", bold(MINT, BG));
-            center(g, 0, mid + 1, v.w, "Start with a node", bold(INK, BG));
+            self.draw_empty(g, v);
             return 0;
         }
         let (first, rows) = self.mobile_rows(v, &flow.order);

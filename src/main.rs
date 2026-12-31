@@ -1,5 +1,8 @@
 mod cli;
 mod key;
+mod listen;
+mod mcp;
+mod output;
 mod ui;
 
 use std::collections::BTreeMap;
@@ -27,7 +30,12 @@ fn main() -> ExitCode {
     let args = match Cli::try_parse() {
         Ok(args) => args,
         Err(err) if err.use_stderr() => {
-            if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("key")) {
+            let first = std::env::args_os().nth(1);
+            if first.as_deref() == Some(std::ffi::OsStr::new("listen")) {
+                eprintln!(
+                    "Check arguments with weave listen --help. Supply the webhook bearer on stdin only."
+                );
+            } else if first.as_deref() == Some(std::ffi::OsStr::new("key")) {
                 // Clap normally echoes unrecognized arguments, which may contain a secret.
                 eprintln!(
                     "Use weave key set, status or remove. Supply a key via the prompt or stdin."
@@ -48,21 +56,36 @@ fn main() -> ExitCode {
         },
     });
     let json = command.json();
+    let listener = matches!(command, Command::Listen(_));
     match dispatch(command) {
         Ok(code) => code,
         Err(err) => {
             let error = format!("{err:#}");
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"success":false, "error":error, "outputs":{}, "nodes":{}})
-                );
+                let value =
+                    serde_json::json!({"success":false, "error":error, "outputs":{}, "nodes":{}});
+                if listener {
+                    // A closed or stalled pipe may itself be the reason for
+                    // shutdown. Never block or panic on a second write.
+                    let _ = output::Output::new().and_then(|mut out| out.send(value));
+                } else {
+                    let _ = write_json(&value);
+                }
             } else {
                 eprintln!("weave: {}", printable(&error));
             }
             ExitCode::from(2)
         }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut digest = String::with_capacity(64);
+    for byte in bytes {
+        write!(digest, "{byte:02x}").unwrap();
+    }
+    digest
 }
 
 fn printable(text: &str) -> String {
@@ -92,6 +115,13 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>> {
 
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
+        Command::Listen(options) => return listen::open(options),
+        Command::Mcp(options) => mcp::serve(options)?,
+        Command::Approve {
+            proposal,
+            yes,
+            revoke,
+        } => mcp::approve(&proposal, yes, revoke)?,
         Command::Key { operation } => key::run(operation)?,
         Command::Edit {
             file,
@@ -143,6 +173,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             id,
             workflow,
             history,
+            inputs,
             json,
         } => {
             if history {
@@ -164,6 +195,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 let saved = recovery::show(&id)?;
                 if workflow {
                     io::stdout().write_all(&document::encode(&saved.workflow)?)?;
+                } else if let Some(step) = inputs {
+                    inspect_inputs(&saved, &step, json)?;
                 } else {
                     inspect(&saved, json)?;
                 }
@@ -208,6 +241,86 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 write_json(&serde_json::json!({"success":true, "run_id":target.id}))?;
             } else {
                 eprintln!("Forgot run {}", printable(&target.id));
+            }
+        }
+        Command::Triggers {
+            file,
+            activity,
+            json,
+        } => {
+            let doc = Document::open(&file)?;
+            doc.workflow.draft()?;
+            let minute = weave::trigger::minute_now();
+            let views = doc
+                .workflow
+                .triggers
+                .iter()
+                .map(|t| t.preview(minute))
+                .collect::<Result<Vec<_>>>()?;
+            let history = activity
+                .then(|| {
+                    recovery::RunScope::new(&file)
+                        .and_then(|s| s.activity())
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "Trigger activity unavailable. Check local state and refresh."
+                            )
+                        })
+                })
+                .transpose()?;
+            if json {
+                let mut report = serde_json::json!({"as_of_minute":minute,"triggers":views});
+                if let Some(history) = history {
+                    report["activity"] = serde_json::to_value(history)?;
+                }
+                write_json(&report)?;
+            } else {
+                if let Some(history) = history {
+                    if let Some(run) = history.blocker {
+                        println!(
+                            "Blocked · {} · {} · {}\nInspect with weave show {}",
+                            run.trigger.id,
+                            run.status.label(),
+                            run.run_id,
+                            run.run_id
+                        );
+                    } else {
+                        println!("No blocking trigger run recorded.");
+                    }
+                    println!("Listener unknown · check the foreground terminal.");
+                    if history.recent.is_empty() {
+                        println!("No recent trigger runs in this workspace.");
+                    } else {
+                        println!("Recent trigger runs · newest first");
+                        for run in history.recent {
+                            println!(
+                                "  {} · {} · {}",
+                                run.run_id,
+                                run.status.label(),
+                                run.trigger.label()
+                            );
+                        }
+                    }
+                }
+                if views.is_empty() {
+                    println!("No triggers. Press T in the editor to add a schedule or webhook.");
+                } else {
+                    println!("Saved triggers · each requires a foreground listener");
+                }
+                for view in views {
+                    let t = view.trigger;
+                    let input = t.input().unwrap_or("(no event input)");
+                    let source = match t {
+                        weave::trigger::Trigger::Webhook { .. } => {
+                            format!("POST {}", view.route.unwrap())
+                        }
+                        weave::trigger::Trigger::Schedule { cron, .. } => format!("UTC {cron}"),
+                    };
+                    println!("{} · {source} → {input}", t.id());
+                    for date in &view.next_utc {
+                        println!("  {date}");
+                    }
+                }
             }
         }
         Command::Validate { file } => {
@@ -297,12 +410,7 @@ fn finish(saved: &Saved, json: bool, rollback: bool, cancel: &AtomicBool) -> Res
         eprintln!("{}", summary(&saved.info));
         guidance(saved);
     }
-    let success = if rollback {
-        saved.info.status == Status::RolledBack
-    } else {
-        saved.report.success
-    };
-    Ok(exit(success, cancel))
+    Ok(exit(saved.operation_succeeded(rollback), cancel))
 }
 
 fn exit(success: bool, cancel: &AtomicBool) -> ExitCode {
@@ -369,11 +477,14 @@ fn output(node: &str, record: &Record, prefix: &str) {
 
 fn summary(info: &Summary) -> String {
     format!(
-        "{}  revision {}  {}  created {}  {}",
+        "{}  revision {}  {}  created {}{}  {}",
         printable(&info.run_id),
         info.revision,
         info.status.label(),
         info.created,
+        info.trigger
+            .as_ref()
+            .map_or_else(String::new, |origin| format!("  {}", origin.label())),
         printable(&info.source.to_string_lossy())
     )
 }
@@ -401,6 +512,65 @@ fn record(step: &str, record: &Record) {
     if let Some(output) = record.state.value() {
         println!("{}", printable(&output.display()).trim_end_matches('\n'));
     }
+}
+
+fn inspect_inputs(saved: &Saved, step: &str, json: bool) -> Result<()> {
+    #[derive(Serialize)]
+    struct Inputs<'a> {
+        run_id: &'a str,
+        revision: u64,
+        #[serde(flatten)]
+        inputs: weave::engine::StepInputs,
+    }
+    let inputs = saved
+        .step_inputs()
+        .find(|view| view.step.as_ref() == step)
+        .context(
+            "Unknown step. Use an expanded step ID from weave show, including its round if present",
+        )?;
+    let id = &saved.info.run_id;
+    let revision = saved.info.revision;
+    if json {
+        return write_json(&Inputs {
+            run_id: id,
+            revision,
+            inputs,
+        });
+    }
+    println!("Saved inputs · {id} · r{revision}");
+    println!("{step} · {} · attempt {}", inputs.status, inputs.attempt);
+    for cause in &inputs.blocked_by {
+        println!("Blocked by {cause}");
+    }
+    if inputs.inputs.is_empty() {
+        println!("No named inputs");
+    }
+    for (name, input) in inputs
+        .inputs
+        .iter()
+        .map(|(name, v)| (name.as_str(), v))
+        .chain(inputs.gates.iter().map(|gate| ("Gate", gate)))
+    {
+        print!("{name}");
+        if let Some(ty) = input.format {
+            print!(" ({})", ty.name());
+        }
+        print!(" ← {}", input.origin());
+        if let (Some(status), Some(n)) = (input.source_status, input.source_attempt) {
+            if input.status != status {
+                print!(" · {}", input.status);
+            }
+            print!(" · source {status} · attempt {n}");
+        }
+        if let Some(n) = input.bytes {
+            print!(" · {n} bytes");
+        }
+        println!();
+        if let Some(value) = &input.value {
+            println!("  {value:?}");
+        }
+    }
+    Ok(())
 }
 
 fn inspect(saved: &Saved, json: bool) -> Result<()> {
@@ -492,6 +662,12 @@ fn describe(preview: &Preview, action: &Action) {
         "Working directory: {}",
         printable(&preview.cwd.to_string_lossy())
     );
+    if let Some(origin) = &preview.trigger {
+        println!("{}", origin.label());
+        if let Some(input) = &origin.input {
+            println!("Saved event → {input}. Uses the run snapshot.");
+        }
+    }
     match action {
         Action::Fresh => {
             println!("A new run will start without saved outputs and may repeat effects.")
@@ -514,10 +690,25 @@ fn describe(preview: &Preview, action: &Action) {
         Action::Resume => println!("Resume will start only previously unstarted steps."),
     }
     for (label, steps) in [
-        ("Execute", &preview.execute),
+        (
+            if preview.conditional.is_empty() {
+                "Execute"
+            } else {
+                "May execute"
+            },
+            &preview.execute,
+        ),
+        ("Conditional", &preview.conditional),
         ("Keep", &preview.kept),
         ("Still failed or cancelled", &preview.retained_failures),
-        ("Stop pending", &preview.skipped),
+        (
+            if matches!(action, Action::Rollback) {
+                "Stop pending"
+            } else {
+                "Skipped"
+            },
+            &preview.skipped,
+        ),
         ("Blocked", &preview.blocked),
         ("Uncompensated", &preview.uncompensated),
     ] {

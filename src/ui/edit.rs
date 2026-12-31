@@ -16,9 +16,20 @@ use weave::{
     recovery,
 };
 
+/// Unlike validation errors, this notice expires with the running job.
+#[derive(Debug)]
+pub(super) struct BusyEdit;
+
+impl std::fmt::Display for BusyEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("^C stop · retry Apply")
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Field {
     Setting(Setting),
+    Trigger(triggers::Setting),
     Repeats(loops::Count),
     Instruction,
     Text,
@@ -38,11 +49,20 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self, editor: &Editor) -> &'static str {
         match self {
             Self::Setting(field) => field.title(),
+            Self::Trigger(triggers::Setting::Id(_)) => "Trigger ID",
+            Self::Trigger(triggers::Setting::Cron(_)) => "UTC cron · 5 fields",
             Self::Repeats(_) => "Extra repeats 0–255",
-            Self::Instruction => "Command or prompt",
+            Self::Instruction => match editor
+                .selected()
+                .ok()
+                .and_then(|node| editor.graph().primitive(&node.task))
+            {
+                Some(Primitive::Shell(_)) => "Command",
+                _ => "Prompt",
+            },
             Self::Text => "Literal text · no variables",
             Self::Object => "JSON object",
             Self::FilePath => "File path",
@@ -73,6 +93,10 @@ impl Field {
 pub(super) enum Action {
     Control(Control),
     Loops(loops::Command),
+    Triggers(triggers::Command),
+    Proposals(proposals::Command),
+    Starters,
+    StartWith(starters::Starter),
     Credential(credential::Credential),
     Add,
     Inputs,
@@ -109,6 +133,8 @@ pub(super) enum Action {
     Sidebar,
     Copy,
     Blocks,
+    SavedInputs,
+    InspectInput(usize),
     CopyBlock(String),
     Help(Guide),
     Scroll(isize),
@@ -127,8 +153,14 @@ pub(super) enum Action {
     Run,
     Runs,
     OpenRun(String),
+    Activity,
+    OpenActivity(Box<weave::recovery::TriggerRun>),
+    Causes(String),
+    FailedSteps,
+    InspectCause(String),
     Plan(recovery::Action),
     Confirm,
+    Recheck,
     Unknown,
     ReviewOutcome(String, Check),
     FailurePolicy,
@@ -148,6 +180,10 @@ impl Action {
         Some(match key {
             Key::Char('K') => Credential(credential::Credential::Menu),
             Key::Char('L') => Loops(loops::Command::List),
+            Key::Char('T') => Triggers(triggers::Command::List),
+            Key::Char('A') => Activity,
+            Key::Char('P') => Proposals(proposals::Command::List),
+            Key::Char('S') => Starters,
             Key::Char('b') => File(browser::File::Home),
             Key::Char('a') => Add,
             Key::Char('+' | '=') => Zoom(1),
@@ -170,6 +206,7 @@ impl Action {
             Key::Char('I') => Sidebar,
             Key::Char('c') => Copy,
             Key::Char('o') => Reload,
+            Key::Char('O') => File(browser::File::Compare),
             Key::Char('z') | Key::Ctrl('z') => Undo,
             Key::Char('y') | Key::Ctrl('y') => Redo,
             Key::Char('F') => Focus,
@@ -186,8 +223,31 @@ impl Action {
     }
 }
 
+/// Back is a navigation target, never an action. In particular it must
+/// not depend on which shortcut happens to be the first row of a menu.
+pub(super) enum Parent {
+    Canvas,
+    Inspector,
+    Trigger(usize),
+    TriggerList(usize),
+    Schedule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuKind {
+    Standard,
+    Workflow,
+    Proposals,
+    Triggers,
+    Activity,
+    Confirm,
+}
+
 pub(super) struct Menu {
+    pub parent: Parent,
+    pub kind: MenuKind,
     pub title: String,
+    pub short_title: Option<String>,
     pub items: Vec<(char, String, Action)>,
     pub focus: usize,
     pub instruction: Option<Input>,
@@ -196,12 +256,24 @@ pub(super) struct Menu {
 impl Menu {
     pub(super) fn new(title: impl Into<String>) -> Self {
         Self {
+            parent: Parent::Canvas,
+            kind: MenuKind::Standard,
             title: title.into(),
+            short_title: None,
             items: vec![],
             focus: 0,
             instruction: None,
         }
     }
+    /// The last two entries share the top of the screen. Enter starts on
+    /// the safe first choice. No confirmation is a row in the old menu.
+    pub(super) fn confirm(title: impl Into<String>) -> Self {
+        Self {
+            kind: MenuKind::Confirm,
+            ..Self::new(title)
+        }
+    }
+
     pub(super) fn add(&mut self, key: char, name: impl Into<String>, act: Action) {
         self.items.push((key, name.into(), act));
     }
@@ -213,6 +285,17 @@ impl Menu {
     }
     pub fn key(&mut self, key: Key, page: usize) -> Option<Action> {
         match key {
+            Key::Char('A')
+                if matches!(
+                    self.kind,
+                    MenuKind::Activity | MenuKind::Triggers | MenuKind::Workflow
+                ) =>
+            {
+                return Some(Action::Activity);
+            }
+            Key::Char('P') if matches!(self.kind, MenuKind::Workflow | MenuKind::Proposals) => {
+                return Some(Action::Proposals(proposals::Command::List));
+            }
             Key::Char(c) if c != ' ' && self.items.iter().any(|i| i.0 == c) => {
                 return self.items.iter().find(|i| i.0 == c).map(|i| i.2.clone());
             }
@@ -253,26 +336,42 @@ pub(super) fn unique(base: &str, used: impl Fn(&str) -> bool) -> String {
 }
 
 impl Editor {
-    fn snapshot(&self) -> Snapshot {
+    pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot {
             bytes: self.current.clone(),
             selected: self.selected,
+            prior: self.prior.clone(),
         }
     }
 
-    fn remember(stack: &mut VecDeque<Snapshot>, state: Snapshot) {
+    pub(super) fn remember(stack: &mut VecDeque<Snapshot>, state: Snapshot) {
         stack.push_back(state);
-        while stack.len() > 32
-            || stack.iter().map(|s| s.bytes.len()).sum::<usize>() > 16 * 1024 * 1024
-        {
-            stack.pop_front();
+        // Count each frozen comparison base once, even if many edits on
+        // the same branch share it. Keep the existing total byte limit.
+        let mut seen = BTreeSet::new();
+        let mut size = 0;
+        let mut keep = 0;
+        for snapshot in stack.iter().rev().take(32) {
+            for bytes in std::iter::once(&snapshot.bytes).chain(&snapshot.prior) {
+                if seen.insert(Rc::as_ptr(bytes)) {
+                    size += bytes.len();
+                }
+            }
+            if size > 16 * 1024 * 1024 {
+                break;
+            }
+            keep += 1;
         }
+        stack.drain(..stack.len() - keep);
     }
 
     // A snapshot is only admitted after a successful encoding. A large
     // edit can never trap the user in a draft that cannot be saved or undone.
-    fn swap(&mut self, next: Workflow, snapshot: Snapshot) -> Result<()> {
+    pub(super) fn swap(&mut self, next: Workflow, snapshot: Snapshot) -> Result<()> {
         if !self.graph().same_tasks_and_wiring(&next) {
+            if self.live.running() && matches!(self.mode, Mode::Edit(..)) {
+                return Err(anyhow::Error::msg(BusyEdit));
+            }
             ensure!(
                 !self.live.running(),
                 "Stop the run before editing tasks or wires"
@@ -282,6 +381,7 @@ impl Editor {
         }
         self.doc.workflow = next;
         self.current = snapshot.bytes;
+        self.prior = snapshot.prior;
         self.selected = snapshot
             .selected
             .min(self.graph().nodes.len().saturating_sub(1));
@@ -296,7 +396,14 @@ impl Editor {
         }
         let old = self.snapshot();
         let bytes = Rc::new(encode(&next)?);
-        self.swap(next, Snapshot { bytes, selected })?;
+        self.swap(
+            next,
+            Snapshot {
+                bytes,
+                selected,
+                prior: self.prior.clone(),
+            },
+        )?;
         Self::remember(&mut self.undo, old);
         self.redo.clear();
         Ok(())
@@ -309,13 +416,7 @@ impl Editor {
             self.notice("No more history");
             return Ok(());
         };
-        self.swap(
-            parse(&last.bytes)?,
-            Snapshot {
-                bytes: last.bytes.clone(),
-                selected: last.selected,
-            },
-        )?;
+        self.swap(parse(&last.bytes)?, last.clone())?;
         if undo {
             self.undo.pop_back();
             Self::remember(&mut self.redo, old);
@@ -342,9 +443,17 @@ impl Editor {
                 self.selected_wire = None;
             }
         }
+        if matches!(&self.mode, Mode::Menu(m) if m.kind == MenuKind::Confirm) {
+            // A failed save or switch must leave a usable, disarmed draft.
+            self.escape();
+        }
         match action {
             Control(control) => self.control(control)?,
             Loops(command) => self.loops(command, view)?,
+            Triggers(command) => self.triggers(command)?,
+            Proposals(command) => self.proposals(command)?,
+            Starters => self.starters()?,
+            StartWith(starter) => self.start_with(starter, view)?,
             Credential(op) => self.credential(op)?,
             Menu => self.actions(),
             Add => {
@@ -457,6 +566,13 @@ impl Editor {
                     "Remove the loop first (L)"
                 );
                 let mut next = self.graph().clone();
+                ensure!(
+                    !next
+                        .triggers
+                        .iter()
+                        .any(|t| t.input() == Some(&next.nodes[self.selected].id)),
+                    "T · clear Event input"
+                );
                 let node = next.nodes.remove(self.selected);
                 for edge in std::mem::take(&mut next.edges) {
                     if !edge.touches(&node.id) {
@@ -629,12 +745,18 @@ impl Editor {
             }
             Copy => self.copy(None)?,
             Blocks => self.choose_block()?,
+            SavedInputs => self.choose_inputs()?,
+            InspectInput(i) => self.show_input(i)?,
             CopyBlock(label) => self.copy(Some(&label))?,
             Inspect => {
                 self.selected()?;
+                self.live.unread = false;
                 self.mode = Mode::Inspect;
                 self.scroll = 0;
             }
+            Causes(step) => self.causes(&step, view)?,
+            FailedSteps => self.failed_steps(),
+            InspectCause(step) => self.inspect_cause(step, view)?,
             Help(page) => {
                 self.mode = Mode::Help(page);
                 self.scroll = 0;
@@ -678,7 +800,7 @@ impl Editor {
                 self.escape();
                 self.notice(format!("Valid · {} steps", plan.len()));
             }
-            Run if self.live.running() => self.action(Stop, view)?,
+            Run if self.live.show_result() => self.action(Inspect, view)?,
             Run => {
                 self.live = Live::start(self.doc.path(), self.graph(), self.jobs)?;
                 self.escape();
@@ -687,10 +809,16 @@ impl Editor {
             Runs | AllRuns => self.runs(matches!(action, AllRuns))?,
             RunSource(details) => self.review("Saved workflow", details, None),
             OpenRun(id) => self.open_run(&id)?,
+            Activity => self.activity()?,
+            OpenActivity(row) => self.open_activity(&row)?,
             Plan(op) => self.review_plan(op)?,
-            Confirm => self.confirm()?,
+            Recheck => self.mode = std::mem::take(&mut self.mode).resumed(),
+            Confirm => self.confirm(view)?,
             Unknown => self.unknown_steps(),
-            ReviewOutcome(step, check) => self.review_outcome(step, check),
+            ReviewOutcome(step, check) => {
+                self.live.inspection()?.check()?;
+                self.review_outcome(step, check);
+            }
             FailurePolicy => {
                 let mut next = self.graph().clone();
                 let policy = match next.on_failure {
@@ -706,7 +834,7 @@ impl Editor {
             }
             Stop => {
                 self.live.stop();
-                self.escape();
+                // Stopping the worker must not cancel a pending edit.
                 self.notice("Stopping…");
             }
             ToggleRenderer => {
@@ -721,7 +849,7 @@ impl Editor {
                 self.file_action(browser::File::Switch(browser::Destination::Reload), view)?
             }
             Quit if self.dirty() || self.live.running() => {
-                let mut m = edit::Menu::new(if self.live.running() {
+                let mut m = edit::Menu::confirm(if self.live.running() {
                     "Stop run and quit?"
                 } else {
                     "Save changes?"
@@ -749,7 +877,9 @@ impl Editor {
     fn actions(&mut self) {
         use Action::*;
         let mut m = edit::Menu::new("Workflow");
+        m.kind = MenuKind::Workflow;
         m.add('u', "Runs & recovery", Runs);
+        m.add('T', "Triggers", Triggers(triggers::Command::List));
         m.add('?', "Help · I/O, data & keys", Help(Guide::Wires));
         m.add('B', "Files", File(browser::File::Home));
         if self.selected().is_ok() {
@@ -1534,6 +1664,9 @@ impl Editor {
             return Ok(());
         };
         let value = input.value();
+        if let Trigger(setting) = field {
+            return self.apply_trigger(*setting, value.to_owned());
+        }
         if let Repeats(count) = field {
             let repeats = value
                 .trim()
@@ -1575,8 +1708,8 @@ impl Editor {
                 "undone" if *check != Check::Forward => recovery::Resolution::Undone,
                 _ => anyhow::bail!("Check confirmation"),
             };
-            let saved = recovery::resolve(&self.live.run_id, self.live.revision, step, resolution)?;
-            self.live.load(saved);
+            let saved = self.live.inspection()?.resolve(step, resolution)?;
+            self.live.load(saved)?;
             self.escape();
             self.notice("Resolved · u recover");
             return Ok(());
@@ -1626,6 +1759,11 @@ impl Editor {
                         {
                             *endpoint = format!("{value}.{port}");
                         }
+                    }
+                }
+                for trigger in &mut next.triggers {
+                    if trigger.input() == Some(&node.id) {
+                        trigger.set_input(Some(value.to_owned()));
                     }
                 }
                 node.id = value.into();

@@ -281,7 +281,16 @@ def exercise(binary, root):
                 if success
                 else f"{fail} failed · 1 blocked"
             )
-            if not success:
+            if success:
+                # The same shortcut now follows View. Inspect before asking
+                # for the next run and verify the completed staged input.
+                ui.find("View", last=True)
+                ui.send(b"r")
+                ui.wait_for("Node details")
+                ui.find("diff --git a/staged.txt")
+                ui.send(b"\x1b")
+                ui.find("Run", last=True)
+            else:
                 ui.send(b"n")
                 ui.send(b"\x1b[F")  # End selects Pi.
                 ui.send(b"\r")
@@ -445,6 +454,9 @@ def gestures(binary, root):
         ui.send(b"i")
         ui.wait_for("diagnosis")
         ui.send(b"\x1b")
+        # A node can report a failure before the run has closed its journal.
+        # Require the final summary before requesting a clean exit.
+        ui.wait_for("watch failed · 0 blocked")
     print(
         "PASS hidden controls, swipe cancellation, live status in Find and per-node diagnostics"
     )

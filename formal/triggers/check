@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/triggers/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/triggers/check "$@"
+fi
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Guard.tla Guard.cfg Ledger.tla Ledger.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+traces=$*
+check_model() {
+    model=$1 name=$2 expected=0 message='No error has been found.'
+    if [ "$#" -eq 4 ]; then
+        case "$3" in
+            INVARIANT) expected=12; message="Invariant $4 is violated." ;;
+            PROPERTY) expected=13; message="Action property $4 is violated." ;;
+        esac
+        bug=$name
+        case "$name" in late|hangup) bug=none ;; esac
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "$bug" "$3" "$4" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" "$model" > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'Trigger %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$traces" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$message"
+    fi
+}
+
+check_model Guard Guard
+check_model Ledger Ledger
+python3 -B oracle.py Guard.out Ledger.out
+for control in consent selector; do
+    check_model Guard "$control" INVARIANT Authorized
+done
+for control in workspace source bytes cancel rearm; do
+    check_model Guard "$control" PROPERTY Current
+done
+check_model Guard reread INVARIANT Frozen
+check_model Guard launch INVARIANT Stopped
+check_model Guard late PROPERTY NoLateCommit
+check_model Guard reader PROPERTY Observed
+check_model Guard hangup PROPERTY StillWatching
+for control in race reply forget body snapshot; do
+    check_model Ledger "$control" INVARIANT Unique
+done
+check_model Ledger split INVARIANT Atomic
+check_model Ledger early INVARIANT Frozen
+check_model Ledger busy INVARIANT Serial
+check_model Ledger orphan INVARIANT Serial
+check_model Ledger catchup PROPERTY NoCatchup

@@ -12,14 +12,18 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 ctrlc = { version = "3", features = ["termination"] }
+getrandom = "0.4"
+httparse = "1.10"
 libc = "0.2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "termios"] }
 schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value", "arbitrary_precision", "float_roundtrip"] }
+sha2 = "0.11"
 sirocco = "0.4"
+subtle = "2.6"
 tempfile = "3"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1", features = ["rt", "time", "net"] }

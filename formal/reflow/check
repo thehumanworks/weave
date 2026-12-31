@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/reflow/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/reflow/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Reflow.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_reflow() {
+    name=$1
+    variant=$name
+    prop=Safe
+    case "$name" in
+        Safety) expected=0; marker='No error has been found.' ;;
+        *)
+            if [ "$name" = neighbor ]; then
+                variant=none
+                prop=NoFreshTap
+            fi
+            expected=12
+            marker="Invariant $prop is violated."
+            printf 'CONSTANT Fault = "%s"\nINIT Init\nNEXT Next\nINVARIANT %s\n' \
+                "$variant" "$prop" > "$name.cfg"
+            ;;
+    esac
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Reflow > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    if [ "$expected" = 12 ]; then
+        actual=$(grep -F '/\ violation = ' "$name.log" | tail -n 1)
+        if [ "$actual" != "/\ violation = \"$2\"" ]; then
+            cat "$name.log" >&2
+            echo "Expected $name to report $2" >&2
+            exit 1
+        fi
+    fi
+    printf 'Reflow %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s  %s\n' "$marker" "$2"
+    fi
+}
+
+check_reflow Safety
+python3 -B oracle.py Safety.out
+for fault in flow canvas boardHeld start end; do
+    check_reflow "$fault" repeat/run
+done
+check_reflow save repeat/save
+for fault in held once drag wheel hover up; do
+    check_reflow "$fault" repeat/copy
+done
+for fault in restore capture; do
+    check_reflow "$fault" repeat/apply
+done
+for fault in all column row key paste; do
+    check_reflow "$fault" stranded/-
+done
+check_reflow shortcut shortcut/-
+check_reflow neighbor -
+# Confirm the witness passed through a guarded board before a fresh tap.
+grep -Fq '/\ page = "board"' neighbor.log
+grep -Fq '/\ locked = TRUE' neighbor.log
+grep -Fq '/\ page = "run"' neighbor.log

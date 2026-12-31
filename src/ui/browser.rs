@@ -36,6 +36,8 @@ pub(super) enum Destination {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum File {
     Home,
+    Compare,
+    Combine,
     Browse(PathBuf),
     Recent,
     Forget(PathBuf),
@@ -50,11 +52,8 @@ fn field(kind: PathField) -> Action {
     Action::Field(Field::Workflow(kind))
 }
 
-// Preserve valid Unicode and expose control characters, backslashes and
-// non-UTF8 bytes. Never use a lossy rendering to perform an operation.
 pub(super) fn label(path: &Path) -> String {
-    let quoted = format!("{path:?}");
-    quoted[1..quoted.len() - 1].to_owned()
+    crate::output::label(path.as_os_str())
 }
 
 impl Editor {
@@ -73,6 +72,7 @@ impl Editor {
         if self.doc.is_published() {
             menu.add('m', "Rename", field(PathField::Rename));
             menu.add('d', "Delete", Action::File(File::Delete));
+            menu.add('O', "Compare", Action::File(File::Compare));
         }
         self.menu(menu);
     }
@@ -148,6 +148,11 @@ impl Editor {
         ensure!(!self.live.running(), "Stop the run first");
         match file {
             File::Home => self.files(),
+            File::Compare => {
+                self.notice("");
+                self.compare()?;
+            }
+            File::Combine => self.ask_combine()?,
             File::Browse(dir) => self.browse(&dir)?,
             File::Recent => self.recents()?,
             File::Forget(path) => {
@@ -160,7 +165,7 @@ impl Editor {
                 }
             }
             File::Switch(to) if self.dirty() => {
-                let mut menu = Menu::new("Unsaved edits");
+                let mut menu = Menu::confirm("Unsaved edits");
                 menu.add('b', "Back", Action::Back);
                 menu.add(
                     's',
@@ -180,6 +185,7 @@ impl Editor {
             }
             File::Switch(to) | File::DiscardThen(to) => self.switch(to, view)?,
             File::Delete => {
+                self.require_active_base()?;
                 ensure!(self.doc.is_published(), "Save the file first");
                 let title = if self.dirty() {
                     "Delete + lose edits?"
@@ -242,12 +248,14 @@ impl Editor {
                 }
                 self.doc = copy;
                 self.saved = self.current.clone();
+                self.prior = None;
                 self.live = Live::default();
                 self.escape();
                 self.published("Saved", None, result);
                 Ok(())
             }
             PathField::Rename => {
+                self.require_active_base()?;
                 let old = self.doc.path().to_owned();
                 let result = self.doc.rename_to(&path);
                 if self.doc.path() == old {
@@ -303,6 +311,7 @@ impl Editor {
         };
         next.renderer = self.renderer;
         next.phone = self.phone;
+        next.repeat = self.repeat;
         next.sidebar = self.sidebar;
         next.zoom = self.zoom;
         next.fit(view);
@@ -313,10 +322,12 @@ impl Editor {
 
     pub(super) fn delete_workflow(&mut self) -> Result<()> {
         ensure!(!self.live.running(), "Stop the run first");
+        self.require_active_base()?;
         let path = self.doc.path().to_owned();
         let mut fresh = Self::load(Document::create(&path, Workflow::default()), self.jobs)?;
         fresh.renderer = self.renderer;
         fresh.phone = self.phone;
+        fresh.repeat = self.repeat;
         fresh.sidebar = self.sidebar;
         fresh.zoom = self.zoom;
         let result = self.doc.delete();
@@ -333,10 +344,31 @@ impl Editor {
         Ok(())
     }
 
+    fn require_active_base(&self) -> Result<()> {
+        ensure!(self.prior.is_none(), weave::document::Conflict);
+        Ok(())
+    }
+
     pub(super) fn save_workflow(&mut self) -> Result<()> {
+        self.require_active_base()?;
+        let result = self.doc.save();
+        self.finish_save(result)
+    }
+
+    fn finish_save(&mut self, result: Result<()>) -> Result<()> {
+        // After publication a directory sync error still leaves the new
+        // bytes visible. Advance the comparison base even as we report
+        // the uncertain durability and stop a pending file switch.
+        if result.is_err()
+            && self.current != self.saved
+            && self.doc.original_bytes() == Some(self.current.as_slice())
+        {
+            self.saved = self.current.clone();
+            anyhow::bail!("Saved · sync failed. Save again to confirm durability");
+        }
         // Preserve the publication/flush distinction for I/O errors. The
         // event loop normally shows just the innermost cause.
-        self.doc.save().map_err(|err| {
+        result.map_err(|err| {
             if err.is::<io::Error>() {
                 anyhow::anyhow!("{err:#}")
             } else {
@@ -379,6 +411,58 @@ mod tests {
     }
 
     #[test]
+    fn a_published_save_with_uncertain_durability_advances_both_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        fs::write(
+            &path,
+            weave::document::encode(&Workflow::default()).unwrap(),
+        )
+        .unwrap();
+        let mut editor = Editor::open(&path, 1).unwrap();
+        editor.action(Action::FailurePolicy, phone()).unwrap();
+        // Drive the two boundaries also exercised with injected EIO in
+        // document::sync_errors_preserve_the_revision_visible_to_other_writers.
+        let failure = || Err(io::Error::other("sync failed").into());
+        assert!(editor.finish_save(failure()).is_err());
+        assert!(editor.dirty());
+        editor.doc.save().unwrap();
+        let published = fs::read(&path).unwrap();
+        assert!(editor.finish_save(failure()).is_err());
+        assert_eq!(editor.doc.original_bytes(), Some(published.as_slice()));
+        assert_eq!(editor.saved.as_slice(), published);
+        editor.action(Action::Undo, phone()).unwrap();
+        assert!(editor.dirty());
+        assert_eq!(fs::read(&path).unwrap(), published);
+    }
+
+    #[test]
+    fn undo_across_equal_changes_still_requires_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        fs::write(
+            &path,
+            weave::document::encode(&Workflow::default()).unwrap(),
+        )
+        .unwrap();
+        let mut editor = Editor::open(&path, 1).unwrap();
+        editor.action(Action::FailurePolicy, phone()).unwrap();
+        fs::write(&path, &*editor.current).unwrap();
+        editor.compare().unwrap();
+        editor.ask_combine().unwrap();
+        editor.confirm(phone()).unwrap();
+        assert!(!editor.dirty());
+        editor.action(Action::Undo, phone()).unwrap();
+        assert!(
+            editor.dirty(),
+            "archived draft must not authorize an MCP grant"
+        );
+        assert!(editor.save_workflow().is_err());
+        editor.action(Action::Redo, phone()).unwrap();
+        assert!(!editor.dirty());
+    }
+
+    #[test]
     fn delete_is_a_fresh_decision_after_a_peer_edit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("line\n\x1b.json");
@@ -397,7 +481,7 @@ mod tests {
         assert!(review.body.contains(&label(&path)));
         assert!(!review.body.contains('\x1b'));
         fs::write(&path, "changed").unwrap();
-        assert!(editor.confirm().is_err());
+        assert!(editor.confirm(phone()).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "changed");
         assert!(editor.dirty());
         assert!(!matches!(editor.mode, Mode::Review(_)));

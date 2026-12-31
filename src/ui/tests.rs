@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 use weave::document::parse;
+mod starters;
+mod touch;
 
 fn editor(value: serde_json::Value) -> Editor {
     let graph = parse(&serde_json::to_vec(&value).unwrap()).unwrap();
@@ -157,9 +159,10 @@ fn uncertain_effect_needs_typed_confirmation_even_after_apply() {
     let mut v = screen();
     v.cols = 22;
     v.rows = 9;
-    let apply = (20, 7);
+    let apply = (7, 7);
     e.review_outcome("charge".into(), runs::Check::Forward);
     assert!(matches!(v.button_at(&e, apply), Some(Action::Confirm)));
+    assert!(matches!(v.button_at(&e, (20, 7)), Some(Action::Scroll(_))));
     // Swiping away and back must not accept a proposal.
     e.mouse(Mouse::Down, apply, v).unwrap();
     e.mouse(Mouse::Drag, (0, 0), v).unwrap();
@@ -173,6 +176,55 @@ fn uncertain_effect_needs_typed_confirmation_even_after_apply() {
     assert!(e.action(Action::Apply, v).is_err());
     e.event(Event::Key(Key::Esc), v).unwrap();
     assert!(!e.live.running() && !e.dirty());
+}
+
+#[test]
+fn a_repeated_confirmation_tap_never_saves_or_starts_a_run() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"charge","task":{"kind":"shell","command":"true"}}
+    ],"edges":[]}));
+    for cols in 22..=180 {
+        let mut v = screen();
+        v.cols = cols;
+        for phone in [true, false] {
+            e.phone = phone;
+            for field in [
+                None,
+                Some(Field::Resolve {
+                    step: "charge".into(),
+                    check: runs::Check::Rollback,
+                }),
+                Some(Field::Text),
+                Some(Field::Workflow(browser::PathField::Open)),
+            ] {
+                if let Some(field) = field {
+                    e.mode = Mode::Edit(field, Input::new(String::new()));
+                } else {
+                    e.review_outcome("charge".into(), runs::Check::Forward);
+                }
+                let apply: Vec<_> = (0..i32::from(cols))
+                    .map(|x| (x, v.bar()))
+                    .filter(|&point| {
+                        matches!(
+                            v.button_at(&e, point),
+                            Some(Action::Confirm | Action::Apply)
+                        )
+                    })
+                    .collect();
+                assert!(apply.len() >= 5);
+                e.escape();
+                for point in apply {
+                    assert!(
+                        !matches!(
+                            v.button_at(&e, point),
+                            Some(Action::Save | Action::Run | Action::Stop)
+                        ),
+                        "{cols} {phone} {point:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn instruction(e: &Editor) -> (&str, bool) {
@@ -248,7 +300,8 @@ fn prompt_variables_keep_the_caret_and_only_offer_wired_local_names() {
     assert_eq!(menu.items.len(), 1);
     assert_eq!(menu.items[0].1, "{{local.out}}");
     e.event(Event::Key(Key::Esc), v).unwrap();
-    for point in [(12, 7), (4, 2), (20, 8)] {
+    // Vars, the single wired local variable, then Apply.
+    for point in [(20, 7), (4, 2), (7, 8)] {
         e.mouse(Mouse::Down, point, v).unwrap();
         e.mouse(Mouse::Up, point, v).unwrap();
     }

@@ -1,0 +1,99 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/combine/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/combine/check "$@"
+fi
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Combine.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+verify_failure() {
+    reason=$2
+    if [ "$1" = stall ]; then
+        grep -Fq 'Back to state' "$log" && grep -Eq 'page = "(saving|diverged)"' "$log"
+        return
+    fi
+    observed=$(grep -F '/\ violation = ' "$log" | tail -n 1)
+    [ "$observed" = "/\ violation = \"$reason\"" ] || return 1
+    case "$1" in
+        bytes) grep -Fq 'disk = "D"' "$log" && grep -Fq 'disk = "Dw"' "$log" ;;
+        missing|invalid) grep -Fq "disk = \"$1\"" "$log" ;;
+        draft|path|busy) grep -Fq "context = \"$1\"" "$log" ;;
+        revive) grep -Fq 'spent = TRUE' "$log" ;;
+        staleSave) [ "$(grep -Fc 'page = "saving"' "$log")" -ge 2 ] ;;
+        after) grep -Fq 'expected = "M"' "$log" ;;
+        deep) grep -Fq 'cursor = 1' "$log" ;;
+        branch) grep -Fq 'disk = "L+"' "$log" ;;
+    esac
+}
+
+check_combine() {
+    name=$1
+    log="$name.log"
+    code=0
+    if [ "$name" = Safety ]; then
+        expected=0
+        marker='No error has been found.'
+    elif [ "$name" = stall ]; then
+        expected=13
+        marker='Temporal properties were violated.'
+        sed 's/"none"/"stall"/' Safety.cfg > "$name.cfg"
+    else
+        expected=12
+        marker='Invariant Safe is violated.'
+        sed -e "s/\"none\"/\"$name\"/" -e '/PROPERTY/d' Safety.cfg > "$name.cfg"
+    fi
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Combine > "$log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$log"; then
+        cat "$log" >&2
+        exit 1
+    fi
+    printf 'Combine %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$log"
+    elif ! verify_failure "$@"; then
+        cat "$log" >&2
+        echo "Expected $name to report $2" >&2
+        exit 1
+    elif [ "$mode" = --traces ]; then
+        cat "$log"
+    else
+        printf 'Expected counterexample found. %s\n' "$2"
+    fi
+}
+
+check_combine Safety
+python3 -B oracle.py Safety.out
+for fault in bytes missing invalid path draft busy; do
+    check_combine "$fault" unreviewed/y/apply
+done
+check_combine conflict conflict/m/arm
+check_combine early stale/m/arm
+check_combine revive revived/y/apply
+check_combine applyWrite premature/y/apply
+check_combine applyLoss loss/encodeFail/reject
+check_combine undoLoss history/y/apply
+check_combine staleSave stale/commit/publish
+check_combine writeLoss loss/fail/refuse
+check_combine flush published/sync/publish
+check_combine staleGraph dirty/q/quit
+check_combine cleanArchive archive/q/quit
+for fault in undo deep branch after; do
+    check_combine "$fault" lost/commit/publish
+done
+check_combine blocked blocked/save/refuse
+check_combine delete archived/delete/delete
+check_combine rename archived/rename/rename
+check_combine lostBase ancestor/y/apply
+check_combine stall "writer never settles"

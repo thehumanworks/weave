@@ -46,17 +46,12 @@ impl<'a> Graph<'a> {
         };
         for n in nodes {
             identifier(&n.id)?;
-            ensure!(n.id != "input", "the node name 'input' is reserved");
+            ensure!(n.id != "input", Issue::ReservedInput);
             ensure!(
                 graph.nodes.insert(&n.id, n).is_none(),
-                "duplicate node {}",
-                n.id
+                Issue::Duplicate(n.id.clone())
             );
-            ensure!(
-                n.max_steps != Some(0),
-                "{} max_steps must be positive",
-                n.id
-            );
+            ensure!(n.max_steps != Some(0), Issue::InvalidLimit(n.id.clone()));
             if let Some(pos) = n.position {
                 ensure!(
                     [pos.x, pos.y]
@@ -68,7 +63,7 @@ impl<'a> Graph<'a> {
             }
             let ports = workflow
                 .inputs(&n.task)
-                .with_context(|| format!("{} uses an unknown definition", n.id))?;
+                .with_context(|| Issue::UnknownDefinition(n.id.clone()))?;
             check_ports(ports)?;
             graph.incoming.insert(&n.id, BTreeMap::new());
         }
@@ -77,11 +72,10 @@ impl<'a> Graph<'a> {
             let target = graph
                 .nodes
                 .get(dest)
-                .with_context(|| format!("unknown destination {}", edge.to))?;
+                .with_context(|| Issue::UnknownDestination(edge.to.clone()))?;
             ensure!(
                 workflow.inputs(&target.task).unwrap().contains_key(port),
-                "unknown input {}",
-                edge.to
+                Issue::UnknownInput(edge.to.clone())
             );
             let (src, output) = endpoint(&edge.from)?;
             if src == "input" {
@@ -91,13 +85,13 @@ impl<'a> Graph<'a> {
                     edge.from
                 );
             } else {
+                let source = graph
+                    .nodes
+                    .get(src)
+                    .with_context(|| Issue::UnknownSource(edge.from.clone()))?;
                 ensure!(
-                    graph
-                        .nodes
-                        .get(src)
-                        .is_some_and(|n| workflow.output_names(&n.task).contains(&output)),
-                    "unknown output {}",
-                    edge.from
+                    workflow.output_names(&source.task).contains(&output),
+                    Issue::UnknownOutput(edge.from.clone())
                 );
             }
             let existing = if port == "again"
@@ -117,9 +111,13 @@ impl<'a> Graph<'a> {
                 );
                 ensure!(
                     *format == decision.format(),
-                    "incompatible feedback {} → {}",
-                    edge.from,
-                    edge.to
+                    Issue::Incompatible {
+                        source: edge.from.clone(),
+                        actual: decision.format(),
+                        target: edge.to.clone(),
+                        expected: *format,
+                        feedback: true
+                    }
                 );
                 graph.feedback.insert(dest, (src, output))
             } else {
@@ -129,7 +127,7 @@ impl<'a> Graph<'a> {
                     .unwrap()
                     .insert(port, (src, output))
             };
-            ensure!(existing.is_none(), "multiple sources for {}", edge.to);
+            ensure!(existing.is_none(), Issue::MultipleSources(edge.to.clone()));
         }
         Ok(graph)
     }
@@ -186,8 +184,13 @@ impl<'a> Graph<'a> {
             let want = ports[port];
             ensure!(
                 source.ty == want,
-                "incompatible {src}.{out} ({:?}) → {id}.{port} ({want:?})",
-                source.ty
+                Issue::Incompatible {
+                    source: format!("{src}.{out}"),
+                    actual: source.ty,
+                    target: format!("{id}.{port}"),
+                    expected: want,
+                    feedback: false,
+                }
             );
             bindings.insert(port.into(), source);
         }
@@ -204,10 +207,27 @@ impl<'a> Graph<'a> {
                     .values()
                     .all(|(src, _)| !remaining.contains(src))
             }) else {
-                bail!(
-                    "dependency cycle involving {}",
-                    remaining.into_iter().collect::<Vec<_>>().join(", ")
-                );
+                // Blocked sinks also remain. Follow prerequisites until the
+                // first repeated name to identify a cycle, excluding its tail.
+                let mut current = *remaining.first().unwrap();
+                let mut path = Vec::new();
+                loop {
+                    if let Some(start) = path.iter().position(|&n| n == current) {
+                        bail!(Issue::Cycle(
+                            path[start..]
+                                .iter()
+                                .rev()
+                                .map(|&n: &&str| n.to_owned())
+                                .collect()
+                        ));
+                    }
+                    path.push(current);
+                    current = self.incoming[current]
+                        .values()
+                        .find(|(src, _)| remaining.contains(src))
+                        .unwrap()
+                        .0;
+                }
             };
             remaining.remove(id);
             order.push(id);
@@ -400,8 +420,13 @@ impl Region<'_> {
                 if let Some((port, ty)) = feedback {
                     ensure!(
                         end.ty == ty,
-                        "incompatible feedback {id}.out → {}.{port}",
-                        self.header
+                        Issue::Incompatible {
+                            source: format!("{id}.out"),
+                            actual: end.ty,
+                            target: format!("{}.{port}", self.header),
+                            expected: ty,
+                            feedback: true
+                        }
                     );
                 }
                 for step in &mut steps[first..] {
@@ -498,7 +523,7 @@ impl Compiler<'_> {
                             node.max_steps,
                         ),
                     }
-                    .with_context(|| format!("node {path}"))?;
+                    .with_context(|| NodeSite(path.clone()))?;
                     if let Some(region) = region {
                         let start = name == region.header;
                         let end = name == id;

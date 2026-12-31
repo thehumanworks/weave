@@ -457,14 +457,18 @@ mod tests {
             }
         };
         tap(&mut e, 21, 18); // Menu
-        tap(&mut e, 8, 12); // Loops
+        let Mode::Menu(m) = &e.mode else { panic!() };
+        // Runs and Triggers lead the menu. Loops still fits on page one.
+        assert_eq!(m.items[6].1, "Loops");
+        assert!(view().page() > 6);
+        tap(&mut e, 8, 14); // Loops
         tap(&mut e, 8, 2); // New loop
         tap(&mut e, 8, 2); // Start
         let Mode::Menu(m) = &e.mode else { panic!() };
         assert_eq!(m.items.len(), 1);
         tap(&mut e, 8, 2); // End
         e.event(Event::Paste("3".into()), view()).unwrap();
-        tap(&mut e, 32, 18); // Apply
+        tap(&mut e, 13, 18); // Apply
         let Mode::Menu(m) = &e.mode else { panic!() };
         assert_eq!(m.items.len(), 3);
         assert_eq!(m.items[2].1, "Use start.free");

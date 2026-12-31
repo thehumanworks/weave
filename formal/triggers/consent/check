@@ -1,0 +1,76 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/triggers/consent/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../../..
+    exec nix develop -c ./formal/triggers/consent/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Consent.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_consent() {
+    name=$1 expected=0 marker='No error has been found.'
+    if [ "$#" -ge 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; marker="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; marker="Action property $3 is violated." ;;
+        esac
+        printf 'CONSTANT Fault = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "${4:-$name}" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Consent > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    case "$name" in
+        answered) phase=bearer ;;
+        token) phase=bind ;;
+        bound) phase=pin ;;
+        pinned|journal) phase=ready ;;
+        restore) phase=review ;;
+        generation) phase=refused ;;
+        late) phase=bound ;;
+        *) phase="" ;;
+    esac
+    if [ -n "$phase" ] && [ "$(grep -F '/\ phase = ' "$name.log" | tail -n 1)" != "/\ phase = \"$phase\"" ]; then
+        cat "$name.log" >&2
+        echo "Expected a final $phase phase for $name" >&2
+        exit 1
+    fi
+    printf 'Trigger confirmation %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$marker"
+    fi
+}
+
+check_consent Safety
+python3 -B oracle.py Safety.out
+for fault in early reuse old pipe blank wrong short extra eof; do
+    check_consent "$fault" INVARIANT OwnSession
+done
+for fault in detached background raw expired stop; do
+    check_consent "$fault" PROPERTY SafeTerminal
+done
+for fault in answered token bound pinned bytes source cwd workspace state trigger bounds journal; do
+    check_consent "$fault" PROPERTY Current
+done
+check_consent restore PROPERTY Closed
+check_consent generation PROPERTY Exact
+check_consent substitute INVARIANT Frozen
+check_consent late PROPERTY NoLateEdit none

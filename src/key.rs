@@ -127,6 +127,7 @@ fn prompt() -> Result<ApiKey> {
         );
         match terminal.read(Duration::from_millis(100))? {
             Some(Event::Paste(text)) => entry.paste(text)?,
+            Some(Event::PasteTooLarge) => bail!("Paste over 4 MiB · cancelled"),
             Some(Event::Key(Key::Enter)) => return entry.take(),
             Some(Event::Key(Key::Esc | Key::Ctrl('c' | 'd'))) => bail!("cancelled"),
             Some(Event::Key(k)) => entry.edit(k)?,

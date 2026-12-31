@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/keys/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/keys/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Keys.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_keys() {
+    name=$1
+    case "$name" in
+        Safety) expected=0; marker='No error has been found.' ;;
+        deliberate)
+            expected=13; marker='Action property NeverAfterReview is violated.'
+            printf 'CONSTANT Fault = "none"\nINIT Init\nNEXT Next\nPROPERTY NeverAfterReview\n' > "$name.cfg"
+            ;;
+        *)
+            expected=12; marker='Invariant Safe is violated.'
+            printf 'CONSTANT Fault = "%s"\nINIT Init\nNEXT Next\nINVARIANT Safe\n' "$name" > "$name.cfg"
+            ;;
+    esac
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Keys > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    if [ "$expected" = 12 ]; then
+        actual=$(grep -F '/\ violation = ' "$name.log" | tail -n 1)
+        if [ "$actual" != "/\ violation = \"$2\"" ]; then
+            cat "$name.log" >&2
+            echo "Expected $name to violate $2" >&2
+            exit 1
+        fi
+    elif [ "$expected" = 13 ]; then
+        grep -Fq '/\ page = "inspect"' "$name.log" && grep -Fq '/\ launches = 2' "$name.log" || {
+            cat "$name.log" >&2
+            exit 1
+        }
+    fi
+    printf 'Keys %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "${2:-$marker}"
+    fi
+}
+
+check_keys Safety
+python3 -B oracle.py Safety.out
+check_keys toggle toggle/r/stop
+for fault in again bounce resize geometry; do
+    check_keys "$fault" repeat/r/launch
+done
+check_keys early view/join/join
+check_keys missed view/join/join
+check_keys suppress view/r/-
+check_keys locked locked/r/-
+check_keys escape field/ctrl/stop
+check_keys late field/ctrl/back
+check_keys cursor field/hide/resize
+check_keys text field/join/join
+check_keys quit quit/ctrl/quit
+check_keys hidden quit/q/quit
+check_keys apply commit/apply/commit
+check_keys deferred commit/join/commit
+check_keys publish save/ctrl/save
+check_keys ignored miss/ctrl/-
+check_keys deliberate

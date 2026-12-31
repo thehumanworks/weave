@@ -13,6 +13,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+mod inputs;
+pub use inputs::{BoundInput, StepInputs};
+
 use crate::{
     adapter,
     decision::{self, Trace},
@@ -140,7 +143,7 @@ enum Source {
     Initial(&'static str),
     Active(usize),
     Inactive,
-    Waiting { conditional: bool },
+    Waiting { index: usize, conditional: bool },
     Failed(usize),
 }
 
@@ -172,15 +175,23 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn resolve(&self, binding: &Binding) -> Source {
+        Self::resolved(self.plan, binding, |i| &self.records[i])
+    }
+
     // An exit binding has one candidate per possible round. Earlier choices
     // either take the exit, take feedback, or disable all remaining rounds.
-    fn resolve(&self, binding: &Binding) -> Source {
+    fn resolved<'r>(
+        plan: &Plan,
+        binding: &Binding,
+        record_at: impl Fn(usize) -> &'r Record,
+    ) -> Source {
         if let Binding::Initial(value) = binding {
             return Source::Initial(value);
         }
         for candidate in binding.candidates() {
             let i = candidate.index;
-            let record = &self.records[i];
+            let record = record_at(i);
             match &record.state {
                 State::Skipped { .. } => continue,
                 State::Succeeded { .. } => {
@@ -195,8 +206,11 @@ impl<'a> Run<'a> {
                 }
                 State::Pending | State::Running | State::Unknown => {
                     let conditional = candidate.arm.is_some()
-                        || (matches!(record.state, State::Pending) && self.plan.steps[i].may_skip);
-                    return Source::Waiting { conditional };
+                        || (matches!(record.state, State::Pending) && plan.steps[i].may_skip);
+                    return Source::Waiting {
+                        index: i,
+                        conditional,
+                    };
                 }
                 _ => return Source::Failed(i),
             }
@@ -247,7 +261,7 @@ impl<'a> Run<'a> {
                 Source::Failed(p) => {
                     failed.get_or_insert(p);
                 }
-                Source::Waiting { conditional } => {
+                Source::Waiting { conditional, .. } => {
                     wait = true;
                     guard |= conditional && required;
                 }
@@ -639,6 +653,77 @@ impl<'a> Run<'a> {
                 publish("finish", &changed, &self.records)?;
             }
         })
+    }
+}
+
+impl Report {
+    // A blocked message captures the first observed failure. More parents
+    // can fail later. Include package gates and round control dependencies
+    // as in readiness, without treating an inactive (skipped) arm as failed.
+    pub(crate) fn blocked_by<'a>(
+        &'a self,
+        plan: &'a Plan,
+        step: &'a crate::plan::Step,
+    ) -> impl Iterator<Item = usize> + 'a {
+        step.dependencies.iter().copied().filter(|&i| {
+            matches!(
+                self.nodes[&plan.steps[i].id].state,
+                State::Failed { .. }
+                    | State::Limited { .. }
+                    | State::Blocked { .. }
+                    | State::Cancelled
+            )
+        })
+    }
+
+    /// Use the scheduler's binding resolver against the evidence in a saved
+    /// report. Never copy an output, prompt, reason string or process log.
+    pub(crate) fn describe_steps(
+        &self,
+        plan: &Plan,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let mut views = plan.describe_steps(offset, limit);
+        let record = |i: usize| &self.nodes[&plan.steps[i].id];
+        for (step, view) in plan.steps.iter().skip(offset).zip(&mut views) {
+            let rec = &self.nodes[&step.id];
+            view["status"] = json!(rec.state.label());
+            view["attempt"] = json!(rec.attempt);
+            view["elapsed_ms"] = json!(rec.elapsed_ms);
+            if let Some(trace) = &rec.decision {
+                view["selected"] = json!(trace.selected);
+                view["scores"] = json!(trace.scores);
+            }
+            let resolve = |binding: &Binding| match Run::resolved(plan, binding, record) {
+                Source::Initial(_) => json!({"status":"initial"}),
+                Source::Active(i) => json!({"status":"available","source":plan.steps[i].id}),
+                Source::Inactive => json!({"status":"inactive"}),
+                Source::Waiting { .. } => json!({"status":"waiting"}),
+                Source::Failed(i) => {
+                    json!({"status":record(i).state.label(),"source":plan.steps[i].id})
+                }
+            };
+            view["input_status"] = json!(
+                step.inputs
+                    .iter()
+                    .map(|(key, binding)| (key, resolve(binding)))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            view["gate_status"] = json!(step.gates.iter().map(resolve).collect::<Vec<_>>());
+            if matches!(rec.state, State::Blocked { .. }) {
+                view["blocked_by"] = json!(
+                    self.blocked_by(plan, step)
+                        .map(|i| &plan.steps[i].id)
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(undo) = self.rollback.get(&step.id) {
+                view["rollback"] = json!({"status":undo.state.label(),"attempt":undo.attempt,"elapsed_ms":undo.elapsed_ms});
+            }
+        }
+        views
     }
 }
 

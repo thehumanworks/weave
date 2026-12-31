@@ -13,6 +13,35 @@ weave validate examples/local.json
 weave run examples/local.json --json
 ```
 
+## Start with an example
+
+Open a new path with `weave edit report.json`. Add `--mobile` for Flow. On a blank board tap **Starters** or press **S**.
+
+| Choose | What you get | What Run does |
+|---|---|---|
+| **1 Event report** | [JSON input and output](../examples/triggers.json) with a weekday schedule and an inbox webhook | Copies a sample containing ticket 42 offline. Starting a listener is separate. |
+| **2 Agent review** | [Parallel Claude and Codex reviews with a Pi synthesis](../examples/review.json) | Reads the staged diff and sends it to agents. Check the commands, staged content and provider costs first. |
+
+Choosing an example changes the draft in one undoable step. Press **z** to undo or **s** to save. Starters stays hidden when a file already has cards, reusable definitions, triggers or other workflow settings.
+
+**Run** uses the draft. **r** follows **Run** and **View**. Press it once to start. Press it again during a run or before reviewing the result to open Inspect. Repeats inside Inspect do nothing. Read the result, then go **Back** to run again. Editing the tasks or connections also prepares a new run.
+
+To interrupt, tap **Stop** at the top or press **Ctrl+C**. In an open field this keeps your text and cursor. Once Stop disappears, press **Enter** or **Apply** to retry a pending edit. In **Input variables** the upper left **Back** button returns to the field. **Esc** in the field discards its pending text. An idle **Ctrl+C** leaves the editor open. Use **q** on the board to quit.
+
+When you quit, open or reload with unsaved edits, **Save** and **Discard** appear at the top. Check the filename and the next action. The default is **Back**. Press **Esc** to return to the draft. After a conflicting save, use **Menu → Save a copy** to rescue your changes.
+
+Opening a phone keyboard can move a button under your finger. If the terminal changes size during a decision, tap **Review again** or press **a** to restore the same question. Read it before confirming. **Back** cancels. If you see **tap nearby**, tap a different part of the same button or use its key. Weave ignores repeats at the last press and release positions after it sees a resize.
+
+Pasting during a held press cancels the press. Bracketed pastes over 4 MiB are discarded in full. When switching files, repeating the **s** or **d** that saved or discarded the old draft has no effect on the new document until you use another key, paste or tap.
+
+## Schedule a workflow or receive an event
+
+Press **T** or tap **Menu → Triggers** in Flow or Canvas. Add a UTC schedule or a local webhook. Pick a JSON input by card number and name. Select **Review** to see the next dates or route. **c** or **Copy** copies the terminal preview command. Use **Back** to return to the board and **Save**. In your shell, run the copied command to check the saved file. Add `--confirm` for a [foreground session](triggers.md#arm-a-schedule). Webhooks also need a private bearer on piped input.
+
+Press **A** on the board or tap **Menu → Triggers → Activity** to [find a blocking run](triggers.md#find-a-blocking-run). **Enter** opens the first run’s actions after checking that it still matches. Press **A** again or tap **Refresh** to update the list. Check the listener’s terminal to see whether it is armed.
+
+**Run** uses the current draft sample. **u → Inspect results** on a delivered run shows the saved event. On its event card **c** copies the result and **C → Manual sample** copies the draft value. **Fresh run** repeats the saved event, including its effects. [Try one local delivery](triggers.md).
+
 ## Repeat a chain of tasks
 
 Run the [local repeat](../examples/repeat.json). It runs two shell cards three times and prints three `DRAFT` lines. After the first pass, each pass receives the previous one's result.
@@ -44,7 +73,21 @@ It publishes `{"draft":3,"approved":true}`. Press **r**, select **decide** and p
 
 Use **Menu → Files** or **b**. Choose **New**, clear the suggested name and enter a name or path. **Open** browses directories or accepts a path with **p**. **Recent** lists up to 32 paths. Relative paths start where you launched Weave. The parent directory must exist. Browsing leaves the working directory unchanged.
 
-**Rename** moves the saved file and keeps unsaved edits in your editor. **Duplicate** copies the current draft to an unused name. **Delete** asks for confirmation and removes the file. **u a** lists all runs, including history under an old name. An external edit prevents a stale save, rename or deletion. Save the draft elsewhere with **Space c**. [File operation guarantees](browser.md)
+**Rename** moves the saved file and keeps unsaved edits in your editor. **Duplicate** copies the current draft to an unused name. **Delete** asks for confirmation and removes the file. **u a** lists all runs, including history under an old name. An external edit prevents a stale save, rename or deletion. Keep a copy with **Space c**. [File operation guarantees](browser.md)
+
+## Compare a draft with disk
+
+Suppose you added an hourly schedule on the phone while a client saved two more reviewers. A save conflict keeps your schedule in memory. Tap **O compare** in the warning, press capital **O**, or choose **Menu → Files → Compare**. You can also compare before trying to save.
+
+1. Check the counts for **Draft** and **Disk** against the version you opened or last saved. Scroll through the changes. **−** marks the old value and **+** the new one. Review prompts, commands, trigger inputs and named wires. A file can change for reasons unrelated to an approved proposal.
+2. If the changes fit together, choose **Combine** (**m**), review the result and select **Apply** (**y**). Weave checks the file again at both steps. This changes your draft in memory. It leaves the other writer’s file in place.
+3. Check the combined board. **s** saves if the file still matches the reviewed bytes. **z** undoes the combination. After undo, compare again or use **y** to redo before saving to that path. **Back** leaves an open review without applying it.
+
+On a clean board, use lowercase **o** to reload after reviewing. If both sides changed the same card differently or two explicit positions collide, Weave leaves out **Combine**. Use **Files → Duplicate** to keep your draft separately. This also works when the comparison exceeds 512 KiB or the file on disk cannot open. [Which edits combine](browser.md#combining-drafts)
+
+If another writer created the file before your first save, the hint reads **Name taken · b c copy**. Tap it or press **b c** and choose a different name. There is no shared version to combine yet.
+
+In an exact review, **␠** marks a space that would otherwise disappear at the edge of a line. Invisible characters appear as JSON escapes such as `\u00ad`. A literal **␠** in the value appears as `\u2420`. Saving keeps the original characters.
 
 ## Zoom and mobile view
 
@@ -67,6 +110,15 @@ The **a** key and **Add** button still add a node.
 
 ## From a phone to an agent and back
 
+Have your assistant launch [`weave mcp`](mcp.md#connect-a-client) in your sketch directory. It can [create a new workflow](mcp.md#create-and-run-a-workflow) or propose changes to a saved sketch by name. For access to just one sketch, use [`weave mcp --file phone.json`](mcp.md#propose-an-edit-to-one-file). To review a proposed edit on a phone or desktop, follow these steps.
+
+1. Open the saved file from its own directory with the same private state as the server. Press **P** or choose **Menu → Proposals**. The Proposals button sits in the top right of the workflow menu, even at 22×9. Press **P** again to refresh.
+2. Match the action and the start of the proposal ID. Open the row and scroll through the complete change, including the full ID and workspace. Check the saved file and any commands. **Esc** or **Back** leaves the decision pending.
+3. To grant one use choose **Allow → Grant** or press **a** then **y**. **Revoke** (**x**, **y**) discards an unused ticket. Revocation cannot stop work already started. For a separate terminal use `weave approve ID` to review.
+4. The client must still apply the edit. Once saved, [compare with **O**](#compare-a-draft-with-disk) or reload a clean board with **o**. If the saved file changed during review, ask for a fresh proposal on those bytes.
+
+For an existing run, [grant scoped history](mcp.md#recover-a-saved-run) to let the assistant trace a blocked input. Compare its saved run ID and revision with the recovery view here. Preview the retained and affected steps before retrying. Only a separately approved execution can start work through MCP.
+
 1. Open a terminal on the development machine, for example over SSH from a phone. Run `weave edit review.json` in the target Git checkout. A new path starts an empty workflow.
 2. Tap **Add → Staged diff**, then tap the canvas. Repeat with **Add → Claude**. Tap the diff's **out**, then Claude's **+ in**. Tap **Save**. If the destination is off screen, tap **Targets** after tapping **out**. Or select the source with **Find** and tap **Wire**. You can also drag an item out of **Add** or drag between ports.
 3. Give a coding agent the saved file and the instruction below. The checked-in [phone sketch](../examples/phone.json) and [agent edit](../examples/review.json) are the actual before and after files from the acceptance run.
@@ -86,7 +138,15 @@ The **a** key and **Add** button still add a node.
 
 ## Retry just the failed work
 
-If Codex fails, select **codex** and open **Menu → Runs & recovery** (**u**). Choose the failed run, then **Retry selected**. Review the commands and tap **Apply**. Weave uses the original diff and the successful Claude review, even if you have staged new changes. Pi runs once both reviews have succeeded. Press **r** on the canvas for a fresh run with today’s index.
+If Pi is blocked, inspect its card. To inspect an earlier run, open **Menu → Runs & recovery** (**u**), choose that run and select **Inspect results**.
+
+1. Tap **Cause** (**f**) to see the failed prerequisite. When several inputs failed, choose one. For a loop or package, check the exact step and round.
+2. Tap **Retry** (**s**) to preview that step and its dependents. Check that Codex and Pi will run and that Weave will keep the original diff and the Claude review. Scroll down to read the commands. Retrying can repeat external effects.
+3. Tap **Apply** (**y**) to proceed or **Back** (**Esc**) to inspect again. If the run changed, open **u** from the canvas and choose it again. Weave refuses an outdated preview.
+
+If several steps in one package can be retried, **Steps** (**s**) lets you inspect one first. **May run** includes later rounds or branches that a decision can still skip. **Skipped** records branches already excluded.
+
+You can also select **codex** first and choose **Retry selected** in the run menu. Pi runs once both reviews have succeeded. Press **r** on the canvas for a fresh run with today’s index.
 
 Try the same recovery locally. [This shell workflow](../examples/recovery.json) deliberately fails the first review and prints messages to simulate each action. No accounts are needed. Replace `ID` with the run ID Weave prints.
 
@@ -186,14 +246,18 @@ the project root. [Read the file and media contract](workflows.md#text-json-and-
 | Edit text | **Ctrl+U** clears, **Ctrl+N** inserts a line, **Enter** applies, **Esc** cancels. Multiline paste works in fields. |
 | Reuse | **e p** saves a primitive preset. **g** packages a subgraph. Both appear under **a**. |
 | Undo or redo | **z** or **y** |
-| Validate, run or stop | **v**, **r**. The editor runs its current draft, including unsaved edits. |
+| Validate, run or view, stop | **v** validates. **r** runs the draft or opens View. **Ctrl+C** stops work. |
 | Inspect output, errors and logs | **Enter** or **i**, **Tab** to switch nodes, arrows or Page Up/Down to scroll |
+| Trace a blocked step and preview a retry | In Inspect, **f** follows the cause, **s** previews an eligible retry. Only **y** or **Apply** starts it. |
 | Hide or show the Inspect sidebar | **I** (Shift+i) or tap **Hide I** / **Inspect I**. |
 | Copy | **c** or **Copy** copies the selected result, or the literal, prompt or command before a run. In a field, use **Ctrl+O** or **Copy** for the draft text. |
 | Choose a block to copy | In full-screen Inspect, press **C** or tap **Blocks** (**More** on narrow screens). Pick a command, prompt, input, output, error or diagnostic. |
+| Read a saved input | In Inspect press **b**, or tap **Blocks → Saved inputs**. Choose a port or package gate. Scroll for the source attempt and run revision. **Copy** uses the exact text, including tabs and final line breaks. |
+| Check trigger activity | **A** opens or refreshes Activity. Tap a row or press **Enter** for run actions. |
 | Recover a saved run | **u**, choose a run, **s** retry selected, **t** retry failures, **m** resume, **f** fresh, **b** rollback, **x** resolve, **y** apply |
 | Configure rollback | **e b** edits a primitive’s command. **Space b** toggles automatic rollback on failure. |
 | Save or reload | **s** or **o** |
+| Compare draft with disk | **O** or tap the save conflict hint |
 | Switch between graphics and text on a compatible terminal | **t** or tap **KITTY** / **TEXT** in the header |
 | All actions, help, back, quit | **Space**, **?** for I/O or **H** for Flow, **Esc**, **q** |
 
@@ -213,6 +277,9 @@ Weave probes for the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/g
 - [Template invariants](templates.md) · [Media design](data-nodes.md)
 - [Original design invariants](invariants.md) · [TLA+ models and counterexamples](../formal/README.md)
 - [Replay the recorded Claude, Codex and Pi interactions offline](../tests/recordings/README.md)
+- [Verify the MCP handoff, mobile reviews and trigger failures](verification-handoff.md)
 - [0.4 verification, measurements and limits](verification-0.4.md) · [Earlier results](verification.md)
+
+To exercise a built binary, use `nix develop -c ./scripts/check-binary ./result/bin/weave`. It checks the schema, offline examples, real pipes, PTYs and a local archive round trip. The full gate also builds a separate fixture transport for offline provider replays.
 
 Run `nix develop -c ./scripts/check` for formatting, Clippy, Rust tests, schema checks, real subprocesses, PTY acceptance, graphics decoding and TLC. Replays run offline. The [installed provider checks](../tests/recordings/structured/README.md) use locally served replies. [Live captures](../tests/recordings/live-structured/README.md) are opt-in.

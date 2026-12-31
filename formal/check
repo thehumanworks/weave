@@ -16,6 +16,10 @@ fi
 export LC_ALL=C
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# TLC 1.7.4 extracts standard modules like TLC.tla to fixed file names
+# under java.io.tmpdir. Concurrent checks must not truncate each other's
+# libraries, even on systems where Java ignores the shell's TMPDIR.
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(cd "$work" && pwd -P)\""
 cp Diamond.tla ./*.cfg "$work/"
 (
     cd "$work"
@@ -65,3 +69,23 @@ if [ "$*" = --update ]; then ./ownership/check; else ./ownership/check "$@"; fi
 ./browser/check "$@"
 ./region/check "$@"
 ./repeat/check "$@"
+
+./mcp/check "$@"
+./mcp/lifecycle/check "$@"
+./mcp/review/check "$@"
+./review/check "$@"
+./triggers/check "$@"
+./triggers/check-clock "$@"
+./triggers/check-repair "$@"
+./triggers/coauthor/check "$@"
+./triggers/consent/check "$@"
+./triggers/activity/check "$@"
+./triggers/feedback/check "$@"
+
+./touch/check "$@"
+
+./resize/check "$@"
+./reflow/check "$@"
+./decisions/check "$@"
+./keys/check "$@"
+./combine/check "$@"

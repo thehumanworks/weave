@@ -1,0 +1,76 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/triggers/activity/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../../..
+    exec nix develop -c ./formal/triggers/activity/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Activity.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_activity() {
+    name=$1 expected=0 marker='No error has been found.'
+    if [ "$#" -ge 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; marker="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; marker="Action property $3 is violated." ;;
+        esac
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "${4:-$name}" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Activity > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    case "${3:-}" in
+        Scoped|Occupied) phase=scan ;;
+        Owner|Inert|Unknown|AlwaysFresh) phase=view ;;
+        Selected) phase=opened ;;
+        Available) phase=refresh ;;
+        *) phase="" ;;
+    esac
+    if [ -n "$phase" ] && [ "$(grep -F '/\ phase = ' "$name.log" | tail -n 1)" != "/\ phase = \"$phase\"" ]; then
+        cat "$name.log" >&2
+        echo "Expected a final $phase phase for $name" >&2
+        exit 1
+    fi
+    printf 'Trigger activity %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$marker"
+    fi
+}
+
+check_activity Safety
+python3 -B oracle.py Safety.out
+for bug in source cwd identity manual receipt; do
+    check_activity "$bug" PROPERTY Scoped
+done
+for bug in slice route rollback stored; do
+    check_activity "$bug" PROPERTY Occupied
+done
+for bug in lock blind split; do
+    check_activity "$bug" PROPERTY Owner
+done
+check_activity write PROPERTY Inert
+check_activity armed INVARIANT Unknown
+for bug in position prefix gone revision abandoned workspace; do
+    check_activity "$bug" INVARIANT Selected
+done
+check_activity evict PROPERTY Available
+check_activity stale INVARIANT AlwaysFresh none

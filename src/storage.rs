@@ -350,7 +350,7 @@ impl Store {
     }
 }
 
-fn private_dir(path: &Path) -> Result<File> {
+pub(crate) fn private_dir(path: &Path) -> Result<File> {
     let dir = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

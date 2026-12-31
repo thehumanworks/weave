@@ -15,11 +15,35 @@ pub struct Size {
     pub pixel_height: u16,
 }
 
+impl Size {
+    /// Query stdout without entering raw mode or switching screens.
+    pub fn stdout() -> io::Result<Size> {
+        // SAFETY: TIOCGWINSZ writes a winsize into the supplied pointer.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            check(libc::ioctl(
+                libc::STDOUT_FILENO,
+                libc::TIOCGWINSZ,
+                &mut size,
+            ))?;
+            size
+        };
+        Ok(Size {
+            cols: size.ws_col,
+            rows: size.ws_row,
+            pixel_width: size.ws_xpixel,
+            pixel_height: size.ws_ypixel,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Key(Key),
     Mouse(Mouse, u16, u16),
     Paste(String),
+    /// No content is delivered, but a pending press must still be cancelled.
+    PasteTooLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,22 +121,7 @@ impl Terminal {
     }
 
     pub fn size(&self) -> io::Result<Size> {
-        // SAFETY: TIOCGWINSZ writes a winsize into the supplied pointer.
-        let size = unsafe {
-            let mut size: libc::winsize = std::mem::zeroed();
-            check(libc::ioctl(
-                libc::STDOUT_FILENO,
-                libc::TIOCGWINSZ,
-                &mut size,
-            ))?;
-            size
-        };
-        Ok(Size {
-            cols: size.ws_col,
-            rows: size.ws_row,
-            pixel_width: size.ws_xpixel,
-            pixel_height: size.ws_ypixel,
-        })
+        Size::stdout()
     }
 
     pub fn kitty(&self) -> bool {

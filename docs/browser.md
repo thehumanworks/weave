@@ -94,3 +94,30 @@ base. Exercise concurrent recent writers, unavailable state and an
 incompatible journal. Replay touch-only and keyboard sequences including
 Back, resize during a tap, dirty discard followed by a failed Open, and
 lookup by original run ID after Rename and Delete.
+
+## Combining drafts
+
+[Compare](editor.md#compare-a-draft-with-disk) uses the opened graph as a
+common base. It compares typed values including saved JSON number spelling.
+It escapes control characters. File formatting can change without a graph
+change. Saving always writes the regular Weave encoding.
+
+For each list, accept identical edits or changes from only one side. When
+both sides differ, keep the original order and match cards and triggers by
+ID, wires by destination input. Keep the disk additions in order, then
+append unique local additions. Diverging edits to a single entry, a changed
+order or a removal in that two-sided list require manual review. Loops,
+definitions, schema and failure policy each move as a unit. Check the
+result as a draft. Existing positions stay fixed. Place missing additions
+in free space and decline new overlaps. A combined draft may still need
+inputs or preflight before a run.
+
+Review reads the current file twice more when you request and confirm a
+combination. A mismatch cancels the decision. The accepted draft takes
+the reviewed bytes as its save baseline. Older undo entries retain their
+own graph baseline. Until compared again, these entries can be duplicated
+but cannot overwrite, rename, delete or approve changes to the newer file.
+
+Use a stable parent directory while editing. The file checks reject a
+symlink at the final component. A lock on a directory does not prevent
+someone else from moving or retargeting its ancestors during the operation.

@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/triggers/check-clock [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/triggers/check-clock "$@"
+fi
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Clock.tla Clock.cfg clock_oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+traces=$*
+check_clock() {
+    direction=${4:-}
+    name=$1$direction expected=0 message='No error has been found.'
+    if [ "$name" = Unfair ]; then
+        expected=13
+        message='Temporal properties were violated.'
+        printf 'CONSTANT Bug = "none"\nSPECIFICATION Unfair\nPROPERTY Settles\n' > "$name.cfg"
+    elif [ "$#" -ge 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; message="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; message="Action property $3 is violated." ;;
+        esac
+        printf 'CONSTANT Bug = "%s"\nINIT %sInit\nNEXT %sNext\n%s %s\n' \
+            "$1" "$direction" "$direction" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Clock > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'Ticker %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$traces" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$message"
+    fi
+}
+check_clock Clock
+python3 -B clock_oracle.py Clock.out
+check_clock prePin INVARIANT Visible Forward
+check_clock preCheck INVARIANT AfterStart Forward
+check_clock split INVARIANT Visible Forward
+check_clock prePin INVARIANT Aligned Backward
+check_clock split INVARIANT Aligned Backward
+python3 -B clock_oracle.py --witnesses
+check_clock startup PROPERTY Opportunity
+check_clock rewind PROPERTY Watermark
+check_clock unmatched PROPERTY Watermark
+check_clock backfill PROPERTY Opportunity
+for refusal in busy conflict stale; do
+    check_clock "$refusal" PROPERTY Consumed
+done
+check_clock old INVARIANT Fresh
+check_clock early INVARIANT Fresh
+check_clock charge INVARIANT Charged
+check_clock limit INVARIANT Bound
+check_clock Unfair

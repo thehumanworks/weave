@@ -39,6 +39,14 @@
       "$ref": "#/$defs/OnFailure",
       "default": "keep"
     },
+    "triggers": {
+      "description": "Optional entry points. Opening, editing and saving never arms them.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Trigger"
+      },
+      "maxItems": 16
+    },
     "version": {
       "type": "integer",
       "format": "uint8",
@@ -886,6 +894,69 @@
         },
         {
           "$ref": "#/$defs/Primitive"
+        }
+      ]
+    },
+    "Trigger": {
+      "description": "Each foreground listener selects one trigger by its stable ID.\nAn optional input names a top-level JSON input. A manual run uses\nthe saved sample, a triggered run replaces it with an event object.",
+      "oneOf": [
+        {
+          "description": "Five numeric UTC fields. No backlog or local time changes.",
+          "type": "object",
+          "properties": {
+            "cron": {
+              "type": "string",
+              "maxLength": 256,
+              "minLength": 1
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+            },
+            "input": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+            },
+            "kind": {
+              "type": "string",
+              "const": "schedule"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "cron"
+          ]
+        },
+        {
+          "description": "Authenticated JSON POST to /hooks/{id} on the loopback interface.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+            },
+            "input": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+            },
+            "kind": {
+              "type": "string",
+              "const": "webhook"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
         }
       ]
     }

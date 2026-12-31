@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/decisions/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/decisions/check "$@"
+fi
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Decisions.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_decision() {
+    name=$1
+    code=0
+    if [ "$name" = Safety ]; then
+        expected=0
+        marker='No error has been found.'
+    elif [ "$name" = wedged ]; then
+        expected=13
+        marker='Temporal properties were violated.'
+        sed 's/"none"/"wedged"/' Safety.cfg > "$name.cfg"
+    else
+        expected=12
+        marker='Invariant Safe is violated.'
+        sed -e "s/\"none\"/\"$name\"/" -e '/PROPERTY/d' Safety.cfg > "$name.cfg"
+    fi
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Decisions > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'Decisions %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+        return
+    fi
+    if [ "$expected" = 13 ]; then
+        grep -Fq '/\ used = 4194311' "$name.log" && grep -Fq '/\ matched = 5' "$name.log" &&
+            grep -Fq 'Back to state' "$name.log" || {
+            cat "$name.log" >&2
+            exit 1
+        }
+    elif [ "$(grep -F '/\ violation = ' "$name.log" | tail -n 1)" != "/\ violation = \"$2\"" ]; then
+        cat "$name.log" >&2
+        echo "Expected $name to report $2" >&2
+        exit 1
+    fi
+    if [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$2"
+    fi
+}
+
+check_decision Safety
+python3 -B oracle.py Safety.out
+check_decision wedged "no terminator"
+check_decision save repeat/board/save
+check_decision discard repeat/board/delete
+check_decision failed repeat/choose
+check_decision once repeat/board/save
+check_decision resize repeat/board/save
+check_decision locked locked
+check_decision lostTap lost-tap
+check_decision split split
+check_decision limit rejected-limit
+check_decision leak payload/y
+check_decision normal stale/Copy
+check_decision dropGrant stale/Grant
+check_decision dropCopy stale/Copy

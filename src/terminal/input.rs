@@ -110,6 +110,8 @@ impl Input {
                             self.events.push_back(Event::Paste(
                                 String::from_utf8_lossy(&self.buf).into_owned(),
                             ));
+                        } else {
+                            self.events.push_back(Event::PasteTooLarge);
                         }
                         self.buf = Vec::new();
                         Normal

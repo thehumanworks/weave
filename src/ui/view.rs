@@ -1,6 +1,9 @@
 //! Both renderers use one card scene. Labels and controls stay terminal
 //! text, including in graphics mode. The toolbar also defines its hit boxes.
+mod confirm;
 mod mobile;
+mod pages;
+pub(super) use pages::Pages;
 mod zoom;
 use super::grid::Style;
 use super::*;
@@ -15,6 +18,7 @@ use weave::{
 
 const BG: u32 = 0x10151e;
 const PANEL: u32 = 0x161e2a;
+const VARIABLES_BACK: u16 = 6;
 const CARD: u32 = 0x1a2331;
 const ACTIVE: u32 = 0x1c3036;
 const BORDER: u32 = 0x405369;
@@ -108,20 +112,28 @@ impl View {
         use Action::*;
         match &e.mode {
             Mode::Canvas if e.selected_wire.is_some() => {
-                vec![("Back", Back), ("Delete wire", Delete)]
+                let label = if self.cols >= 42 {
+                    "Delete wire"
+                } else {
+                    "Delete"
+                };
+                vec![("Back", Back), (label, Delete)]
             }
             Mode::Canvas => {
-                let stop = e.live.running();
-                if e.phone {
-                    let mut buttons = vec![("↑", MobileBy(-1)), ("↓", MobileBy(1))];
+                // A repeat tap, even after a fast finish, opens inspection.
+                // A separate header target can stop work while it is live.
+                let result = e.live.show_result();
+                let primary = if result {
+                    ("View", Inspect)
+                } else {
+                    ("Run", Run)
+                };
+                if e.phone && !e.graph().nodes.is_empty() {
+                    let mut buttons = vec![("↑", MobileBy(-1)), ("↓", MobileBy(1)), ("Add", Add)];
                     if self.cols >= 30 {
-                        buttons.extend([("Add", Add), ("Edit", Edit)]);
+                        buttons.push(("Edit", Edit));
                     }
-                    buttons.extend([
-                        ("Menu", Menu),
-                        ("Save", Save),
-                        if stop { ("Stop", Stop) } else { ("Run", Run) },
-                    ]);
+                    buttons.extend([("Menu", Menu), ("Save", Save), primary]);
                     return buttons;
                 }
                 if self.cols >= 68 {
@@ -132,21 +144,18 @@ impl View {
                         ("Edit  e", Edit),
                         ("Menu", Menu),
                         ("Save  s", Save),
-                        (
-                            if stop { "Stop  r" } else { "Run  r" },
-                            if stop { Stop } else { Run },
-                        ),
+                        if result {
+                            ("View  i", Inspect)
+                        } else {
+                            ("Run  r", Run)
+                        },
                     ]
                 } else {
                     let mut items = vec![("Add", Add)];
                     if self.cols >= 30 {
                         items.extend([("Find", Nodes), ("Wire", Wire)]);
                     }
-                    items.extend([
-                        ("Menu", Menu),
-                        ("Save", Save),
-                        if stop { ("Stop", Stop) } else { ("Run", Run) },
-                    ]);
+                    items.extend([("Menu", Menu), ("Save", Save), primary]);
                     items
                 }
             }
@@ -162,25 +171,84 @@ impl View {
                 ("↓", PanBy(0, 2)),
                 ("→", PanBy(4, 0)),
             ],
+            Mode::Recheck(_) => vec![("Back", Back)],
+            Mode::Menu(m) if m.kind == MenuKind::Confirm => vec![("Back", Back)],
+            Mode::Menu(m) if m.instruction.is_some() => {
+                if m.items.len() > self.page() {
+                    vec![("Prev", Page(-1)), ("Next", Page(1))]
+                } else {
+                    vec![]
+                }
+            }
+            Mode::Menu(m) if m.kind == MenuKind::Proposals => {
+                let mut buttons = vec![
+                    ("Back", Back),
+                    ("Refresh", Proposals(proposals::Command::List)),
+                ];
+                if m.items.len() > self.page() {
+                    buttons.extend([("↑", Page(-1)), ("↓", Page(1))]);
+                }
+                buttons
+            }
+            Mode::Menu(m) if matches!(m.kind, MenuKind::Triggers | MenuKind::Activity) => {
+                let mut buttons = vec![("Back", Back)];
+                if m.items.len() > self.page() {
+                    let compact = m.kind == MenuKind::Activity && self.cols < 32;
+                    buttons.extend([
+                        (if compact { "↑" } else { "Prev" }, Page(-1)),
+                        (if compact { "↓" } else { "Next" }, Page(1)),
+                    ]);
+                }
+                buttons.push((
+                    if m.kind == MenuKind::Activity {
+                        "Refresh"
+                    } else {
+                        "Activity"
+                    },
+                    Activity,
+                ));
+                buttons
+            }
             Mode::Menu(m) if m.items.len() > self.page() => {
                 vec![("Back", Back), ("Prev", Page(-1)), ("Next", Page(1))]
             }
             Mode::Menu(_) => vec![("Back", Back)],
             Mode::Edit(edit::Field::Instruction, _) if e.wired_inputs().next().is_some() => vec![
                 (if self.cols < 28 { "Back" } else { "Cancel" }, Back),
+                ("Apply", Apply),
                 ("Clear", Clear),
                 ("Vars", Variables),
-                ("Apply", Apply),
             ],
             Mode::Edit(edit::Field::Workflow(_), _) => vec![
                 ("Back", Back),
-                ("Up", File(browser::File::Scroll(Key::Up))),
-                ("Down", File(browser::File::Scroll(Key::Down))),
-                ("Clr", Clear),
                 ("Apply", Apply),
+                (
+                    if self.cols < 30 { "↑" } else { "Up" },
+                    File(browser::File::Scroll(Key::Up)),
+                ),
+                (
+                    if self.cols < 30 { "↓" } else { "Down" },
+                    File(browser::File::Scroll(Key::Down)),
+                ),
+                ("Clr", Clear),
             ],
-            Mode::Edit(_, _) => vec![("Cancel", Back), ("Clear", Clear), ("Apply", Apply)],
-            Mode::Place { .. } => vec![("Cancel", Back), ("Place here", Place)],
+            Mode::Edit(_, _) => vec![
+                (if self.cols < 28 { "Back" } else { "Cancel" }, Back),
+                ("Apply", Apply),
+                ("Clear", Clear),
+                (if self.cols < 32 { "Copy" } else { "Copy ^O" }, Copy),
+            ],
+            Mode::Place { .. } => vec![
+                (if self.cols < 24 { "Back" } else { "Cancel" }, Back),
+                (
+                    if self.cols < 32 {
+                        "Place"
+                    } else {
+                        "Place here"
+                    },
+                    Place,
+                ),
+            ],
             Mode::Wire { from, .. } => vec![
                 ("Cancel", Back),
                 (
@@ -192,10 +260,32 @@ impl View {
                     Targets(*from),
                 ),
             ],
+            // Keep Apply left of the canvas Save and Run targets.
+            // A fast worker can finish between two taps of the same cell.
+            Mode::Proposal(panel) => {
+                use proposals::Command;
+                use weave::approval::Resolution;
+                let page = self.reading_area().3.saturating_sub(1) as isize;
+                let mut buttons = vec![("Back", Back)];
+                if let Some(operation) = panel.operation() {
+                    let label = match operation {
+                        Resolution::Allow => "Grant",
+                        Resolution::Revoke => "Revoke",
+                    };
+                    buttons.push((label, Proposals(Command::Confirm)));
+                }
+                buttons.push((if self.cols < 30 { "↑" } else { "Up" }, Scroll(-page)));
+                buttons.push((if self.cols < 30 { "↓" } else { "Down" }, Scroll(page)));
+                if panel.operation().is_none() {
+                    if panel.can_allow() {
+                        buttons.push(("Allow", Proposals(Command::Ask(Resolution::Allow))));
+                    }
+                    buttons.push(("Revoke", Proposals(Command::Ask(Resolution::Revoke))));
+                }
+                buttons
+            }
             Mode::Review(r) if r.decision.is_some() => vec![
                 ("Back", Back),
-                ("Up", Scroll(-(self.page() as isize))),
-                ("Down", Scroll(self.page() as isize)),
                 (
                     if matches!(r.decision, Some(runs::Decision::Delete)) {
                         "Delete"
@@ -204,6 +294,8 @@ impl View {
                     },
                     Confirm,
                 ),
+                ("Up", Scroll(-(self.page() as isize))),
+                ("Down", Scroll(self.page() as isize)),
             ],
             Mode::Help(guide) => {
                 let [first, second] = guide.others();
@@ -214,6 +306,17 @@ impl View {
                     (first.label(), Help(first)),
                     (second.label(), Help(second)),
                 ]
+            }
+            Mode::Binding(panel) => {
+                let mut buttons = vec![
+                    ("Back", Back),
+                    ("Up", Scroll(-(self.page() as isize))),
+                    ("Down", Scroll(self.page() as isize)),
+                ];
+                if panel.value.is_some() {
+                    buttons.push(("Copy", Copy));
+                }
+                buttons
             }
             Mode::Inspect => vec![
                 ("Back", Back),
@@ -228,6 +331,18 @@ impl View {
                 ("Copy", Copy),
                 (if self.cols < 30 { "More" } else { "Blocks" }, Blocks),
             ],
+            Mode::Review(r) if r.combine.is_some() => vec![
+                ("Back", Back),
+                ("Up", Scroll(-(self.page() as isize))),
+                ("Down", Scroll(self.page() as isize)),
+                ("Combine", File(browser::File::Combine)),
+            ],
+            Mode::Review(r) if r.command.is_some() => vec![
+                ("Back", Back),
+                ("Up", Scroll(-(self.page() as isize))),
+                ("Down", Scroll(self.page() as isize)),
+                ("Copy", Copy),
+            ],
             Mode::Review(_) => vec![
                 ("Back", Back),
                 ("Up", Scroll(-(self.page() as isize))),
@@ -236,35 +351,175 @@ impl View {
         }
     }
 
+    // Reserve space for words in tight footers. Both painting and taps use
+    // these edges, including the two-line target around each arrow.
+    fn footer_edge(self, e: &Editor, i: usize, count: usize) -> usize {
+        let w = usize::from(self.cols);
+        if w < 36
+            && count == 4
+            && matches!(&e.mode, Mode::Menu(m) if matches!(m.kind, MenuKind::Triggers | MenuKind::Activity))
+        {
+            return [0, (w - 8) / 3, 2 * (w - 8) / 3, w - 8, w][i];
+        }
+        if matches!(&e.mode, Mode::Review(r) if r.combine.is_some()) && w < 32 {
+            // Keep the request at the right, disjoint from Apply.
+            return [0, 5, (w - 3) / 2, w - 8, w][i];
+        }
+        // The same cells are still under the finger on the next frame.
+        // Leave the right side inert when a tap returns to the canvas.
+        if count == 1 && matches!(e.mode, Mode::Menu(_) | Mode::Recheck(_)) {
+            return [0, w / 4][i];
+        }
+        if matches!(e.mode, Mode::Place { .. })
+            || matches!(e.mode, Mode::Canvas) && e.selected_wire.is_some()
+        {
+            let split = if w >= 32 {
+                (w / 4).min(w / 2 - 10)
+            } else {
+                w / 4
+            };
+            return [0, split, w / 2][i];
+        }
+        // Asking to allow or revoke is on the right. Confirm on the left.
+        // A second tap in any cell of either request must not grant consent.
+        if let Mode::Proposal(panel) = &e.mode
+            && w < 30
+        {
+            return match panel.operation() {
+                Some(weave::approval::Resolution::Allow) => [0, 5, 10, 10 + (w - 10) / 2, w][i],
+                Some(weave::approval::Resolution::Revoke) => [0, 5, 12, 12 + (w - 12) / 2, w][i],
+                None if panel.can_allow() => [0, 5, (w - 7) / 2, w - 12, w - 6, w][i],
+                None => [0, 5, (w - 1) / 2, w - 6, w][i],
+            };
+        }
+        if matches!(&e.mode, Mode::Menu(m) if m.kind == MenuKind::Proposals) {
+            // Keep Refresh under the previous Grant or Revoke, including
+            // when a short list needs no paging controls.
+            if count == 2 {
+                return [0, if w < 30 { 5 } else { w / 4 }, w][i];
+            }
+            if w < 32 {
+                return [0, 5, 13, 13 + (w - 13) / 2, w][i];
+            }
+        }
+        if matches!(e.mode, Mode::Canvas) && e.phone && self.cols < 30 && count == 6 {
+            let w = usize::from(self.cols);
+            let arrow = w / 8;
+            return match i {
+                0..=2 => i * arrow,
+                _ => 2 * arrow + (i - 2) * (w - 2 * arrow) / 4,
+            };
+        }
+        if matches!(e.mode, Mode::Edit(edit::Field::Workflow(_), _)) && self.cols < 30 {
+            let w = usize::from(self.cols);
+            return [0, w / 4, w / 2, w * 2 / 3, w * 5 / 6, w][i];
+        }
+        let x = i * usize::from(self.cols) / count;
+        if matches!(e.mode, Mode::Inspect) && i == 3 && self.cols < 25 {
+            x - 1
+        } else {
+            x
+        }
+    }
+
+    // Stop can disappear between presses. Keep Copy fixed at the right
+    // edge, so the old Stop cells simply become part of the title.
+    fn edit_stop(self, e: &Editor) -> Option<(i32, u16)> {
+        if !matches!(e.mode, Mode::Edit(..)) || !e.live.running() {
+            return None;
+        }
+        let end = self.cols - self.panel_button(e).map_or(0, |b| b.0);
+        Some((i32::from(end - 6), 6))
+    }
+
+    // Keep navigation and preview at the top, away from the bottom
+    // Apply target. A second tap here can never confirm a retry.
+    fn panel_button(self, e: &Editor) -> Option<(u16, &'static str, Action)> {
+        let copy = if self.cols < 28 {
+            (6, "Copy", Action::Copy)
+        } else {
+            (8, "Copy ^O", Action::Copy)
+        };
+        match e.mode {
+            // Keep the first-page targets for Runs, Triggers and Loops.
+            Mode::Menu(ref m) if m.kind == MenuKind::Workflow => Some((
+                12,
+                "P Proposals",
+                Action::Proposals(proposals::Command::List),
+            )),
+            Mode::Edit(edit::Field::Workflow(_), _) => Some(copy),
+            Mode::Edit(edit::Field::Instruction, _) if e.wired_inputs().next().is_some() => {
+                Some(copy)
+            }
+            Mode::Inspect => {
+                let (key, action) = e.inspector_action()?;
+                let label = match (key, &action, self.cols >= 32) {
+                    ('f', _, true) => "Inspect Cause f",
+                    ('f', _, false) => "Cause f",
+                    (_, Action::FailedSteps, true) => "Failed steps s",
+                    (_, Action::FailedSteps, false) => "Steps s",
+                    (_, _, true) => "Preview Retry s",
+                    (_, _, false) => "Retry s",
+                };
+                Some((label.width() as u16 + 1, label, action))
+            }
+            _ => None,
+        }
+    }
+
+    fn reading_area(self) -> (i32, i32, u16, u16) {
+        if self.rows < 12 || self.cols < 26 {
+            (1, 1, self.cols - 2, self.rows - 4)
+        } else {
+            (2, 2, self.cols - 4, self.rows - 5)
+        }
+    }
+
     // Reserve the same cells for header labels and touch targets.
     fn view_buttons(self, e: &Editor) -> Vec<(i32, u16, String, Action)> {
         if !matches!(e.mode, Mode::Canvas) {
             return Vec::new();
         }
-        let right = i32::from(self.cols) - if e.live.running() { 8 } else { 6 };
+        let running = e.live.running();
+        let right = i32::from(self.cols) - if running { 15 } else { 7 };
         let mut buttons = Vec::new();
         if self.cols >= 112 && !e.sidebar {
             let left = right - if e.phone { 8 } else { 16 };
             buttons.push((left - 12, 11, "Inspect I".into(), Action::Sidebar));
         }
         if e.phone {
-            buttons.push((right - 8, 8, "Canvas".into(), Action::Mobile));
-            return buttons;
+            let width = if right >= 12 { 8 } else { 6 };
+            buttons.push((right - width, width as u16, "Canvas".into(), Action::Mobile));
+        } else if self.cols < 35 && (e.zoom == Zoom::Normal || running) {
+            buttons.push((right - 4, 4, "Flow".into(), Action::Mobile));
+        } else if right < 20 {
+            buttons.extend([
+                (right - 13, 2, "−".into(), Action::Zoom(-1)),
+                (
+                    right - 11,
+                    4,
+                    format!("{}%", e.zoom.percent()),
+                    Action::Zoom(0),
+                ),
+                (right - 7, 2, "+".into(), Action::Zoom(1)),
+                (right - 5, 5, "Flow".into(), Action::Mobile),
+            ]);
+        } else {
+            buttons.extend([
+                (right - 16, 3, "−".into(), Action::Zoom(-1)),
+                (
+                    right - 13,
+                    5,
+                    format!("{}%", e.zoom.percent()),
+                    Action::Zoom(0),
+                ),
+                (right - 8, 3, "+".into(), Action::Zoom(1)),
+                (right - 5, 5, "Flow".into(), Action::Mobile),
+            ]);
         }
-        if self.cols < 35 && (e.zoom == Zoom::Normal || e.live.running()) {
-            return vec![(right - 4, 4, "Flow".into(), Action::Mobile)];
+        if running {
+            buttons.push((i32::from(self.cols) - 6, 6, "Stop".into(), Action::Stop));
         }
-        buttons.extend([
-            (right - 16, 3, "−".into(), Action::Zoom(-1)),
-            (
-                right - 13,
-                5,
-                format!("{}%", e.zoom.percent()),
-                Action::Zoom(0),
-            ),
-            (right - 8, 3, "+".into(), Action::Zoom(1)),
-            (right - 5, 5, "Flow".into(), Action::Mobile),
-        ]);
         buttons
     }
 
@@ -282,16 +537,64 @@ impl View {
         i32::from(self.cols.saturating_sub(56)) / 2
     }
 
+    // A second tap on Starters must miss both choices (rows 2–5).
+    fn starter_button(self, e: &Editor) -> Option<(i32, i32, u16, u16)> {
+        if !matches!(e.mode, Mode::Canvas) || !e.can_start() {
+            return None;
+        }
+        let top = if self.h <= 5 {
+            self.y
+        } else {
+            (self.y + i32::from(self.h) / 2 + 1).max(6)
+        };
+        let height = if top > 5 && top + 1 < self.y + i32::from(self.h) {
+            2
+        } else {
+            1
+        };
+        Some((i32::from(self.w - 18) / 2, top, 18, height))
+    }
+
+    pub(super) fn conflict_at(self, e: &Editor, (x, y): Point) -> bool {
+        e.file_conflict
+            && matches!(e.mode, Mode::Canvas)
+            && y == self.bar() - 1
+            && (1..=e.message.width() as i32).contains(&x)
+    }
+
     pub fn button_at(self, e: &Editor, (x, y): Point) -> Option<Action> {
         if x < 0 || x >= i32::from(self.cols) || y < 0 || y >= i32::from(self.rows) {
             return None;
         }
         if y >= self.bar() {
             let buttons = self.buttons(e);
-            let i = ((x as usize + 1) * buttons.len() - 1) / (self.cols as usize).max(1);
-            return buttons.get(i).map(|b| b.1.clone());
+            let n = buttons.len();
+            return buttons
+                .into_iter()
+                .enumerate()
+                .find_map(|(i, (_, action))| {
+                    ((x as usize) < self.footer_edge(e, i + 1, n)).then_some(action)
+                });
+        }
+        if matches!(e.mode, Mode::Recheck(_)) {
+            let (left, width) = self.recheck_button();
+            return ((2..4).contains(&y) && (left..left + i32::from(width)).contains(&x))
+                .then_some(Action::Recheck);
         }
         if matches!(e.mode, Mode::Canvas) {
+            if self.conflict_at(e, (x, y)) {
+                return Some(if e.doc.is_published() {
+                    Action::File(browser::File::Compare)
+                } else {
+                    Action::Field(Field::Workflow(browser::PathField::Duplicate))
+                });
+            }
+            if let Some((left, top, w, h)) = self.starter_button(e)
+                && (left..left + i32::from(w)).contains(&x)
+                && (top..top + i32::from(h)).contains(&y)
+            {
+                return Some(Action::Starters);
+            }
             for (left, width, _, action) in self.view_buttons(e) {
                 if (left..left + i32::from(width)).contains(&x) && y == 0 {
                     return Some(action);
@@ -301,10 +604,25 @@ impl View {
                 return None;
             }
         }
-        if matches!(e.mode, Mode::Edit(..)) && y == 0 && x >= i32::from(self.cols) - 8 {
-            return Some(Action::Copy);
+        if y == 0
+            && let Some((left, width)) = self.edit_stop(e)
+            && (left..left + i32::from(width)).contains(&x)
+        {
+            return Some(Action::Stop);
+        }
+        if y == 0
+            && let Some((width, _, action)) = self.panel_button(e)
+            && x >= i32::from(self.cols - width)
+        {
+            return Some(action);
         }
         if let Mode::Menu(m) = &e.mode {
+            if m.instruction.is_some() && y < 2 && x < i32::from(VARIABLES_BACK) {
+                return Some(Action::Back);
+            }
+            if m.kind == MenuKind::Confirm {
+                return self.confirm_hit(m, (x, y));
+            }
             if (self.menu_left()..self.menu_left() + i32::from(self.cols.min(56))).contains(&x)
                 && y >= 2
             {
@@ -317,7 +635,7 @@ impl View {
         } else if matches!(e.mode, Mode::Canvas)
             && y < self.y
             && x >= i32::from(self.cols) - 6
-            && !e.live.running()
+            && !e.live.show_result()
             && e.renderer != Renderer::TextOnly
         {
             return Some(Action::ToggleRenderer);
@@ -395,6 +713,7 @@ impl Editor {
                     (x + 2, view.y + 3, 28, view.h.saturating_sub(4)),
                     PANEL,
                     0,
+                    &mut Pages::default(),
                 );
             }
             self.header(&mut grid, view, graphic);
@@ -410,9 +729,21 @@ impl Editor {
         let wide = v.cols >= 72;
         let filename = browser::label(Path::new(self.doc.path().file_name().unwrap_or_default()));
         let modified = if self.dirty() { "* " } else { "" };
-        let label = if wide { "◆ WEAVE" } else { "◆" };
+        let label = if wide {
+            "◆ WEAVE"
+        } else if v.cols < 30 {
+            ""
+        } else {
+            "◆"
+        };
         g.text(1, 0, 8, label, bold(MINT, PANEL));
-        let start = if wide { 11 } else { 3 };
+        let start = if wide {
+            11
+        } else if v.cols < 30 {
+            1
+        } else {
+            3
+        };
         let status = if self.live.running() {
             "RUNNING"
         } else if matches!(self.mode, Mode::Canvas) && self.phone {
@@ -423,10 +754,16 @@ impl Editor {
             "TEXT"
         };
         let buttons = v.view_buttons(self);
-        let status_x = v.cols - (status.len() as u16 + 1);
+        let stop_width = if self.live.running() && matches!(self.mode, Mode::Canvas) {
+            6
+        } else {
+            0
+        };
+        let status_x = v.cols - (status.len() as u16 + 1 + stop_width);
         let limit = buttons
             .first()
-            .map_or(status_x, |(x, _, _, _)| (*x).max(0) as u16);
+            .map_or(status_x, |(x, _, _, _)| (*x).max(0) as u16)
+            .min(status_x);
         let mut right = limit;
         if wide {
             let feedback = self
@@ -443,7 +780,7 @@ impl Editor {
             right = limit.saturating_sub(counts.len() as u16);
             g.text(right.into(), 0, limit - right, &counts, style(MUTED, PANEL));
         }
-        let space = right.saturating_sub(start as u16);
+        let space = right.saturating_sub(start as u16 + 1);
         g.text(
             start,
             0,
@@ -459,10 +796,10 @@ impl Editor {
             style(if self.live.running() { MINT } else { MUTED }, PANEL),
         );
         for (x, w, label, action) in buttons {
-            let st = if action == Action::Mobile {
-                bold(MINT, 0x22363c)
-            } else {
-                bold(INK, 0x243042)
+            let st = match action {
+                Action::Stop => bold(BG, CORAL),
+                Action::Mobile => bold(MINT, 0x22363c),
+                _ => bold(INK, 0x243042),
             };
             g.fill(x, 0, w, 1, st);
             center(g, x, 0, w, &label, st);
@@ -494,6 +831,7 @@ impl Editor {
             summary
         } else {
             match &self.mode {
+                Mode::Canvas if self.live.running() && v.cols < 34 => "View · live output".into(),
                 Mode::Canvas if self.live.running() => "Running · Enter shows live output".into(),
                 Mode::Canvas if !self.draft.missing.is_empty() => {
                     format!("Open input · {}", self.draft.missing[0])
@@ -522,6 +860,26 @@ impl Editor {
                 Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::Capture))) => {
                     "✓ include · ○ input · g save".into()
                 }
+                Mode::Recheck(_) => "Esc back · a review".into(),
+                Mode::Menu(m) if m.kind == MenuKind::Confirm => {
+                    format!("Enter · {}", m.items[m.focus].1)
+                }
+                Mode::Menu(m) if m.kind == MenuKind::Proposals && m.items.is_empty() => {
+                    "P refresh · Esc back".into()
+                }
+                Mode::Menu(m) if m.kind == MenuKind::Proposals => {
+                    format!("{}/{} · P refresh", m.focus + 1, m.items.len())
+                }
+                Mode::Menu(m) if m.kind == MenuKind::Activity => {
+                    if v.cols >= 32 {
+                        "Listener unknown · A refresh".into()
+                    } else {
+                        "Listener unknown".into()
+                    }
+                }
+                Mode::Menu(m) if v.cols < 32 => {
+                    format!("{}/{} · ↑↓ · Enter", m.focus + 1, m.items.len())
+                }
                 Mode::Menu(m) => format!("↑↓ select · Enter · {}/{}", m.focus + 1, m.items.len()),
                 Mode::Edit(Field::Instruction, _) if self.wired_inputs().next().is_some() => {
                     if v.cols < 40 {
@@ -529,6 +887,12 @@ impl Editor {
                     } else {
                         "Tab vars · Enter apply · ^N new line · ^U clear · Esc cancel".into()
                     }
+                }
+                Mode::Edit(Field::Trigger(triggers::Setting::Cron(_)), _) => {
+                    "Min Hour Day Mon DOW · UTC".into()
+                }
+                Mode::Edit(Field::Trigger(triggers::Setting::Id(_)), _) => {
+                    "Unique ID · ^U clear".into()
                 }
                 Mode::Edit(Field::Timeout, _) => "Blank = no timeout · 1–86400000 ms".into(),
                 Mode::Edit(Field::Repeats(_), input) => {
@@ -538,13 +902,31 @@ impl Editor {
                     )
                 }
                 Mode::Edit(_, _) => "Enter apply · ^N new line · ^U clear · Esc cancel".into(),
+                Mode::Proposal(p) if p.operation().is_some() => "y confirm · Esc back".into(),
+                Mode::Proposal(p) if p.can_allow() => "a allow · x revoke".into(),
+                Mode::Proposal(_) => "x revoke · P refresh".into(),
                 Mode::Review(r) if matches!(r.decision, Some(runs::Decision::Delete)) => {
                     "y delete · Esc back".into()
                 }
                 Mode::Review(r) if r.decision.is_some() => "y apply · Esc cancel".into(),
                 Mode::Help(_) => "↑↓ scroll · Tab page".into(),
+                Mode::Binding(p) if p.value.is_some() => "c copy original".into(),
+                Mode::Binding(_) => "↑↓ scroll · Esc back".into(),
+                Mode::Inspect
+                    if self
+                        .selected()
+                        .is_ok_and(|n| self.live.event_input.as_ref() == Some(&n.id)) =>
+                {
+                    "c event · C blocks".into()
+                }
+                Mode::Inspect if self.has_inputs() && v.cols >= 42 => {
+                    "b inputs · c copy · C blocks · ↑↓ scroll".into()
+                }
+                Mode::Inspect if self.has_inputs() => "b inputs · C blocks".into(),
                 Mode::Inspect if v.cols >= 42 => "c copy · C blocks · ↑↓ scroll · Esc back".into(),
                 Mode::Inspect => "c copy · C blocks".into(),
+                Mode::Review(r) if r.combine.is_some() => "m combine · Esc back".into(),
+                Mode::Review(r) if r.command.is_some() => "c copy preview cmd".into(),
                 Mode::Review(_) => "↑↓ scroll · Esc back".into(),
             }
         };
@@ -556,24 +938,60 @@ impl Editor {
             MUTED
         };
         g.text(1, y - 1, v.cols - 1, &hint, style(tone, PANEL));
+        if self.file_conflict && matches!(self.mode, Mode::Canvas) {
+            if self.doc.is_published() {
+                g.text(12, y - 1, 9, "O compare", bold(BG, CORAL));
+            } else {
+                g.text(14, y - 1, 8, "b c copy", bold(BG, CORAL));
+            }
+        }
         let buttons = v.buttons(self);
         let n = buttons.len();
         for (i, (label, action)) in buttons.into_iter().enumerate() {
-            let x = i * v.cols as usize / n;
-            let w = ((i + 1) * v.cols as usize / n - x) as u16;
+            let x = v.footer_edge(self, i, n);
+            let w = (v.footer_edge(self, i + 1, n) - x) as u16;
             let st = match action {
-                Action::Stop | Action::Confirm | Action::Delete => bold(BG, CORAL),
+                Action::Stop
+                | Action::Confirm
+                | Action::Delete
+                | Action::Proposals(proposals::Command::Confirm) => bold(BG, CORAL),
                 Action::Run | Action::Place | Action::Apply | Action::Targets(_) => bold(BG, MINT),
                 Action::Add => bold(MINT, 0x22363c),
                 _ => bold(INK, 0x243042),
             };
-            let pad = u16::from(w as usize > label.len() && i + 1 < n);
+            let pad = u16::from(w as usize > label.width() && i + 1 < n);
+            // At 22 columns the adjacent Save target has no spare cell.
+            let gap =
+                u16::from(matches!(action, Action::Inspect) && w as usize == label.width() + 1);
             g.fill(x as i32, y, w - pad, 2, st);
-            center(g, x as i32, y, w - pad, label, st);
+            center(g, x as i32 + i32::from(gap), y, w - pad - gap, label, st);
+        }
+    }
+
+    fn draw_empty(&self, g: &mut Grid, v: View) {
+        let mid = v.y + i32::from(v.h) / 2;
+        if let Some((x, y, w, h)) = v.starter_button(self) {
+            let button = bold(MINT, 0x22363c);
+            g.fill(x, y, w, h, button);
+            center(g, x, y, w, "S  Starters", button);
+            if y == v.y {
+                center(g, 0, y + 1, v.w, "Edit an example", style(MUTED, BG));
+                center(g, 0, y + 3, v.w, "Start with a node", bold(INK, BG));
+            } else {
+                center(g, 0, mid - 2, v.w, "Start with a node", bold(INK, BG));
+                center(g, 0, mid - 1, v.w, "or edit an example", style(MUTED, BG));
+            }
+        } else {
+            center(g, 0, mid - 1, v.w, "◆  WEAVE", bold(MINT, BG));
+            center(g, 0, mid + 1, v.w, "Start with a node", bold(INK, BG));
         }
     }
 
     fn draw_scene(&self, g: &mut Grid, v: View, scene: &Scene, nodes: Vec<&Node>, graphic: bool) {
+        if nodes.is_empty() {
+            self.draw_empty(g, v);
+            return;
+        }
         // Keep the backdrop in the text grid. Only the rectangle spanned
         // by cards and connectors needs transmitting as pixels.
         for y in (0..v.h).step_by(2) {
@@ -589,22 +1007,6 @@ impl Editor {
                 ch.encode_utf8(&mut buf)
             };
             g.text(x, y + v.y, 1, label, style(color, BG));
-        }
-        if nodes.is_empty() {
-            let mid = v.y + i32::from(v.h) / 2;
-            center(g, 0, mid - 2, v.w, "◆  WEAVE", bold(MINT, BG));
-            center(g, 0, mid, v.w, "Start with a node", bold(INK, BG));
-            if v.w >= 47 {
-                center(
-                    g,
-                    0,
-                    mid + 2,
-                    v.w,
-                    "Add an input, output, shell or agent",
-                    style(MUTED, BG),
-                );
-            }
-            return;
         }
         // The selected card is drawn last. Its number always follows file order.
         let numbers = self.order().chain([self.graph().nodes.len()]);
@@ -815,30 +1217,89 @@ fn card_desc(node: &Node) -> Cow<'_, str> {
 
 impl Editor {
     fn panel(&mut self, g: &mut Grid, v: View) {
+        // Returning to the first row, changing panels or following live
+        // output invalidates offsets. Only settled detail views reuse them.
+        if self.scroll == 0
+            || !matches!(
+                self.mode,
+                Mode::Binding(_) | Mode::Inspect | Mode::Proposal(_) | Mode::Review(_)
+            )
+            || self.live.running()
+        {
+            self.pages = Pages::default();
+        }
         let title = match &self.mode {
+            Mode::Recheck(_) => {
+                let (left, width) = v.recheck_button();
+                center(g, 0, 0, v.cols, "Size changed", bold(GOLD, BG));
+                let st = bold(MINT, CARD);
+                g.fill(left, 2, width, 2, st);
+                center(g, left, 2, width, "a  Review again", st);
+                center(g, 0, 4, v.cols, "Decision paused", style(INK, BG));
+                return;
+            }
+            Mode::Menu(m) if m.kind == MenuKind::Confirm => {
+                v.draw_confirmation(self, g, m);
+                return;
+            }
+            Mode::Menu(m) if m.title.width() > usize::from(v.cols - 2) => {
+                m.short_title.as_deref().unwrap_or(&m.title)
+            }
             Mode::Menu(m) => m.title.as_str(),
             Mode::Secret(_) => "OpenAI key · hidden",
-            Mode::Edit(f, _) => f.title(),
+            Mode::Edit(f, _) => f.title(self),
             Mode::Inspect => "Node details",
+            Mode::Binding(_) => "Saved input",
+            Mode::Proposal(panel) => panel.title(),
             Mode::Review(review) => review.title,
             Mode::Help(guide) => guide.title(),
             _ => return,
         };
         g.fill(0, 0, v.cols, 1, style(INK, PANEL));
-        if matches!(self.mode, Mode::Edit(..)) {
-            g.text(1, 0, v.cols - 10, title, bold(MINT, PANEL));
+        let mut title_width = v.cols - 2;
+        let mut title_x = 1;
+        // The whole target lands on passive cells of the restored field.
+        // Footer Back would put a repeated press on Cancel or Apply.
+        if matches!(&self.mode, Mode::Menu(m) if m.instruction.is_some()) {
             let st = bold(INK, 0x243042);
-            let left = i32::from(v.cols) - 8;
-            g.fill(left, 0, 8, 1, st);
-            center(g, left, 0, 8, "Copy ^O", st);
-        } else {
-            g.text(1, 0, v.cols - 2, title, bold(MINT, PANEL));
+            g.fill(0, 0, VARIABLES_BACK, 2, st);
+            center(g, 0, 0, VARIABLES_BACK, "Back", st);
+            title_x += i32::from(VARIABLES_BACK);
+            title_width = v.cols - VARIABLES_BACK - 1;
         }
+        if let Some((width, label, _)) = v.panel_button(self) {
+            title_width -= width;
+            let st = bold(INK, 0x243042);
+            let left = i32::from(v.cols - width);
+            g.fill(left, 0, width, 1, st);
+            center(g, left, 0, width, label, st);
+        }
+        if let Some((left, width)) = v.edit_stop(self) {
+            title_width -= width;
+            let st = bold(BG, CORAL);
+            g.fill(left, 0, width, 1, st);
+            center(g, left, 0, width, "Stop", st);
+        }
+        g.text(
+            title_x,
+            0,
+            title_width,
+            &preview(title, title_width),
+            bold(MINT, PANEL),
+        );
         match &self.mode {
             Mode::Menu(m) => {
                 let start = m.focus / v.page() * v.page();
                 let x = v.menu_left();
                 let w = v.cols.min(56);
+                if m.kind == MenuKind::Activity && m.items.is_empty() {
+                    for (i, line) in ["Check the listener", "terminal for skips", "or refusals."]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        g.text(x + 1, 2 + i as i32, w - 2, line, style(MUTED, BG));
+                    }
+                }
                 for (i, (key, name, action)) in
                     m.items.iter().enumerate().skip(start).take(v.page())
                 {
@@ -852,12 +1313,56 @@ impl Editor {
                         PANEL
                     };
                     g.fill(x, y, w, 2, style(INK, bg));
+                    let label = bold(if focus { MINT } else { INK }, bg);
+                    if let Action::OpenActivity(row) = action {
+                        let status = row.status.label();
+                        let id = &row.run_id;
+                        let size = usize::from(w - 2).saturating_sub(status.len() + 1);
+                        let detail = if size >= id.len() {
+                            format!("{status} {id}")
+                        } else if size >= 5 {
+                            format!("{status} …{}", &id[id.len() + 1 - size..])
+                        } else {
+                            status.to_string()
+                        };
+                        g.text(x + 1, y, w - 2, &preview(name, w - 2), label);
+                        g.text(x + 1, y + 1, w - 2, &detail, style(INK, bg));
+                        continue;
+                    }
+                    if let Action::StartWith(starter) = action {
+                        g.text(x + 1, y, 1, &key.to_string(), bold(MINT, bg));
+                        g.text(x + 4, y, w - 5, name, label);
+                        g.text(
+                            x + 4,
+                            y + 1,
+                            w - 5,
+                            starter.description(w - 5),
+                            style(INK, bg),
+                        );
+                        continue;
+                    }
+                    if let Action::Proposals(proposals::Command::Open(row)) = action {
+                        let state = if row.approved() { "Allowed" } else { "Pending" };
+                        let detail = format!("{state}  {}", row.summary);
+                        g.text(x + 1, y, w - 2, name, label);
+                        g.text(x + 1, y + 1, w - 2, &detail, style(INK, bg));
+                        continue;
+                    }
                     let mark = match action {
                         Action::Include(_, true) => '✓',
                         Action::Include(_, false) => '○',
                         _ => *key,
                     };
-                    g.text(x + 1, y, 1, &mark.to_string(), bold(MINT, bg));
+                    if let Action::Triggers(triggers::Command::Connect(_, Some(index))) = action {
+                        // This is the stable card number in the Flow list.
+                        g.text(x, y, 4, &format!("{:>3}", index + 1), bold(MINT, bg));
+                    } else if matches!(action, Action::InspectCause(_) | Action::InspectInput(_)) {
+                        // Even the parts of two package paths that fit here
+                        // can be identical. Give each a stable position.
+                        g.text(x, y, 4, &format!("{:>3}", i + 1), bold(MINT, bg));
+                    } else {
+                        g.text(x + 1, y, 1, &mark.to_string(), bold(MINT, bg));
+                    }
                     let available = if let Action::Select(index) = action {
                         g.text(x, y, 4, &format!("{:>3}", index + 1), bold(MINT, bg));
                         let status = self.live.label(name);
@@ -874,8 +1379,35 @@ impl Editor {
                     };
                     // Use the second half of the tap target for long names.
                     // Keep the suffix where similar IDs and ports often differ.
-                    let label = bold(if focus { MINT } else { INK }, bg);
-                    let (first, rest) = split_label(name, available);
+                    // For a long immediate-copy label, show the entire
+                    // destination before spending space on an origin.
+                    let short;
+                    let display = if matches!(action, Action::CopyBlock(_))
+                        && name.width() > usize::from(available) * 2
+                    {
+                        name.split_once(" ← ").map_or(name.as_str(), |(key, _)| key)
+                    } else if matches!(action, Action::Triggers(triggers::Command::Edit(_)))
+                        && name.width() > 2 * usize::from(available)
+                    {
+                        name.split_once(" · ").map_or(name.as_str(), |(id, _)| id)
+                    } else if matches!(action, Action::InspectInput(_))
+                        && let Some((key, status)) = name.split_once(" · ")
+                        && key.len() > usize::from(available)
+                    {
+                        // Port and occurrence IDs are ASCII. Even narrow
+                        // lists must distinguish successive loop rounds.
+                        let prefix = key
+                            .split('/')
+                            .find(|s| s.starts_with('@'))
+                            .map(|s| s.split('.').next().unwrap())
+                            .unwrap_or(&key[..6]);
+                        let tail = usize::from(available) - prefix.len() - 1;
+                        short = format!("{prefix}…{} · {status}", &key[key.len() - tail..]);
+                        &short
+                    } else {
+                        name.as_str()
+                    };
+                    let (first, rest) = split_label(display, available);
                     g.text(x + 4, y, available, first, label);
                     let width = w - 5;
                     if rest.width() <= usize::from(width) {
@@ -919,10 +1451,21 @@ impl Editor {
                     .unwrap_or(" ");
                 g.text(i32::from(x) + 2, i32::from(y) + 2, 2, cell, bold(BG, MINT));
             }
-            Mode::Review(review) => {
-                self.scroll = paragraphs(
+            Mode::Proposal(panel) => {
+                self.pages.literal = true;
+                self.scroll = self.pages.draw(
                     g,
-                    (2, 2, v.cols - 4, v.rows - 5),
+                    v.reading_area(),
+                    BG,
+                    self.scroll,
+                    &[(INK, panel.body().into())],
+                );
+            }
+            Mode::Review(review) => {
+                self.pages.literal = review.literal;
+                self.scroll = self.pages.draw(
+                    g,
+                    v.reading_area(),
                     BG,
                     self.scroll,
                     &[(INK, review.body.as_str().into())],
@@ -937,14 +1480,35 @@ impl Editor {
                 self.scroll =
                     paragraphs(g, (2, 2, v.cols - 4, v.rows - 5), BG, self.scroll, &blocks);
             }
+            Mode::Binding(panel) => {
+                let blocks = [
+                    (SKY, panel.heading.as_str().into()),
+                    (INK, panel.escaped.as_str().into()),
+                    (MUTED, panel.detail.as_str().into()),
+                ];
+                self.scroll = self
+                    .pages
+                    .draw(g, v.reading_area(), BG, self.scroll, &blocks);
+            }
             Mode::Inspect => {
-                self.scroll = self.details(g, (2, 2, v.cols - 4, v.rows - 5), BG, self.scroll);
+                let mut pages = std::mem::take(&mut self.pages);
+                self.scroll = self.details(g, v.reading_area(), BG, self.scroll, &mut pages);
+                if !self.live.running() {
+                    self.pages = pages;
+                }
             }
             _ => (),
         }
     }
 
-    fn details(&self, g: &mut Grid, area: (i32, i32, u16, u16), bg: u32, scroll: usize) -> usize {
+    fn details(
+        &self,
+        g: &mut Grid,
+        area: (i32, i32, u16, u16),
+        bg: u32,
+        scroll: usize,
+        pages: &mut Pages,
+    ) -> usize {
         let Ok(n) = self.selected() else {
             return paragraphs(
                 g,
@@ -961,24 +1525,29 @@ impl Editor {
         let mut blocks: Vec<(u32, Cow<'_, str>)> =
             vec![(accent(n), format!("{}{separator}{}", n.id, kind(n)).into())];
         let counted = self.counted_loop(&n.id);
+        let state = self.live.label(&n.id);
+        let steps = self.inspected_steps(&n.id);
+        let mut loop_info = Vec::new();
         if let Some((number, region)) = counted {
             let repeats = region.repeats;
-            blocks.push((
+            loop_info.push((
                 SKY,
                 format!("L{number} +{repeats} · {} total", repeats + 1).into(),
             ));
-            blocks.push((INK, format!("{} → {}", region.start, region.end).into()));
+            loop_info.push((INK, format!("{} → {}", region.start, region.end).into()));
             if let Some(port) = &region.feedback {
-                blocks.push((SKY, format!("{}.out → {port}", region.end).into()));
+                loop_info.push((SKY, format!("{}.out → {port}", region.end).into()));
             } else {
-                blocks.push((MUTED, "No feedback".into()));
+                loop_info.push((MUTED, "No feedback".into()));
             }
         }
-        let state = self.live.label(&n.id);
-        let steps = self.live.details(&n.id);
-        if steps
-            .first()
-            .is_none_or(|(_, rec)| rec.state.label() != state)
+        if area.3 > 7 || steps.is_empty() {
+            blocks.append(&mut loop_info);
+        }
+        if self.cause.is_none()
+            && steps
+                .first()
+                .is_none_or(|(_, rec)| rec.state.label() != state)
         {
             blocks.push((state_color(state), state.into()));
         }
@@ -987,7 +1556,12 @@ impl Editor {
                 blocks.push((MUTED, "\nOTHER STEPS".into()));
             }
             let label = rec.state.label();
-            let heading = if id == n.id {
+            let short = i == 0 && area.3 <= 7 && !self.live.running();
+            // Leave a row for actual data even with a two-line card heading.
+            let inline = short && id == n.id && label == "succeeded" && rec.attempt > 0;
+            let heading = if inline {
+                Cow::Owned(format!("{label} Attempt {}", rec.attempt))
+            } else if id == n.id {
                 Cow::Borrowed(label)
             } else {
                 Cow::Owned(format!("{id} · {label}"))
@@ -1027,15 +1601,36 @@ impl Editor {
             if let Some(detail) = rec.routing_summary() {
                 blocks.push((SKY, detail.into()));
             }
+            // Put the saved process diagnostic before the adapter's
+            // generic exit message when only five body rows are available.
+            let diagnostic_first = short && label == "failed" && !rec.stderr.is_empty();
+            if diagnostic_first {
+                blocks.push((GOLD, rec.stderr.as_str().into()));
+            }
             if let Some(err) = rec.state.error() {
                 blocks.push((CORAL, err.into()));
             }
-            if rec.attempt > 0 {
+            if short && label == "blocked" && id == n.id && counted.is_none() {
+                for port in self.graph().inputs(&n.task).unwrap().keys() {
+                    let end = format!("{}.{port}", n.id);
+                    if let Some(edge) = self.graph().edges.iter().find(|edge| edge.to == end) {
+                        blocks.push((SKY, format!("{port} ← {}", edge.from).into()));
+                    }
+                }
+            }
+            if rec.attempt > 0 && !inline {
                 blocks.push((MUTED, format!("Attempt {}", rec.attempt).into()));
             }
             if let Some(value) = rec.state.value() {
                 let output = value.display();
-                blocks.push((MINT, format!("\nOUTPUT  ·  {} ms", rec.elapsed_ms).into()));
+                let heading = if self.live.event_input.as_deref() == Some(id) {
+                    "Saved event · c copy".to_owned()
+                } else if short {
+                    format!("OUTPUT · {} ms", rec.elapsed_ms)
+                } else {
+                    format!("\nOUTPUT  ·  {} ms", rec.elapsed_ms)
+                };
+                blocks.push((MINT, heading.into()));
                 blocks.push((
                     INK,
                     if output.is_empty() {
@@ -1055,8 +1650,11 @@ impl Editor {
             } else {
                 Cow::Borrowed(rec.stderr.as_str())
             };
-            if !error.is_empty() {
+            if !diagnostic_first && !error.is_empty() {
                 blocks.extend([(GOLD, "\nDIAGNOSTICS".into()), (INK, error)]);
+            }
+            if i == 0 {
+                blocks.append(&mut loop_info);
             }
         }
         if !self.live.run_id.is_empty() {
@@ -1073,7 +1671,14 @@ impl Editor {
             }
             .into(),
         ));
-        blocks.push((MUTED, "\nINPUTS".into()));
+        blocks.push((
+            MUTED,
+            if self.live.bindings.is_empty() {
+                "\nINPUTS".into()
+            } else {
+                "\nINPUT WIRING".into()
+            },
+        ));
         let inputs = self.graph().inputs(&n.task).unwrap();
         if inputs.is_empty() {
             blocks.push((INK, "None".into()));
@@ -1122,11 +1727,20 @@ impl Editor {
         if let Some(max) = n.max_steps {
             blocks.push((SKY, format!("Max steps · {max}").into()));
         }
-        self.instructions(&mut blocks, &n.task);
-        paragraphs(g, area, bg, scroll, &blocks)
+        self.instructions(
+            &mut blocks,
+            &n.task,
+            self.live.event_input.as_ref() == Some(&n.id),
+        );
+        pages.draw(g, area, bg, scroll, &blocks)
     }
 
-    fn instructions<'a>(&'a self, blocks: &mut Vec<(u32, Cow<'a, str>)>, task: &'a Task) {
+    fn instructions<'a>(
+        &'a self,
+        blocks: &mut Vec<(u32, Cow<'a, str>)>,
+        task: &'a Task,
+        manual_sample: bool,
+    ) {
         let p = match task {
             Task::Primitive(p) => p,
             Task::Use { name } => match &self.graph().definitions[name] {
@@ -1138,7 +1752,7 @@ impl Editor {
                             accent(child),
                             format!("\n{} / {}", child.id, kind(child)).into(),
                         ));
-                        self.instructions(blocks, &child.task);
+                        self.instructions(blocks, &child.task, false);
                     }
                     for edge in &pkg.edges {
                         blocks.push((MUTED, format!("{} → {}", edge.from, edge.to).into()));
@@ -1193,6 +1807,7 @@ impl Editor {
         let heading = match p {
             Primitive::Shell(_) => "\nCOMMAND",
             Primitive::TextInput { .. } => "\nLITERAL TEXT",
+            Primitive::JsonInput { .. } if manual_sample => "\nManual sample",
             Primitive::JsonInput { .. } => "\nJSON OBJECT",
             Primitive::FileInput(_) => "\nREAD FILE",
             _ if p.is_writer() && p.destination().is_some() => "\nWRITE FILE",
@@ -1209,10 +1824,13 @@ impl Editor {
             Primitive::Shell(s) if s.inputs.is_empty() => "stdin · empty",
             Primitive::Shell(_) => "stdin · raw output",
             Primitive::TextInput { .. } | Primitive::JsonInput { .. } => {
-                blocks.push((
-                    SKY,
-                    format!("{} bytes · literal", p.instruction().len()).into(),
-                ));
+                let len = p.instruction().len();
+                let detail = if manual_sample {
+                    format!("Manual sample · {len} B")
+                } else {
+                    format!("{len} bytes · literal")
+                };
+                blocks.push((SKY, detail.into()));
                 return;
             }
             Primitive::FileInput(_) => p.output().name(),
@@ -1248,7 +1866,23 @@ impl Editor {
 // Prefer a space when a word would straddle a row. Long names, paths and
 // command text still wrap at grapheme boundaries. Keep all bytes in order.
 fn paragraph_row(line: &str, width: u16) -> (&str, &str) {
-    let mut left = usize::from(width);
+    let w = usize::from(width);
+    // ASCII log lines are common. Include two characters of lookahead
+    // to avoid splitting a combining cluster at the word break.
+    if line.as_bytes()[..line.len().min(w + 2)].is_ascii() {
+        if line.len() <= w {
+            return (line, "");
+        }
+        if line.as_bytes()[w] == b' ' {
+            return line.split_at(w + 1);
+        }
+        let split = line[..w]
+            .rfind(' ')
+            .filter(|&i| line.as_bytes()[..i].iter().any(|&c| c != b' '))
+            .map_or(w, |i| i + 1);
+        return line.split_at(split);
+    }
+    let mut left = w;
     let mut space = 0;
     let mut word = false;
     for (i, g) in line.grapheme_indices(true) {
@@ -1363,35 +1997,5 @@ fn paragraphs(
     scroll: usize,
     blocks: &[(u32, Cow<'_, str>)],
 ) -> usize {
-    // Keep wrapping bounded to the visible window. The last page is retained
-    // so End can seek without allocating a copy of every row.
-    let mut rows = VecDeque::new();
-    let mut count = 0usize;
-    'block: for (fg, text) in blocks {
-        for line in text.lines() {
-            let mut remaining = line;
-            loop {
-                let (row, tail) = paragraph_row(remaining, w);
-                if row.is_empty() && !tail.is_empty() {
-                    break;
-                }
-                rows.push_back((*fg, row));
-                count += 1;
-                if rows.len() > h as usize {
-                    rows.pop_front();
-                }
-                if count >= scroll.saturating_add(h as usize) {
-                    break 'block;
-                }
-                remaining = tail;
-                if remaining.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    for (row, (fg, line)) in rows.into_iter().enumerate() {
-        g.text(x, y + row as i32, w, line, style(fg, bg));
-    }
-    count.saturating_sub(h as usize)
+    Pages::default().draw(g, (x, y, w, h), bg, scroll, blocks)
 }

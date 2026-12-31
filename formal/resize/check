@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/resize/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/resize/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Resize.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_resize() {
+    name=$1 expected=0 marker='No error has been found.'
+    if [ "$#" -ge 2 ]; then
+        expected=12
+        marker="Invariant $2 is violated."
+        printf 'CONSTANT Fault = "%s"\nINIT Init\nNEXT Next\nINVARIANT %s\n' "${4:-$name}" "$2" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Resize > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    if [ "$#" -ge 3 ] && [ "$(grep -F '/\ outcome = ' "$name.log" | tail -n 1)" != "/\ outcome = \"$3\"" ]; then
+        cat "$name.log" >&2
+        echo "Expected a final $3 outcome for $name" >&2
+        exit 1
+    fi
+    printf 'Resize %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$marker"
+    fi
+}
+
+check_resize Safety
+python3 -B oracle.py Safety.out
+check_resize delete OldTap delete
+check_resize fresh OldTap fresh
+check_resize draft OldTap discard
+check_resize grow OldTap save
+check_resize desktop OldTap discard
+check_resize held Held
+check_resize paste Held
+check_resize second Reviewed
+check_resize key Quiet
+check_resize save Quiet save
+check_resize discard Quiet discard
+check_resize enter Quiet discard
+check_resize focus Focus
+check_resize header Separate
+check_resize footer Separate
+check_resize refresh Preserved
+check_resize trust Fresh
+check_resize deliberate Forever fresh none

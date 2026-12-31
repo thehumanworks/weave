@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/touch/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/touch/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Touch.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+# TLC 1.7.4 extracts standard modules by name.
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_touch() {
+    name=$1 expected=0 marker='No error has been found.'
+    if [ "$#" -ge 2 ]; then
+        expected=12
+        marker="Invariant $2 is violated."
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\nINVARIANT %s\n' "${4:-$name}" "$2" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Touch > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    # Some broken layouts also have milder witnesses. Require the actual
+    # unintended dispatch in the targeted cases, including both Discards.
+    if [ "$#" -ge 3 ] && [ "$(grep -F '/\ sent = ' "$name.log" | tail -n 1)" != "/\ sent = \"$3\"" ]; then
+        cat "$name.log" >&2
+        echo "Expected a final $3 dispatch for $name" >&2
+        exit 1
+    fi
+    printf 'Touch %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$marker"
+    fi
+}
+
+check_touch Safety
+python3 -B oracle.py Safety.out
+check_touch drop Works
+for fault in drag resize retarget finish; do
+    check_touch "$fault" Cancelled
+done
+for fault in back place cut apply; do
+    check_touch "$fault" NoFallthrough
+done
+for fault in allow withdraw carry; do
+    check_touch "$fault" Separate
+done
+check_touch sticky Disarmed
+check_touch active NoRestart stop
+check_touch completed NoRestart
+check_touch completedRun NoRun run completed
+check_touch shared NoRestart run
+check_touch late NoRestart stop
+check_touch stuck Rearmed
+check_touch list NoDisposition
+check_touch quitRows NoDisposition discardQuit
+check_touch openRows NoDisposition discardOpen
+check_touch path NoDisposition saveOpen
+check_touch saveRight NoRepeat stop
+check_touch armed NoRepeat
+check_touch receipt NoRepeat
+check_touch receiptRun NoRun run receipt
+check_touch inspected Forever run none

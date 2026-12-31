@@ -147,7 +147,7 @@
         <figure>
           <figcaption>
             <h3>Run the four cards</h3>
-            <p>Press <kbd>r</kbd> and wait for <strong>5 succeeded</strong>. You see five steps because <strong>heading</strong> runs two commands. One capitalizes English letters and the other adds <code>#</code>. From <strong>start</strong>, press <kbd>Shift</kbd> + <kbd>Tab</kbd> to select <strong>combine</strong>.</p>
+            <p>Press <kbd>r</kbd> and wait for <strong>5 succeeded</strong>. Pressing <kbd>r</kbd> again opens View. To interrupt a run, tap <strong>Stop</strong> or press <kbd>Ctrl</kbd> + <kbd>C</kbd>. You see five steps because <strong>heading</strong> runs two commands. One capitalizes English letters and the other adds <code>#</code>. From <strong>start</strong>, press <kbd>Shift</kbd> + <kbd>Tab</kbd> to select <strong>combine</strong>.</p>
           </figcaption>
           <a class="shot canvas" href="images/local.png">
             <img src="images/local.png" width="1640" height="880" alt="The editor shows card 4, combine, selected and the message Run complete · 5 succeeded.">
@@ -189,6 +189,10 @@
       <span class="tag" aria-hidden="true">#4</span><i class="port in" aria-hidden="true"></i><i class="track" aria-hidden="true"></i>
       <div class="step-head"><h2 id="next-title">What will you weave?</h2><span class="state" aria-hidden="true"></span></div>
       <p class="next-intro">Run these from the same folder. For Nix, use <code>./result/bin/weave</code> in place of <code>./bin/weave</code>.</p>
+      <p class="next-intro">Try <code>./bin/weave edit report.json --mobile</code> with a new file. Tap <strong>Starters → Event report → Save</strong> or press <kbd>S</kbd> <kbd>1</kbd> <kbd>s</kbd>. Choose <strong>Run</strong> for a local sample and <strong>View</strong> for the result.</p>
+      <p class="next-intro">To receive a local event, run <code>python3 scripts/try-trigger.py</code> from the extracted bundle. Review the example before sending a test ticket. On a phone, open the editor and tap <strong>Menu → Triggers</strong> to <a href="triggers.md">plan a schedule or webhook</a>.</p>
+      <p class="next-intro">Copy the preview command from <strong>Review</strong> and save your file. In a terminal, add <code>--confirm</code> to review and start a <a href="triggers.md#arm-a-schedule">foreground session</a>. Keep it open. <kbd>Ctrl</kbd> + <kbd>C</kbd> stops intake.</p>
+      <p class="next-intro">Webhook returned <code>429</code>? Press <kbd>A</kbd> on the board or tap <strong>Menu → Triggers → Activity</strong> to <a href="triggers.md#find-a-blocking-run">find the blocking run</a>. Select it to check whether work is in progress or needs repair.</p>
       <div class="bus" aria-hidden="true"></div>
       <div class="projects">
         <article class="node">
@@ -214,6 +218,7 @@
           <p>Claude Code and Codex review staged changes. Pi combines their findings. Open the example to explore it without running it.</p>
           <pre tabindex="0"><code>./bin/weave edit examples/review.json</code></pre>
           <p class="small">To run, sign in to all three tools. Open the example from your Git repository using full paths to Weave and the file. Agents can send code to providers, use paid quota and change files.</p>
+          <p>Start <code>weave mcp</code> in your sketch directory to <a href="mcp.md#create-and-run-a-workflow">create and run a workflow with an assistant</a>. Each save and run needs local approval. For a saved sketch, press <kbd>P</kbd> or tap <b>Menu → Proposals</b> to review an edit. After the client saves, <a href="editor.md#compare-a-draft-with-disk">compare your draft with disk</a> using <kbd>O</kbd>.</p>
           <a href="../examples/review.json">View review.json <span aria-hidden="true">↗</span></a>
         </article>
       </div>
@@ -225,6 +230,8 @@
     <a href="workflows.md">Workflows</a>
     <a href="routing.md">Routing</a>
     <a href="recovery.md">Recovery</a>
+    <a href="triggers.md">Schedules and webhooks</a>
+    <a href="mcp.md">Agent tools (MCP)</a>
     <a href="#top">Back to top</a>
   </footer>
   <nav class="keybar" aria-label="In this guide">

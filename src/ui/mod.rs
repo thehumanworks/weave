@@ -1,7 +1,9 @@
 //! The editor operates on the same document that the CLI reads. A preview
 //! (gesture, field, camera, menu or run) never mutates the saved graph.
+mod bindings;
 mod browser;
 mod clipboard;
+mod compare;
 mod control;
 mod credential;
 mod edit;
@@ -10,9 +12,13 @@ mod help;
 mod input;
 mod live;
 mod loops;
+mod proposals;
+mod repeat;
 mod routes;
 mod runs;
 mod scene;
+mod starters;
+mod triggers;
 mod view;
 mod viewport;
 use viewport::{Zoom, camera};
@@ -27,7 +33,7 @@ use std::{
 };
 
 use self::{
-    edit::{Action, Field, Menu},
+    edit::{Action, Field, Menu, MenuKind, Parent},
     grid::Grid,
     help::Guide,
     input::Input,
@@ -70,8 +76,39 @@ enum Mode {
     Secret(crate::key::Entry),
     Edit(Field, Input),
     Inspect,
+    Binding(bindings::Panel),
     Help(Guide),
     Review(runs::Review),
+    Recheck(Box<Mode>),
+    Proposal(Box<proposals::Panel>),
+}
+
+impl Mode {
+    // A worker can join while Quit is open, even behind a resize pause.
+    // Keep the same choices and focus. A completed job cannot be stopped.
+    fn run_ended(&mut self, dirty: bool) {
+        match self {
+            Self::Recheck(previous) => previous.run_ended(dirty),
+            Self::Menu(menu) if menu.kind == MenuKind::Confirm => {
+                if let Some((_, name, Action::Discard)) = menu.items.last_mut() {
+                    if dirty {
+                        menu.title = "Save changes?".into();
+                    } else {
+                        menu.title = "Run ended · Quit?".into();
+                        *name = "Quit".into();
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn resumed(self) -> Self {
+        match self {
+            Self::Recheck(previous) => *previous,
+            previous => previous,
+        }
+    }
 }
 
 enum Grab {
@@ -97,9 +134,13 @@ enum Grab {
     },
 }
 
+#[derive(Clone)]
 struct Snapshot {
     bytes: Rc<Vec<u8>>,
     selected: usize,
+    // Only snapshots from before a Combine need their own base. Never
+    // interpret an older graph as deleting changes from the new disk file.
+    prior: Option<Rc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,15 +162,22 @@ struct Editor {
     mobile_first: usize,
     renderer: Renderer,
     grab: Option<Grab>,
+    repeat: repeat::LastInput,
     mode: Mode,
     undo: VecDeque<Snapshot>,
     redo: VecDeque<Snapshot>,
     current: Rc<Vec<u8>>,
     saved: Rc<Vec<u8>>,
+    prior: Option<Rc<Vec<u8>>>,
     quit: bool,
     message: String,
     error: bool,
+    file_conflict: bool,
     scroll: usize,
+    pages: view::Pages,
+    // Source card and the exact occurrence selected via Cause. The
+    // primary record of its enclosing package may be a different failure.
+    cause: Option<(usize, String)>,
     live: Live,
     jobs: usize,
 }
@@ -161,21 +209,26 @@ impl Editor {
             mobile_first: 0,
             renderer: Renderer::TextOnly,
             grab: None,
+            repeat: repeat::LastInput::default(),
             mode: Mode::Canvas,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             saved: current.clone(),
+            prior: None,
             current,
             quit: false,
             message: String::new(),
             error: false,
+            file_conflict: false,
             scroll: 0,
+            pages: view::Pages::default(),
+            cause: None,
             live: Live::default(),
         })
     }
 
     fn dirty(&self) -> bool {
-        self.current != self.saved
+        self.prior.is_some() || self.current != self.saved
     }
 
     fn graph(&self) -> &Workflow {
@@ -192,9 +245,11 @@ impl Editor {
     fn notice(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.error = false;
+        self.file_conflict = false;
     }
 
     fn pick(&mut self, index: usize, view: View) {
+        self.cause = None;
         self.selected_wire = None;
         self.selected = index;
         self.scroll = 0;
@@ -204,6 +259,7 @@ impl Editor {
     }
 
     fn escape(&mut self) {
+        self.cause = None;
         self.selected_wire = None;
         self.grab = None;
         self.mode = Mode::Canvas;
@@ -212,11 +268,18 @@ impl Editor {
     }
 
     fn cancel(&mut self, view: View) {
-        let previous = std::mem::take(&mut self.mode);
+        let previous = std::mem::take(&mut self.mode).resumed();
+        let cause = self.cause.take();
         self.escape();
         match previous {
+            Mode::Proposal(panel) => panel.back(self),
+            Mode::Binding(panel) => {
+                self.cause = cause;
+                self.menu(panel.menu);
+            }
             Mode::Place { .. } => self.pick(self.selected, view),
-            Mode::Menu(m) if matches!(m.items.first(), Some((_, _, Action::CopyBlock(_)))) => {
+            Mode::Inspect if cause.is_some() => {
+                self.pick(cause.unwrap().0, view);
                 self.mode = Mode::Inspect;
             }
             Mode::Menu(Menu {
@@ -225,7 +288,55 @@ impl Editor {
             }) => {
                 self.mode = Mode::Edit(Field::Instruction, input);
             }
+            previous => {
+                let parent = match previous {
+                    Mode::Menu(m) => m.parent,
+                    Mode::Review(r) => r.back,
+                    Mode::Edit(Field::Trigger(setting), _) => setting.parent(),
+                    _ => Parent::Canvas,
+                };
+                match parent {
+                    Parent::Canvas => (),
+                    Parent::Inspector => {
+                        self.cause = cause;
+                        self.mode = Mode::Inspect;
+                    }
+                    Parent::Trigger(i) => self.menu(self.trigger_menu(i)),
+                    Parent::TriggerList(row) => self.menu(self.trigger_list(row)),
+                    Parent::Schedule => self.menu(triggers::schedules(2)),
+                }
+            }
+        }
+    }
+
+    // A new viewport can move a destructive action under the last tap.
+    // Keep the exact review, but require a separate, disjoint action to
+    // display the decision buttons again. Never fall through to the canvas.
+    fn resized(&mut self, view: View) {
+        self.grab = None;
+        self.repeat.resized();
+        match &mut self.mode {
+            Mode::Proposal(p) if p.operation().is_some() => {
+                self.cancel(view);
+                self.notice("Resized · ask again");
+            }
+            Mode::Wire { tip, .. } => *tip = None,
+            Mode::Menu(m) if m.kind == MenuKind::Confirm => {
+                m.focus = 0;
+                self.mode = Mode::Recheck(Box::new(std::mem::take(&mut self.mode)));
+            }
+            Mode::Review(r) if r.decision.is_some() => {
+                self.mode = Mode::Recheck(Box::new(std::mem::take(&mut self.mode)));
+            }
             _ => (),
+        }
+        self.fit(view);
+        if let Mode::Place { node, .. } = &self.mode {
+            self.reveal(
+                view,
+                node.position.unwrap(),
+                card_height(self.graph(), node),
+            );
         }
     }
 
@@ -234,7 +345,8 @@ impl Editor {
             if matches!(event, Event::Key(Key::Ctrl('c'))) && self.live.running() {
                 self.live.stop();
             }
-            if matches!(event, Event::Key(Key::Char('q') | Key::Ctrl('c')))
+            if matches!(event, Event::Key(Key::Char('q')))
+                && matches!(self.mode, Mode::Canvas)
                 && !self.dirty()
                 && !self.live.running()
             {
@@ -242,8 +354,18 @@ impl Editor {
             }
             return Ok(());
         }
+        if let Some(hint) = self.repeat.blocked(&event) {
+            self.grab = None;
+            self.notice(hint);
+            return Ok(());
+        }
         if let Event::Mouse(button, x, y) = event {
             return self.mouse(button, (x.into(), y.into()), view);
+        }
+        // A paste can replace the destination under a held Apply button.
+        self.grab = None;
+        if matches!(event, Event::PasteTooLarge) {
+            anyhow::bail!("Paste over 4 MiB");
         }
         if let Event::Paste(text) = event {
             match &mut self.mode {
@@ -260,23 +382,32 @@ impl Editor {
         let Event::Key(key) = event else {
             return Ok(());
         };
-        self.grab = None;
         match key {
             Key::Esc => {
                 self.cancel(view);
                 return Ok(());
             }
             Key::Ctrl('o')
-                if matches!(self.mode, Mode::Canvas | Mode::Inspect | Mode::Edit(..)) =>
+                if matches!(
+                    self.mode,
+                    Mode::Canvas | Mode::Inspect | Mode::Binding(_) | Mode::Edit(..)
+                ) =>
             {
                 return self.action(Action::Copy, view);
             }
             Key::Ctrl('c') if self.live.running() => return self.action(Action::Stop, view),
-            Key::Ctrl('c') if !matches!(self.mode, Mode::Canvas) => {
-                self.cancel(view);
+            Key::Ctrl('c') => {
+                // A delayed interrupt can arrive after completion. It is
+                // never a request to throw away a field or close the editor.
+                if !self.error {
+                    self.notice(if matches!(self.mode, Mode::Canvas) {
+                        "No run · q quits"
+                    } else {
+                        "No run · Esc back"
+                    });
+                }
                 return Ok(());
             }
-            Key::Ctrl('c') => return self.action(Action::Quit, view),
             _ => (),
         }
         self.notice("");
@@ -298,6 +429,11 @@ impl Editor {
             }
         }
         match &mut self.mode {
+            Mode::Recheck(_) => {
+                if key == Key::Char('a') {
+                    self.action(Action::Recheck, view)?;
+                }
+            }
             Mode::Secret(entry) => match key {
                 Key::Enter | Key::Ctrl('s') => self.credential(credential::Credential::Save)?,
                 _ => entry.edit(key)?,
@@ -311,21 +447,72 @@ impl Editor {
             },
             Mode::Menu(menu) => {
                 if let Some(action) = menu.key(key, view.page()) {
-                    self.action(action, view)?;
+                    let switching = matches!(
+                        action,
+                        Action::File(browser::File::SaveThen(_) | browser::File::DiscardThen(_))
+                    );
+                    let outcome = self.action(action, view);
+                    // A switch can replace the entire editor. A held s or d
+                    // must not save or delete from the restored canvas.
+                    if switching && matches!(key, Key::Char('s' | 'd')) {
+                        self.repeat = repeat::LastInput::Switch(key);
+                    }
+                    outcome?;
                 }
             }
             Mode::Help(guide) if matches!(key, Key::Tab | Key::BackTab) => {
                 let next = guide.turn(key == Key::BackTab);
                 self.action(Action::Help(next), view)?;
             }
-            Mode::Inspect | Mode::Help(_) | Mode::Review(_) => match key {
-                Key::Char('c') if matches!(self.mode, Mode::Inspect) => {
+            Mode::Inspect
+            | Mode::Help(_)
+            | Mode::Review(_)
+            | Mode::Binding(_)
+            | Mode::Proposal(_) => match key {
+                Key::Char(c @ ('P' | 'x' | 'a' | 'y'))
+                    if matches!(self.mode, Mode::Proposal(_)) =>
+                {
+                    use proposals::Command::*;
+                    use weave::approval::Resolution;
+                    self.proposals(match c {
+                        'P' => List,
+                        'x' => Ask(Resolution::Revoke),
+                        'a' => Ask(Resolution::Allow),
+                        _ => Confirm,
+                    })?;
+                }
+                Key::Enter | Key::Char('q' | 'i' | '?')
+                    if matches!(self.mode, Mode::Proposal(_)) =>
+                {
+                    self.cancel(view)
+                }
+                Key::Char('u') if matches!(self.mode, Mode::Inspect) => {
+                    self.escape();
+                    self.runs(false)?;
+                }
+                Key::Char(k @ ('f' | 's')) if matches!(self.mode, Mode::Inspect) => {
+                    if let Some((shortcut, action)) = self.inspector_action()
+                        && k == shortcut
+                    {
+                        self.action(action, view)?;
+                    }
+                }
+                Key::Char('b') if matches!(self.mode, Mode::Inspect) => {
+                    self.action(Action::SavedInputs, view)?
+                }
+                Key::Char('c')
+                    if matches!(self.mode, Mode::Inspect | Mode::Binding(_))
+                        || matches!(&self.mode, Mode::Review(r) if r.command.is_some()) =>
+                {
                     self.action(Action::Copy, view)?
                 }
                 Key::Char('C') if matches!(self.mode, Mode::Inspect) => {
                     self.action(Action::Blocks, view)?
                 }
-                Key::Char('y') if matches!(self.mode, Mode::Review(_)) => self.confirm()?,
+                Key::Char('m') if matches!(&self.mode, Mode::Review(r) if r.combine.is_some()) => {
+                    self.ask_combine()?
+                }
+                Key::Char('y') if matches!(self.mode, Mode::Review(_)) => self.confirm(view)?,
                 Key::Enter | Key::Char('q' | 'i' | '?') => self.escape(),
                 Key::Tab if matches!(self.mode, Mode::Inspect) => self.next(1, view),
                 Key::BackTab if matches!(self.mode, Mode::Inspect) => self.next(-1, view),
@@ -440,7 +627,11 @@ impl Editor {
             self.grab = None;
             match &mut self.mode {
                 Mode::Menu(m) => m.shift(dy as isize),
-                Mode::Help(_) | Mode::Inspect | Mode::Review(_) => {
+                Mode::Help(_)
+                | Mode::Inspect
+                | Mode::Review(_)
+                | Mode::Binding(_)
+                | Mode::Proposal(_) => {
                     self.scroll = self.scroll.saturating_add_signed(3 * dy as isize)
                 }
                 Mode::Canvas | Mode::Pan | Mode::Place { .. } | Mode::Wire { .. } => {
@@ -474,7 +665,11 @@ impl Editor {
         match button {
             Mouse::Down => {
                 self.grab = None;
-                self.notice("");
+                // Keep the conflict shortcut visible and hittable through
+                // release. A different target clears the old notice.
+                if !view.conflict_at(self, screen) {
+                    self.notice("");
+                }
                 if let Some(action) = view.button_at(self, screen) {
                     // A swipe or a Stop button changing to Run under a finger
                     // must not launch a workflow. Palette items alone drag out.
@@ -577,7 +772,10 @@ impl Editor {
                 _ => (),
             },
             Mouse::Up => match self.grab.take() {
-                Some(Grab::Button(action)) => self.action(action, view)?,
+                Some(Grab::Button(action)) => {
+                    self.repeat.released(screen);
+                    self.action(action, view)?;
+                }
                 Some(Grab::Overview(index)) => {
                     self.selected = index;
                     self.set_zoom(0, view);
@@ -705,18 +903,7 @@ pub fn edit(
         }
         if size != current {
             if size.cols != current.cols || size.rows != current.rows {
-                editor.grab = None;
-                if let Mode::Wire { tip, .. } = &mut editor.mode {
-                    *tip = None;
-                }
-                editor.fit(view);
-                if let Mode::Place { node, .. } = &editor.mode {
-                    editor.reveal(
-                        view,
-                        node.position.unwrap(),
-                        card_height(editor.graph(), node),
-                    );
-                }
+                editor.resized(view);
             }
             size = current;
             redraw = true;
@@ -731,15 +918,43 @@ pub fn edit(
                 pending = term.queued_drag();
             }
             if let Err(err) = editor.event(event, view) {
-                editor.notice(err.root_cause().to_string());
-                editor.error = true;
+                if err.is::<weave::recovery::StaleRevision>() {
+                    // A stale confirmation (including a typed outcome) must
+                    // be discarded. Return to a context where u works.
+                    if !matches!(editor.mode, Mode::Inspect) {
+                        editor.escape();
+                    }
+                    editor.notice(runs::REFRESH);
+                } else if err.is::<weave::document::Conflict>()
+                    && matches!(editor.mode, Mode::Canvas)
+                {
+                    editor.notice(if editor.doc.is_published() {
+                        "conflict · O compare"
+                    } else {
+                        "Name taken · b c copy"
+                    });
+                    editor.file_conflict = true;
+                } else {
+                    editor.notice(err.root_cause().to_string());
+                }
+                editor.error = !err.is::<edit::BusyEdit>();
             }
             redraw = true;
         }
         if editor.live.poll() {
             redraw = true;
-            if !editor.live.running() && !editor.error {
-                editor.notice("");
+            if matches!(editor.mode, Mode::Inspect) {
+                editor.live.unread = false;
+            }
+            if !editor.live.running() {
+                editor.mode.run_ended(editor.dirty());
+                if !editor.error {
+                    editor.notice(if matches!(editor.mode, Mode::Edit(..)) {
+                        "Run ended · Apply?"
+                    } else {
+                        ""
+                    });
+                }
             }
         }
         if redraw {

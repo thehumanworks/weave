@@ -21,6 +21,12 @@ The [local example](examples/local.json) uses standard shell tools. It needs no 
 
 *The heading and count cards both read “staged changes”. The combine card brings their results together.*
 
+## Start from a blank board
+
+Run `./bin/weave edit report.json --mobile` with a new filename. Tap **Starters → Event report → Save** or press **S 1 s**. Tap **Run** to process an offline sample. **View** shows the result. **T** shows how the same cards can receive scheduled and webhook events. The file stays portable when you reopen it on desktop.
+
+[Starters](docs/editor.md#start-with-an-example) also includes a parallel agent review. Running that workflow sends staged changes to agents and may incur charges.
+
 ## Try another workflow
 
 - **[Repeat a task](docs/editor.md#repeat-a-chain-of-tasks).** Run `./bin/weave run examples/repeat.json` to see three passes print three lines of `DRAFT`.
@@ -44,6 +50,26 @@ Check that the plan keeps `reserve` and runs `review` and `publish`. Then apply 
 
 Weave reuses the original ticket and prints `Approved ticket-42`. [Retry in the editor or undo work](docs/editor.md#retry-just-the-failed-work).
 
+## Set up schedules and webhooks
+
+Try `python3 scripts/try-trigger.py` from an extracted bundle. Review the temporary report, then type `RUN` to send one local webhook. The listener receives ticket 73 and the file keeps sample 42. For a Cargo release build add `--weave target/release/weave`.
+
+Open `./bin/weave edit examples/triggers.json`. On a phone or desktop, choose **T** or **Menu → Triggers**, select **weekday** and **Review**. Copy the preview command or run `./bin/weave listen examples/triggers.json weekday --max-runs 1`. Saving leaves triggers idle.
+
+To [start a foreground session](docs/triggers.md#arm-a-schedule), add `--confirm`. Check the saved file and limits, type the six digits shown and press **Enter**. Keep this terminal open. **Ctrl+C** stops the listener and requests cancellation. No background job is installed.
+
+If a webhook returns **429**, press **A** on the board or tap **Menu → Triggers → Activity**. The [blocking run](docs/triggers.md#find-a-blocking-run) appears first, even if a different trigger started it. In another terminal in the same directory, use `./bin/weave triggers examples/triggers.json --activity`.
+
+## Connect an assistant over MCP
+
+Have your client launch `weave mcp` in a directory you choose. The assistant can [create a workflow from scratch](docs/mcp.md#create-and-run-a-workflow), edit one or run it. No flags or starter file required. **Each save and each run needs its own local approval.** Use `weave approve ID` to review a new file and `weave approve ID --yes` to grant one save. [Copy the client configuration](docs/mcp.md#connect-a-client).
+
+Use `--file phone.json` to restrict the server to one name, or `weave mcp --read-only` to check supplied text only. By default the assistant can inspect the structure of workflows by name in the server’s working directory.
+
+Open `weave edit phone.json` in the same directory. On a phone or desktop, press **P** or choose **Menu → Proposals**. Check the change and select **Allow → Grant** for one use. The client can then save it. Press **O** to [compare your draft with disk](docs/editor.md#compare-a-draft-with-disk). Reload a clean board with **o**. If you both made changes, **Combine** can keep compatible edits in one draft.
+
+To [diagnose a failed run](docs/mcp.md#recover-a-saved-run), follow the linked example to run a fresh copy and start `weave mcp --history` in the same directory. The assistant can explain what blocked the next step and what a retry would keep. Only approve trusted workflows. Shells and agents use your permissions.
+
 ## Build from source
 
 If macOS blocks the preview bundle, build from source. Extract `weave-source.tar.gz` and open a terminal in `weave/`, or use the root of a source checkout. Choose Nix with flakes enabled or Rust 1.89+ with a C compiler. Substitute the resulting path for `./bin/weave` above.
@@ -52,5 +78,6 @@ If macOS blocks the preview bundle, build from source. Extract `weave-source.tar
 | --- | --- |
 | `nix build` | `./result/bin/weave` |
 | `cargo build --release --locked` | `./target/release/weave` |
+| `nix develop -c cargo build --locked` | `./target/debug/weave` |
 
 [Editor and shortcuts](docs/editor.md#controls) · [Workflow files](docs/workflows.md) · [Recovery](docs/recovery.md) · [Engineering references and checks](docs/editor.md#engineering-references-and-checks)

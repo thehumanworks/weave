@@ -1,0 +1,93 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/mcp/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../..
+    exec nix develop -c ./formal/mcp/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Approval.tla Safety.cfg Copies.tla Copies.cfg Admission.tla Admission.cfg \
+    create/Create.tla create/Publication.cfg create/creation.py oracle.py admission.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+traces=$*
+check_model() {
+    name=$1 expected=0 message='No error has been found.'
+    if [ "$name" = Unfair ]; then
+        expected=13
+        message='Temporal properties were violated.'
+        printf 'CONSTANT Bug = "none"\nSPECIFICATION Unfair\nPROPERTY Settles\n' > "$name.cfg"
+    elif [ "$#" -eq 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; message="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; message="Action property $3 is violated." ;;
+        esac
+        bug=$name
+        if [ "$name" = late_commit ]; then bug=none; fi
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "$bug" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" "$model" > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'MCP %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$traces" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$message"
+    fi
+}
+model=Approval
+check_model Safety
+python3 -B oracle.py Safety.out
+for field in action workspace target snapshot base revision; do
+    check_model "$field" INVARIANT Bound
+done
+check_model missing PROPERTY Authorized
+check_model renewal PROPERTY Authorized
+check_model race PROPERTY Exclusive
+check_model late INVARIANT Durable
+check_model stale PROPERTY Fresh
+check_model cancel PROPERTY NoRestart
+check_model replay INVARIANT Once
+check_model Unfair
+
+model=Copies
+check_model Copies
+for control in device inode root directory file approve_copy restore; do
+    check_model "$control" INVARIANT Once
+done
+
+model=Admission
+check_model Admission
+python3 -B admission.py Copies.out Admission.out
+for operation in create repair freeze hook; do
+    check_model "$operation" INVARIANT Unchanged
+done
+check_model evidence INVARIANT Reviewed
+check_model source INVARIANT Reviewed
+check_model discard INVARIANT SuccessKept
+check_model late_commit PROPERTY NoLateCommit
+
+model=Create
+check_model Publication
+python3 -B creation.py Publication.out
+check_model sibling INVARIANT Scoped
+check_model elsewhere INVARIANT Scoped
+check_model excluded INVARIANT Scoped
+check_model automatic PROPERTY Authorized
+check_model skipCheck PROPERTY Absent
+check_model replace PROPERTY Preserved
+check_model restoreGrant INVARIANT Once

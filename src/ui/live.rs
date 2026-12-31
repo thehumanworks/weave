@@ -12,7 +12,7 @@ use std::{
 };
 
 use weave::{
-    engine::{Record, State, Update},
+    engine::{Record, State, StepInputs, Update},
     model::Workflow,
     process::Stream,
     recovery::{self, Saved, Status},
@@ -27,7 +27,7 @@ enum Notice {
 
 struct Job {
     cancel: Arc<AtomicBool>,
-    handle: JoinHandle<anyhow::Result<Saved>>,
+    handle: JoinHandle<anyhow::Result<(Saved, recovery::Inspection)>>,
     status: mpsc::Receiver<Notice>,
     chunks: mpsc::Receiver<Preview>,
 }
@@ -39,7 +39,16 @@ pub struct Live {
     pub rollback: BTreeMap<String, Record>,
     pub uncompensated: Vec<String>,
     pub run_id: String,
+    /// Show View instead of Run until the operator inspects this completion.
+    pub(super) unread: bool,
     pub revision: u64,
+    pub event_input: Option<String>,
+    inspection: Option<recovery::Inspection>,
+    // Derived from one saved plan. Live updates have no durable revision
+    // to review yet, so launching a job clears these shortcuts.
+    pub causes: BTreeMap<String, Vec<Arc<str>>>,
+    pub bindings: BTreeMap<Arc<str>, StepInputs>,
+    pub retryable: BTreeSet<String>,
     aliases: BTreeMap<String, String>,
     counted_ends: BTreeSet<String>,
     passive: BTreeSet<String>,
@@ -86,16 +95,11 @@ impl Live {
 
     pub fn recover(
         &mut self,
-        preview: &recovery::Preview,
-        action: recovery::Action,
+        reviewed: recovery::ReviewedAction,
         jobs: usize,
     ) -> anyhow::Result<()> {
-        let id = preview.run_id.clone();
-        let rev = preview.revision;
-        let fresh = matches!(action, recovery::Action::Fresh);
-        self.launch(move |cancel, observe| {
-            recovery::execute(&id, Some(rev), action, jobs, cancel, observe)
-        })?;
+        let fresh = matches!(reviewed.action(), recovery::Action::Fresh);
+        self.launch(move |cancel, observe| reviewed.execute(jobs, cancel, observe))?;
         if fresh {
             self.records.clear();
             self.rollback.clear();
@@ -118,7 +122,7 @@ impl Live {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let handle = thread::Builder::new().spawn(move || {
-            run(&flag, &|update| match update {
+            let saved = run(&flag, &|update| match update {
                 Update::Run(id) => {
                     let _ = updates.send(Notice::Run(id.into()));
                 }
@@ -128,7 +132,10 @@ impl Live {
                 Update::Chunk(id, stream, bytes) => {
                     let _ = preview.try_send((id.into(), stream, bytes.to_vec()));
                 }
-            })
+            })?;
+            // Keep the final evidence pass off the redraw thread.
+            let inspection = saved.inspection()?;
+            Ok((saved, inspection))
         })?;
         self.job = Some(Job {
             cancel,
@@ -136,12 +143,28 @@ impl Live {
             status,
             chunks,
         });
+        self.causes.clear();
+        self.bindings.clear();
+        self.retryable.clear();
+        self.inspection = None;
         Ok(())
     }
 
-    pub fn load(&mut self, saved: Saved) {
+    pub fn load(&mut self, saved: Saved) -> anyhow::Result<()> {
+        let inspection = saved.inspection()?;
+        self.display(saved, inspection);
+        self.unread = false;
+        Ok(())
+    }
+
+    fn display(&mut self, saved: Saved, inspection: recovery::Inspection) {
+        self.inspection = Some(inspection);
+        self.causes = saved.failed_inputs();
+        self.bindings = saved.step_inputs().map(|v| (v.step.clone(), v)).collect();
+        self.retryable = saved.retryable_steps().map(str::to_owned).collect();
         self.track_loops(&saved.workflow);
         self.run_id = saved.info.run_id;
+        self.event_input = saved.info.trigger.and_then(|origin| origin.input);
         self.revision = saved.info.revision;
         self.passive = saved.plan.passive_steps().map(str::to_owned).collect();
         self.aliases = saved.report.outputs;
@@ -149,6 +172,12 @@ impl Live {
         self.rollback = saved.report.rollback;
         self.uncompensated = saved.report.uncompensated;
         self.summary = Some(Ok(saved.info.status));
+    }
+
+    pub fn inspection(&self) -> anyhow::Result<&recovery::Inspection> {
+        self.inspection
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Inspect a saved run first"))
     }
 
     pub fn summary(&self, cols: u16) -> Option<String> {
@@ -209,6 +238,12 @@ impl Live {
         self.job.is_some()
     }
 
+    // Mouse and keyboard use the same transition even if a tiny workflow
+    // starts and finishes between two key presses.
+    pub(super) fn show_result(&self) -> bool {
+        self.running() || self.unread
+    }
+
     pub fn stop(&self) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -223,17 +258,21 @@ impl Live {
             let job = self.job.take().unwrap();
             self.tails.clear();
             match job.handle.join() {
-                Ok(Ok(saved)) => self.load(saved),
+                Ok(Ok((saved, inspection))) => self.display(saved, inspection),
                 result => {
                     // A failed journal write can leave an unknown intent.
                     // Drop provisional records until a durable read succeeds.
                     *self = Self::default();
                     self.summary = Some(Err(match result {
+                        Ok(Err(err)) if err.is::<recovery::StaleRevision>() => {
+                            super::runs::REFRESH.into()
+                        }
                         Ok(Err(err)) => format!("Run error · {err:#}"),
                         _ => "Runner stopped · u recover".into(),
                     }));
                 }
             }
+            self.unread = true;
             return true;
         }
         let mut changed = false;
@@ -303,7 +342,7 @@ impl Live {
             .map(|(_, step)| step)
     }
 
-    fn focus<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+    pub fn focus<'a>(&'a self, id: &'a str) -> Option<&'a str> {
         self.primary(id, true)
             .or_else(|| self.primary(id, false))
             .map(|(step, _)| step)

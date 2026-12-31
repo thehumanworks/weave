@@ -17,17 +17,116 @@ pub(super) struct Local {
     pub(super) dir: PathBuf,
 }
 
+/// One live listener stays on the private directory and journal it armed
+/// against. Stat only. Opening and closing a separate file descriptor could
+/// release this process's SQLite locks.
+#[derive(PartialEq, Eq)]
+pub struct JournalPin {
+    dir: (u64, u64),
+    file: (u64, u64),
+}
+
+impl JournalPin {
+    pub(super) fn read(dir: &Path) -> Result<Self> {
+        let directory = dir.symlink_metadata()?;
+        ensure!(directory.is_dir(), "journal directory changed");
+        let path = dir.join(DATABASE);
+        let file = Local::check_file(&path)?;
+        Ok(Self {
+            dir: (directory.dev(), directory.ino()),
+            file: (file.dev(), file.ino()),
+        })
+    }
+
+    pub fn current(&self) -> bool {
+        let Some(path) = crate::storage::state_dir() else {
+            return false;
+        };
+        Self::read(&path).is_ok_and(|pin| pin == *self)
+    }
+}
+
 impl Local {
     pub fn open(schema: &str) -> Result<Self> {
         let dir = crate::storage::state_dir().context("set WEAVE_STATE_DIR or HOME")?;
         Self::open_in(&dir, schema)
     }
 
+    fn check_file(db: &Path) -> Result<std::fs::Metadata> {
+        let meta = db.symlink_metadata()?;
+        ensure!(
+            Self::private_file(&meta),
+            "expected a private regular file owned by you with mode 0600 at {}",
+            db.display()
+        );
+        Ok(meta)
+    }
+
+    fn private_file(meta: &std::fs::Metadata) -> bool {
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o777 == 0o600
+    }
+
+    /// Open only an existing journal. An empty history query must not create
+    /// a state directory, schema, run lock or an empty database.
+    pub fn existing() -> Result<Option<Self>> {
+        let dir = crate::storage::state_dir().context("set WEAVE_STATE_DIR or HOME")?;
+        let dir: PathBuf = std::path::absolute(dir)?.components().collect();
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        let _guard = crate::storage::private_dir(&dir)?;
+        let dir = dir.canonicalize()?;
+        let db = dir.join(DATABASE);
+        if !db.try_exists()? {
+            return Ok(None);
+        }
+        Self::check_file(&db)?;
+        let conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        let app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(app == APP_ID && version == VERSION, "incompatible journal");
+        Ok(Some(Self { conn, dir }))
+    }
+
     fn open_in(path: &Path, schema: &str) -> Result<Self> {
+        Self::open_locked(path, schema, None)
+    }
+
+    pub fn for_request(schema: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<Self> {
+        let dir = crate::storage::state_dir().context("set WEAVE_STATE_DIR or HOME")?;
+        Self::open_locked(&dir, schema, Some(cancel))
+    }
+
+    fn open_locked(
+        path: &Path,
+        schema: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         // Serialize first creation and the switch to WAL. Released before any run
         // or query, so opening a reader never requires the writer's transaction.
         let (dir, lock) = crate::storage::private_state(path)?;
-        lock.lock()?;
+        if let Some(cancel) = cancel {
+            loop {
+                ensure!(
+                    !cancel.load(std::sync::atomic::Ordering::Acquire),
+                    "cancelled"
+                );
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                }
+            }
+        } else {
+            lock.lock()?;
+        }
         let db = dir.join(DATABASE);
         // Closing *any* descriptor for an existing DB can release this process's
         // POSIX locks. O_EXCL only gives us a descriptor on first creation.
@@ -40,15 +139,7 @@ impl Local {
         {
             return Err(e).with_context(|| format!("cannot create {}", db.display()));
         }
-        let meta = db.symlink_metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.nlink() == 1
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o777 == 0o600,
-            "expected a private regular file owned by you with mode 0600 at {}",
-            db.display()
-        );
+        Self::check_file(&db)?;
         let mut conn = Connection::open_with_flags(
             &db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -88,16 +179,23 @@ impl Local {
     }
 
     pub fn try_claim(&self, id: &str) -> Result<Option<File>> {
-        self.try_lock(id, File::try_lock)
+        self.try_lock(id, true, File::try_lock)
     }
 
     pub fn try_read(&self, id: &str) -> Result<Option<File>> {
-        self.try_lock(id, File::try_lock_shared)
+        self.try_lock(id, true, File::try_lock_shared)
+    }
+
+    /// An activity query never creates a missing owner lock. An incomplete
+    /// restore is insufficient evidence to classify an owner as gone.
+    pub fn try_observe(&self, id: &str) -> Result<Option<File>> {
+        self.try_lock(id, false, File::try_lock_shared)
     }
 
     fn try_lock(
         &self,
         id: &str,
+        create: bool,
         lock: fn(&File) -> std::result::Result<(), TryLockError>,
     ) -> Result<Option<File>> {
         ensure!(
@@ -106,12 +204,14 @@ impl Local {
         );
         // Never unlink: another opener could still be holding the old inode.
         let file = File::options()
-            .write(true)
-            .create(true)
+            .read(!create)
+            .write(create)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.dir.join(format!("{id}.lock")))?;
+        ensure!(Self::private_file(&file.metadata()?), "invalid run lock");
         match lock(&file) {
             Ok(()) => Ok(Some(file)),
             Err(TryLockError::WouldBlock) => Ok(None),

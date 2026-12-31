@@ -149,6 +149,10 @@ workflow!({
     pub edges: Vec<Edge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loops: Vec<Repeat>,
+    /// Optional entry points. Opening, editing and saving never arms them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    pub triggers: Vec<crate::trigger::Trigger>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub definitions: BTreeMap<String, Definition>,
 });
@@ -186,6 +190,7 @@ impl Default for Workflow {
             nodes: Vec::new(),
             edges: Vec::new(),
             loops: Vec::new(),
+            triggers: Vec::new(),
             definitions: BTreeMap::new(),
         }
     }
@@ -213,6 +218,7 @@ impl Workflow {
             && self.definitions == other.definitions
             && self.edges == other.edges
             && self.loops == other.loops
+            && self.triggers == other.triggers
             && self
                 .nodes
                 .iter()

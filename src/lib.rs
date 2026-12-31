@@ -1,4 +1,5 @@
 mod adapter;
+pub mod approval;
 pub mod credentials;
 pub mod decision;
 pub mod document;
@@ -16,4 +17,5 @@ mod storage;
 mod structured;
 mod template;
 pub mod terminal;
+pub mod trigger;
 pub mod value;

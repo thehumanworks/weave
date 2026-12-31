@@ -116,6 +116,9 @@ def smoke(root):
         return subprocess.check_output(["./bin/weave", *args], cwd=root, timeout=30)
     for example in sorted((root / "examples").glob("*.json")):
         weave("validate", example)
+    schedule, hook = json.loads(weave("triggers", "examples/triggers.json", "--json"))["triggers"]
+    if len(schedule["next_utc"]) != 3 or hook["route"] != "/hooks/inbox":
+        raise ValueError("Unexpected trigger preview")
     report = json.loads(weave("run", "examples/local.json", "--ephemeral", "--json"))
     result = json.loads(report["nodes"]["combine"]["output"])
     if not report["success"] or result != {"heading": "# STAGED CHANGES\n", "words": 2}:
@@ -123,6 +126,14 @@ def smoke(root):
     if weave("run", "examples/repeat.json", "--ephemeral") != b"DRAFT\n" * 3:
         raise ValueError("Unexpected repeat output")
     print("Verified examples, local.json and repeat.json")
+    subprocess.run(
+        [sys.executable, "-B", "tests/mcp_stdio.py", "--weave", "bin/weave", "--smoke"],
+        cwd=root, timeout=30, check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-B", "tests/trigger_start.py", "--weave", "bin/weave"],
+        cwd=root, timeout=30, check=True,
+    )
 
 
 def release(work, extra):

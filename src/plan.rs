@@ -1,5 +1,7 @@
 //! Validation compiles the topology and checks the forward input contracts.
 //! Packages become ordinary steps with qualified names and explicit dependencies.
+mod diagnostic;
+mod explain;
 mod files;
 mod flow;
 
@@ -12,9 +14,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::model::*;
+pub use diagnostic::{Issue, NodeSite};
 pub(crate) use files::check_outside_state;
 
-const MAX_STEPS: usize = 256;
+pub const MAX_STEPS: usize = 256;
 
 /// Immutable, topologically ordered and independent of the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +59,16 @@ pub(crate) enum RepeatRole {
 pub(crate) struct Candidate {
     pub index: usize,
     pub arm: Option<String>,
+}
+
+impl Candidate {
+    /// A counted region may start at a decision. Its completion gate
+    /// watches the whole occurrence, without selecting one of its arms.
+    pub(crate) fn port(&self, plan: &Plan) -> Option<&str> {
+        self.arm.as_deref().or_else(|| {
+            (!matches!(plan.steps[self.index].task, Primitive::Decision(_))).then_some("out")
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +118,14 @@ impl Step {
 }
 
 impl Plan {
+    /// Callers with no native data-file grant must check this before
+    /// filesystem preflight, including for expanded packages.
+    pub fn uses_files(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| file_path(&step.task).is_some())
+    }
+
     pub fn check_inputs(&self) -> Result<()> {
         if let Some(reason) = &self.input_error {
             bail!("{reason}");
@@ -117,6 +138,17 @@ impl Plan {
         self.steps
             .iter()
             .filter(|step| !step.needs_undo())
+            .map(|step| step.id.as_str())
+    }
+
+    pub fn step_ids(&self) -> impl Iterator<Item = &str> {
+        self.steps.iter().map(|step| step.id.as_str())
+    }
+
+    pub fn conditional_steps(&self) -> impl Iterator<Item = &str> {
+        self.steps
+            .iter()
+            .filter(|step| step.may_skip)
             .map(|step| step.id.as_str())
     }
 
@@ -253,6 +285,7 @@ impl Workflow {
 
     fn check(&self) -> Result<(Compiler<'_>, Sources)> {
         self.check_version()?;
+        crate::trigger::check(self)?;
         ensure!(self.definitions.len() <= 128, "more than 128 definitions");
         let compiler = || Compiler {
             workflow: self,
@@ -551,7 +584,7 @@ impl Compiler<'_> {
         self.config_bytes += text.len();
         ensure!(
             index < MAX_STEPS && self.config_bytes <= 8 * 1024 * 1024,
-            "expanded workflow exceeds {MAX_STEPS} steps or 8 MiB of instructions"
+            Issue::PlanLimit
         );
         let inputs: BTreeMap<_, _> = bindings
             .iter()

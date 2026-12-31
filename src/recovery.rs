@@ -1,12 +1,24 @@
 //! The durable boundary around the scheduler. Commands always target a
 //! validated snapshot. No journal transaction survives across a child process.
+mod activity;
+pub mod delivery;
+#[cfg(test)]
+mod delivery_schedule;
 mod journal;
 mod local;
+mod review;
+mod scoped;
+pub use activity::{Activity, TriggerRun};
+pub use review::{Inspection, ReviewedAction};
+pub use scoped::{Refusal, Review};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -21,7 +33,21 @@ use crate::{
     value::{Transfer, Value},
 };
 use journal::Journal;
-pub use journal::{forget, history, list, show};
+pub use journal::{RunScope, forget, history, list, show};
+pub use local::JournalPin;
+
+/// An edit or another owner advanced a saved run. Terminal clients can
+/// offer a short refresh hint without matching human-readable diagnostics.
+#[derive(Debug)]
+pub struct StaleRevision(String);
+
+impl std::fmt::Display for StaleRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleRevision {}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +101,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Summary {
     pub run_id: String,
     pub revision: u64,
@@ -85,6 +111,10 @@ pub struct Summary {
     identity: String,
     pub created: i64,
     pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<delivery::Origin>,
+    #[serde(skip)]
+    sample: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,8 +133,23 @@ pub struct Saved {
 }
 
 impl Saved {
+    /// A successful automatic rollback still means the forward run failed.
+    /// Only a request to roll back has rollback completion as its goal.
+    pub fn operation_succeeded(&self, rollback: bool) -> bool {
+        if rollback {
+            self.info.status == Status::RolledBack
+        } else {
+            self.report.success
+        }
+    }
+
+    /// Project saved evidence against this run's own expanded plan.
+    pub fn describe_steps(&self, offset: usize, limit: usize) -> Vec<serde_json::Value> {
+        self.report.describe_steps(&self.plan, offset, limit)
+    }
+
     pub fn matches_workflow(&self, workflow: &Workflow) -> bool {
-        workflow.compile_plan().as_ref().ok() == Some(&self.plan)
+        delivery::matches(self, workflow)
     }
 
     pub fn can_rollback(&self) -> bool {
@@ -117,6 +162,47 @@ impl Saved {
                 .retryable
                 .iter()
                 .any(|&i| self.plan.steps[i].in_scope(from))
+    }
+
+    /// Exact occurrences offered for selective retry in this snapshot.
+    pub fn retryable_steps(&self) -> impl Iterator<Item = &str> {
+        let valid = self.plan.check_inputs().is_ok();
+        self.retryable
+            .iter()
+            .filter(move |_| valid)
+            .map(|&i| self.plan.steps[i].id.as_str())
+    }
+
+    /// Resolve each blocked occurrence to its failed inputs in plan order.
+    /// A topological pass deduplicates shared causes even in a dense diamond.
+    /// Keep just the links for inspection once the full plan is dropped.
+    pub fn failed_inputs(&self) -> BTreeMap<String, Vec<Arc<str>>> {
+        let mut roots: Vec<BTreeSet<usize>> = Vec::new();
+        let mut links = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (i, step) in self.plan.steps.iter().enumerate() {
+            let mut sources = BTreeSet::new();
+            match self.report.nodes[&step.id].state {
+                State::Failed { .. } | State::Cancelled | State::Limited { .. } => {
+                    sources.insert(i);
+                    names.insert(i, Arc::from(step.id.as_str()));
+                }
+                State::Blocked { .. } => {
+                    for p in self.report.blocked_by(&self.plan, step) {
+                        sources.extend(&roots[p]);
+                    }
+                    if !sources.is_empty() {
+                        links.insert(
+                            step.id.clone(),
+                            sources.iter().map(|i| Arc::clone(&names[i])).collect(),
+                        );
+                    }
+                }
+                _ => (),
+            }
+            roots.push(sources);
+        }
+        links
     }
 
     pub fn failed_hook(&self) -> Option<&str> {
@@ -192,7 +278,12 @@ impl PreviewCommand {
 pub struct Preview {
     pub run_id: String,
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<delivery::Origin>,
     pub execute: Vec<String>,
+    /// A subset of execute that can be skipped by routing or an early exit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditional: Vec<String>,
     pub kept: Vec<String>,
     pub blocked: Vec<String>,
     pub uncompensated: Vec<String>,
@@ -416,13 +507,23 @@ fn prepare(info: &Summary, data: &mut Snapshot, action: &Action) -> Result<Vec<u
 }
 
 pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Preview> {
-    let (info, mut data) = journal::read(id)?;
+    let (info, data) = journal::read(id)?;
+    preview_snapshot(info, data, revision, action)
+}
+
+fn preview_snapshot(
+    info: Summary,
+    mut data: Snapshot,
+    revision: Option<u64>,
+    action: &Action,
+) -> Result<Preview> {
     info.expect(revision)?;
     let changed = prepare(&info, &mut data, action)?;
     let undo = matches!(action, Action::Rollback);
     let mut result = Preview {
-        run_id: id.into(),
+        run_id: info.run_id,
         revision: info.revision,
+        trigger: info.trigger,
         cwd: info.cwd,
         source: info.source,
         skipped: if undo {
@@ -438,6 +539,7 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
         retrying_undo: failed_hook(&data.rollback).map(str::to_owned),
         undo_if_failed: BTreeMap::new(),
         execute: Vec::new(),
+        conditional: Vec::new(),
         kept: Vec::new(),
         blocked: Vec::new(),
         commands: BTreeMap::new(),
@@ -488,6 +590,9 @@ pub fn preview(id: &str, revision: Option<u64>, action: &Action) -> Result<Previ
             }
         };
         result.commands.insert(step.id.clone(), command);
+        if !undo && step.may_skip {
+            result.conditional.push(step.id.clone());
+        }
         result.execute.push(step.id.clone());
     }
     for (step, record) in data.plan.steps.iter().zip(&data.records) {
@@ -526,12 +631,28 @@ pub fn execute(
     cancel: &AtomicBool,
     observe: impl Fn(Update<'_>) + Sync,
 ) -> Result<Saved> {
-    let mut journal = Journal::claim(id, revision)?;
-    let mut data = journal.load()?;
+    let journal = Journal::claim(id, revision)?;
+    let data = journal.load()?;
+    execute_claimed(journal, data, action, jobs, cancel, observe)
+}
+
+fn execute_claimed(
+    mut journal: Journal,
+    mut data: Snapshot,
+    action: Action,
+    jobs: usize,
+    cancel: &AtomicBool,
+    observe: impl Fn(Update<'_>) + Sync,
+) -> Result<Saved> {
     let changed = prepare(&journal.info, &mut data, &action)?;
     data.verify_inputs(&journal, &action, cancel)?;
     match action {
-        Action::Fresh => journal = Journal::create(&journal.info.source, &data)?,
+        Action::Fresh => {
+            let parent = &journal.info;
+            journal = Journal::create_for(&parent.source, &data, None, |tx, info| {
+                delivery::replay(tx, parent, info)
+            })?;
+        }
         // A retry of an already frozen rollback changes nothing until its
         // next intent commits. Keep the previous hook verifiable through a
         // failed commit, cancellation or crash in this window.
@@ -672,8 +793,17 @@ fn compensate(
 }
 
 pub fn resolve(id: &str, revision: u64, step: &str, decision: Resolution) -> Result<Saved> {
-    let mut journal = Journal::claim(id, Some(revision))?;
-    let mut data = journal.load()?;
+    let journal = Journal::claim(id, Some(revision))?;
+    let data = journal.load()?;
+    resolve_claimed(journal, data, step, decision)
+}
+
+fn resolve_claimed(
+    mut journal: Journal,
+    mut data: Snapshot,
+    step: &str,
+    decision: Resolution,
+) -> Result<Saved> {
     let i = data
         .plan
         .steps

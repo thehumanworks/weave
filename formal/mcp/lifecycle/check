@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/mcp/lifecycle/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../../..
+    exec nix develop -c ./formal/mcp/lifecycle/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Lifecycle.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+traces=$*
+check_model() {
+    name=$1 expected=0 message='No error has been found.'
+    if [ "$name" = hang ]; then
+        expected=13
+        message='Temporal properties were violated.'
+        printf 'CONSTANT Bug = "hang"\nSPECIFICATION Spec\nPROPERTY Settles\n' > "$name.cfg"
+    elif [ "$#" -eq 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; message="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; message="Action property $3 is violated." ;;
+        esac
+        bug=$name
+        if [ "$name" = arrival ]; then bug=none; fi
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "$bug" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Lifecycle > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$message" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'MCP lifecycle %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$traces" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$message"
+    fi
+}
+
+check_model Safety
+python3 -B oracle.py Safety.out
+check_model overlap PROPERTY Serial
+check_model reopen PROPERTY Serial
+check_model cancel PROPERTY NoStart
+check_model progress PROPERTY Reports
+check_model reply PROPERTY Terminals
+check_model timeout PROPERTY Terminals
+check_model override PROPERTY Sticky
+check_model late PROPERTY Targeted
+check_model orphan INVARIANT Drained
+check_model hang
+check_model arrival PROPERTY NoLateArrival

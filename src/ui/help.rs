@@ -274,7 +274,7 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "Canvas"),
     (
         INK,
-        "a   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\n#   Jump to a number, then Enter. Numbers follow file order from 1. Moving preserves them. Deleting closes gaps.\nM   Mobile flow / canvas. Swipe or use ↑ ↓ to select. Tap again to inspect.\n+ or =   Zoom in\n-   Zoom out\n0   Reset zoom\nCtrl+wheel   Zoom if sent by your terminal\nf   Fit workflow\nF   Focus selected\nArrows   Move one cell on canvas\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\np   Tap to pan\nWheel   Pan vertically. Shift for horizontal.\nt   Toggle text / Kitty",
+        "S   Starters on a blank board\n1   Event report · offline\n2   Agent review · shares diff on run\na   Add a node\na i / a o   Inputs / Outputs\nTab / Shift+Tab   Cycle nodes\nn   Find a node\n#   Jump to a number, then Enter. Numbers follow file order from 1. Moving preserves them. Deleting closes gaps.\nM   Mobile flow / canvas. Swipe or use ↑ ↓ to select. Tap again to inspect.\n+ or =   Zoom in\n-   Zoom out\n0   Reset zoom\nCtrl+wheel   Zoom if sent by your terminal\nf   Fit workflow\nF   Focus selected\nArrows   Move one cell on canvas\nm   Move by tap or arrows\nh j k l   Pan left, down, up, right\np   Tap to pan\nWheel   Pan vertically. Shift for horizontal.\nt   Toggle text / Kitty",
     ),
     (MINT, "\nWiring"),
     (
@@ -289,18 +289,23 @@ const KEYS: &[(u32, &str)] = &[
     (MINT, "\nWorkflow files   b"),
     (
         INK,
-        "b n   New. Type a name or a path such as ../plans/review.json\nb o   Open a file or folder\nb o p   Enter a path\nb r   Recent\nb m   Rename\nb c   Duplicate the draft\nb d   Review deletion, then confirm",
+        "b n   New. Type a name or a path such as ../plans/review.json\nb o   Open a file or folder\nb o p   Enter a path\nb r   Recent\nO   Compare draft and disk\nb m   Rename\nb c   Duplicate the draft\nb d   Review deletion, then confirm",
     ),
     (
         INK,
-        "Save edits with s. If the file changed outside Weave, save a copy with Space c or reload with o. A rename keeps existing runs at the old path. Use u a to find all runs.",
+        "Save edits with s. If the file changed, press O or tap the conflict hint. Review both sides. Use m then y to combine compatible edits in memory. Save with s, undo with z. For a conflict, keep a copy with Space c. Use o to reload. A rename keeps existing runs at the old path. Use u a to find all runs.",
+    ),
+    (MINT, "\nAgent proposals   P"),
+    (
+        INK,
+        "Open the saved file from its directory. Use P to list proposals or refresh. Read the full change. Use a to allow one use or x to revoke, then y to confirm. Esc goes back. The client must still apply or execute. After the client saves, compare with O. Reload a clean board with o.",
     ),
     (MINT, "\nExecution"),
     (
         INK,
-        "L   Counted loops\na b   Decision · If or model\na l   Conditional Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or stop\nEnter   Inspect result and logs\nI   Show or hide Inspect sidebar\nc   Copy result or node text\nC   Choose a block to copy in Inspect\nTab   Change node while inspecting\nu   Runs & recovery",
+        "L   Counted loops\nT   Schedules and webhooks\nA   Trigger activity or refresh\nA then Enter opens the blocking run if one is listed. Check the listener terminal for readiness.\na b   Decision · If or model\na l   Conditional Loop\na J   Join\ne o   Agent result example\ne l   Max steps\nH   Decisions, schemas and loops\nK   OpenAI key\nv   Validate\nr   Run or view the result\nCtrl+C   Stop, keep an open edit\nDuring a run tap Stop at the top, even in a field. Apply again after the run ends. Inspect and go Back before starting another run.\nEnter   Inspect result and logs\nI   Show or hide Inspect sidebar\nb   Saved inputs in Inspect\nc   Copy result or draft text\nC   Choose a block to copy in Inspect\nTab   Change node while inspecting\nf   Inspect the cause of a blocked step\ns   Preview retry of this failed step\nu   Runs & recovery",
     ),
-    (MINT, "\nRecovery"),
+    (MINT, "\nIn a saved run menu"),
     (
         INK,
         "t   Retry failures\ns   Retry selected\nm   Resume pending work\nb   Rollback\nf   Fresh run\nx   Resolve unknown\nReview commands. Apply with y. Esc cancels.\ne b   Edit rollback command\nSpace b   Toggle automatic rollback on failure",

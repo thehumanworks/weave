@@ -73,8 +73,31 @@ fn even_oversized_paste_never_dispatches_shortcuts_or_replies() {
     assert_eq!(input.graphics, None);
     assert_eq!(
         input.events,
-        [Event::Paste(paste), Event::Key(Key::Char('x'))]
+        [
+            Event::Paste(paste),
+            Event::PasteTooLarge,
+            Event::Key(Key::Char('x'))
+        ]
     );
+}
+
+#[test]
+fn the_paste_limit_is_in_bytes_and_the_rejection_is_one_event() {
+    let mut input = Input::default();
+    for n in [MAX_PASTE, MAX_PASTE + 1, MAX_PASTE + 999] {
+        input.feed(b"\x1b[200~");
+        input.feed(&vec![b't'; n]);
+        input.feed(b"\x1b[20");
+        assert!(input.events.is_empty());
+        input.feed(b"1~");
+        assert_eq!(input.events.len(), 1);
+        let event = input.events.pop_front().unwrap();
+        if n == MAX_PASTE {
+            assert!(matches!(event, Event::Paste(t) if t.len() == MAX_PASTE));
+        } else {
+            assert_eq!(event, Event::PasteTooLarge);
+        }
+    }
 }
 
 #[test]

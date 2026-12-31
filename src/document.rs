@@ -1,4 +1,6 @@
 //! Workflow JSON and optimistic, atomic saves. Opening never writes or lays out a draft.
+pub mod combine;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, Permissions};
@@ -15,6 +17,18 @@ use tempfile::NamedTempFile;
 use crate::model::{Workflow, WorkflowFields};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The writer lock found different bytes from the exact revision opened.
+#[derive(Debug)]
+pub struct Conflict;
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("save conflict: file changed on disk, reload before saving")
+    }
+}
+
+impl std::error::Error for Conflict {}
 
 fn check_size(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= MAX_BYTES, "workflow exceeds 8 MiB");
@@ -51,7 +65,7 @@ pub(crate) fn guard_output(path: &Path) -> Result<()> {
     };
     if meta.is_file()
         && meta.len() <= MAX_BYTES as u64
-        && let Some((bytes, _)) = read_file(CWD, path)?
+        && let Some((bytes, _)) = read_file(CWD, path, Access::Local)?
     {
         ensure!(
             parse(&bytes).is_err(),
@@ -76,25 +90,84 @@ pub fn encode(workflow: &Workflow) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Access {
+    Local,
+    Selected { max_bytes: usize },
+}
+
+impl Access {
+    fn check(self, path: &Path) -> Result<()> {
+        if let Self::Selected { .. } = self {
+            // No relative components, symlink parents or absolute paths.
+            // The OS pins the server working directory for its lifetime.
+            ensure!(
+                filename(path)?.as_os_str() == path.as_os_str(),
+                "select a file name in this working directory"
+            );
+            if let Some(state) = crate::storage::state_dir().filter(|p| p.is_dir()) {
+                crate::plan::check_outside_state(Path::new("."), &state)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub workflow: Workflow,
     path: PathBuf,
     // None means the destination must still be absent. Even a formatting change counts.
     original: Option<Vec<u8>>,
+    access: Access,
 }
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self> {
-        let (bytes, _) = read_file(CWD, path)
-            .with_context(|| format!("cannot read {}", path.display()))?
-            .with_context(|| format!("{} does not exist", path.display()))?;
+        Self::open_with(path, Access::Local)
+    }
+
+    /// Open a single selected name in this working directory. Restrict both
+    /// this read and the final comparison under the normal save lock.
+    pub fn open_selected(path: &Path, max_bytes: usize) -> Result<Self> {
+        Self::open_with(
+            path,
+            Access::Selected {
+                max_bytes: max_bytes.min(MAX_BYTES),
+            },
+        )
+    }
+
+    /// Prepare a first publication in the selected directory. Never open an
+    /// occupied destination or follow a dangling link. This check is advisory:
+    /// replace() checks again under the lock and persists without clobbering.
+    pub fn create_selected(path: &Path, workflow: Workflow, max_bytes: usize) -> Result<Self> {
+        let access = Access::Selected {
+            max_bytes: max_bytes.min(MAX_BYTES),
+        };
+        access.check(path)?;
+        require_absent(CWD, path)?;
+        Ok(Self {
+            access,
+            ..Self::create(path, workflow)
+        })
+    }
+
+    fn open_with(path: &Path, access: Access) -> Result<Self> {
+        access.check(path)?;
+        let (bytes, _) = match access {
+            Access::Local => read_file(CWD, path, access),
+            Access::Selected { .. } => read_file(File::open(".")?, path, access),
+        }
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .with_context(|| format!("{} does not exist", path.display()))?;
         let workflow =
             parse(&bytes).with_context(|| format!("invalid workflow {}", path.display()))?;
         Ok(Self {
             workflow,
             path: path.into(),
             original: Some(bytes),
+            access,
         })
     }
 
@@ -103,11 +176,30 @@ impl Document {
             workflow,
             path: path.into(),
             original: None,
+            access: Access::Local,
         }
+    }
+
+    /// Snapshot for proposals. This includes whitespace and trailing newlines.
+    pub fn original_bytes(&self) -> Option<&[u8]> {
+        self.original.as_deref()
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Resolve only the parent of an operator-opened document. The file may
+    /// not exist yet. Keep its exact spelling and never follow a final link.
+    pub fn name_in_working_directory(&self) -> Result<&Path> {
+        let name = filename(&self.path)?;
+        let dir = std::fs::metadata(parent(&self.path))?;
+        let here = std::fs::metadata(".")?;
+        ensure!(
+            (dir.dev(), dir.ino()) == (here.dev(), here.ino()),
+            "open the file in its own directory"
+        );
+        Ok(name)
     }
 
     /// True once opened or published, even if directory sync failed.
@@ -139,6 +231,10 @@ impl Document {
         target: Option<&Path>,
         sync: impl Fn(&File) -> io::Result<()>,
     ) -> Result<()> {
+        ensure!(
+            matches!(self.access, Access::Local),
+            "cannot move or delete a selected document"
+        );
         let original = self
             .original
             .as_deref()
@@ -147,7 +243,7 @@ impl Document {
         let name = filename(&self.path)?;
         let other = lock_parents(&source, target)?;
         ensure!(
-            read_file(&source, name)?.is_some_and(|(data, _)| data == original),
+            read_file(&source, name, self.access)?.is_some_and(|(data, _)| data == original),
             "File changed or missing. Reload or save a copy"
         );
         let warning = if let Some(path) = target {
@@ -182,10 +278,31 @@ impl Document {
     }
 
     fn save_with_sync(&mut self, sync: impl Fn(&File) -> io::Result<()>) -> Result<()> {
+        self.save_checked(sync, || true)
+    }
+
+    /// The final guard runs under the writer lock after staging and syncing.
+    /// A cancellation that arrives after this point may race publication.
+    pub fn save_if(&mut self, publish: impl FnOnce() -> bool) -> Result<()> {
+        self.save_checked(File::sync_all, publish)
+    }
+
+    fn save_checked(
+        &mut self,
+        sync: impl Fn(&File) -> io::Result<()>,
+        publish: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.workflow.draft()?;
         let bytes = encode(&self.workflow)?;
-        let dir = replace(&self.path, self.original.as_deref(), &bytes, &sync)
-            .with_context(|| format!("cannot save {}", self.path.display()))?;
+        let dir = replace(
+            &self.path,
+            self.original.as_deref(),
+            &bytes,
+            self.access,
+            &sync,
+            publish,
+        )
+        .with_context(|| format!("cannot save {}", self.path.display()))?;
         // The new bytes are visible. Retry against them even if the directory
         // flush fails. Keep the writer lock through that flush.
         self.original = Some(bytes);
@@ -198,7 +315,7 @@ impl Document {
     }
 }
 
-fn filename(path: &Path) -> Result<&Path> {
+pub(crate) fn filename(path: &Path) -> Result<&Path> {
     let name = path.file_name().context("Enter a file name")?;
     // Path::file_name strips a trailing slash and '/.'. Never silently
     // reinterpret a directory request as a file operation.
@@ -250,11 +367,27 @@ fn lock_parents(source: &File, target: Option<&Path>) -> Result<Option<File>> {
     Ok((a != b).then_some(destination))
 }
 
-fn read_file(dir: impl AsFd, path: &Path) -> Result<Option<(Vec<u8>, Permissions)>> {
+/// A selected name may survive atomic editor replacements. On a folding
+/// volume a rename can leave the old spelling readable. Check actual
+/// entries so a listener or MCP grant cannot follow it under a new name.
+pub(crate) fn exact_name(dir: impl AsFd, name: &std::ffi::OsStr) -> Result<()> {
+    for entry in fs::Dir::read_from(dir)? {
+        if entry?.file_name().to_bytes() == name.as_encoded_bytes() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("choose the exact saved file name, including capitalization")
+}
+
+fn read_file(
+    dir: impl AsFd,
+    path: &Path,
+    access: Access,
+) -> Result<Option<(Vec<u8>, Permissions)>> {
     // Don't follow a link that rename would replace, or block on a FIFO.
     let flags =
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let file = match fs::openat(dir, path, flags, Mode::empty()) {
+    let file = match fs::openat(&dir, path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(rustix::io::Errno::LOOP) => bail!("refusing a symbolic link"),
@@ -262,27 +395,78 @@ fn read_file(dir: impl AsFd, path: &Path) -> Result<Option<(Vec<u8>, Permissions
     };
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected a regular file");
+    let limit = match access {
+        Access::Local => MAX_BYTES,
+        Access::Selected { max_bytes } => {
+            ensure!(metadata.nlink() == 1, "refusing a hard link");
+            exact_name(&dir, path.as_os_str())?;
+            max_bytes
+        }
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     check_size(&bytes)?;
+    ensure!(bytes.len() <= limit, "selected workflow too large");
     Ok(Some((bytes, metadata.permissions())))
+}
+
+/// Read one name under an already selected directory descriptor.
+pub(crate) fn read_selected(dir: &File, name: &Path) -> Result<Vec<u8>> {
+    let (bytes, _) = read_file(
+        dir,
+        name,
+        Access::Selected {
+            max_bytes: MAX_BYTES,
+        },
+    )?
+    .context("workflow not found")?;
+    Ok(bytes)
+}
+
+// An absent base only needs an existence check. Never open or read the
+// contents of another writer's file during first publication.
+fn require_absent(dir: impl AsFd, name: &Path) -> Result<()> {
+    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(io::Error::from(e).into()),
+        Ok(_) => Err(Conflict.into()),
+    }
 }
 
 fn replace(
     path: &Path,
     original: Option<&[u8]>,
     bytes: &[u8],
+    access: Access,
     sync: impl FnOnce(&File) -> io::Result<()>,
+    publish: impl FnOnce() -> bool,
 ) -> Result<File> {
     // The directory stays put across renames. Writers must take this same advisory
     // lock for the comparison and replacement to be atomic with respect to each other.
-    let dir = open_parent(path)?;
-    dir.lock()?;
-    let current = read_file(&dir, filename(path)?)?;
-    ensure!(
-        current.as_ref().map(|(data, _)| data.as_slice()) == original,
-        "save conflict: file changed on disk, reload before saving"
-    );
+    access.check(path)?;
+    let dir = match access {
+        Access::Local => open_parent(path)?,
+        Access::Selected { max_bytes } => {
+            ensure!(bytes.len() <= max_bytes, "selected workflow too large");
+            File::open(".")?
+        }
+    };
+    match access {
+        Access::Local => dir.lock()?,
+        Access::Selected { .. } => dir.try_lock()?,
+    }
+    let name = filename(path)?;
+    let current = if original.is_some() {
+        let current = read_file(&dir, name, access)?;
+        ensure!(
+            current.as_ref().map(|(data, _)| data.as_slice()) == original,
+            Conflict
+        );
+        current
+    } else {
+        require_absent(&dir, name)?;
+        None
+    };
 
     let mut temp = NamedTempFile::new_in(parent(path))?;
     temp.write_all(bytes)?;
@@ -290,6 +474,7 @@ fn replace(
         temp.as_file().set_permissions(permissions)?;
     }
     sync(temp.as_file())?;
+    ensure!(publish(), "save cancelled");
     let result = if original.is_some() {
         temp.persist(path)
     } else {
@@ -355,7 +540,10 @@ impl<'de> Visitor<'de> for Check {
         let mut keys = HashSet::new();
 
         while let Some(key) = map.next_key::<String>()? {
-            let list = matches!(key.as_str(), "nodes" | "edges" | "arms" | "loops");
+            let list = matches!(
+                key.as_str(),
+                "nodes" | "edges" | "arms" | "loops" | "triggers"
+            );
             let child = match (self, key.as_str()) {
                 // RawValue rejects this key in first position. Keep acceptance
                 // independent of how another editor orders the object's keys.
@@ -381,7 +569,7 @@ impl<'de> Visitor<'de> for Check {
             let value = map.next_value_seed(child)?;
             if self != Check::Literal && matches!(value, Shape::Array) && !list {
                 return Err(M::Error::custom(
-                    "only nodes, edges, loops and arms take arrays",
+                    "only nodes, edges, loops, triggers and arms take arrays",
                 ));
             }
         }
@@ -392,7 +580,7 @@ impl<'de> Visitor<'de> for Check {
         while let Some(item) = seq.next_element_seed(self)? {
             if self != Check::Literal && !matches!(item, Shape::Object) {
                 return Err(S::Error::custom(
-                    "nodes, edges, loops and arms must contain objects",
+                    "nodes, edges, loops, triggers and arms must contain objects",
                 ));
             }
         }
@@ -417,6 +605,23 @@ impl<'de> Visitor<'de> for Check {
     fn visit_str<E>(self, _: &str) -> Result<Shape, E> {
         Ok(Shape::Scalar)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn first_publication_never_clobbers_a_writer_after_the_final_check() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("new.json");
+    let mut doc = Document::create(&path, Workflow::default());
+    let raced = doc.save_if(|| {
+        std::fs::write(&path, b"human save").unwrap();
+        true
+    });
+    assert!(raced.is_err());
+    assert!(!doc.is_published());
+    assert_eq!(std::fs::read(&path)?, b"human save");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
 }
 
 #[cfg(test)]

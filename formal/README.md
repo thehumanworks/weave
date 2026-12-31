@@ -7,6 +7,11 @@ with [the Rust test fixture](transitions.tsv). Use `./formal/check --traces`
 for the full counterexamples. After an intentional model change, regenerate
 with `./formal/check --update` and review the diff.
 
+The runner assigns a private Java temporary directory for each full check.
+[TLC 1.7.4 extracts standard modules](https://github.com/tlaplus/tlaplus/blob/v1.7.4/tlatools/org.lamport.tlatools/src/util/SimpleFilenameToStream.java#L222-L245)
+with shared names. On 2026-12-31 two concurrent checks on macOS produced
+an unexpected end of file in TLC.tla. Isolation keeps both independent.
+
 ## Conditional execution and files
 
 * [Decision selection, competing guards and active joins](branch/README.md)
@@ -131,3 +136,130 @@ assumptions, expected counterexamples and how its decisions map to the engine.
 These are separate abstractions. TLC does not simulate SQLite, the kernel,
 the filesystem or a real command. See [the recovery design](../docs/recovery-design.md)
 for the checks required at those boundaries.
+
+## MCP approval
+
+The [one-use operator approval model](mcp/README.md) checks proposal binding,
+a concurrent writer, cancellation, crashes, lost replies and duplicate delivery.
+An independent Python oracle enumerates transitions. The check also requires
+the predicted failures from broken authorization and progress assumptions.
+
+The [creation model](mcp/create/README.md) adds an absent destination, a
+competing first save, file selection per call and a lost reply followed by
+removal and redelivery. Its oracle checks 753 states and 1,569 transitions.
+
+The [editor review model](mcp/review/README.md) covers two tickets, stale
+rows, refresh failure, confirmation, a competing operator and a changed
+source. Its independent oracle compares 3,307 transitions over 1,944
+states. A late save can follow the final review check. Consumption and
+admission still check the approved work.
+
+The [stdio lifecycle model](mcp/lifecycle/README.md) covers one busy slot,
+two request IDs, cancellation, absolute deadlines and output in transit.
+It checks draining after a stop under weak fairness. The independent oracle
+compares 3,792 transitions over 1,017 states. A stronger assertion about
+messages arriving after cancellation fails even on a correct server.
+The kernel can deliver bytes that were already sent. Real subprocess tests
+also keep an SQLite writer busy while cancelling, delay reads under pipe
+pressure and kill the owner before reopening a saved run.
+
+The [private copies and journal admission models](mcp/README.md#private-copies)
+check copied grants, restored revisions and cancellation while a writer
+waits. Their independent oracles compare 84 states and 104 transitions for
+copies, and 110 states and 139 transitions for admission. A cancellation
+after the last guard can race a commit. An operator who restores the entire
+machine to an earlier state can also restore its authority.
+
+## Terminal review
+
+The [saved review model](review/README.md) covers inspection, preview,
+explicit confirmation and owner checks for recovery and reconciliation.
+It distinguishes an old revision from a journal with different retained
+values at the same revision. Its independent oracle checks 1,735 transitions
+over 737 states. A deliberate whole-state restore illustrates the limit of
+local evidence and the need to verify uncertain external effects.
+
+## Trigger admission
+
+The [trigger models](triggers/README.md) check foreground approval while a
+writer waits and the transaction that reserves a delivery with a pending
+run. Their independent oracles cover 208 states and 384 transitions for the
+approval guard and 754 states and 1,639 transitions for the receipt ledger.
+They do not model network framing, wall-clock rules or external effects.
+
+The [Activity model](triggers/activity/README.md) compares 3,008 states
+and 4,375 labelled transitions. It checks scoped blocker discovery,
+owner loss, paging and revalidating a selected revision. The
+[feedback model](triggers/feedback/README.md) checks two attempts around
+one admission, optional notices and partial writes. Its oracle compares
+5,182 states and 6,576 labelled transitions. Real PTY and pipe checks
+live in [trigger_feedback.py](../tests/trigger_feedback.py).
+
+The [foreground confirmation model](triggers/consent/README.md) checks
+terminal ownership, one immutable selection and the waits before readiness.
+Compare 1,062 states and 3,432 labelled edges and inspect the 29 mutants
+and one deliberately false boundary in
+`nix develop -c ./formal/triggers/consent/check --traces`.
+
+The [UTC clock model](triggers/README-clock.md) covers the ready dates,
+high-water mark, missed minutes, backward jumps, the admission limit and a
+final time check after the writer wait. Check 896 states and 9,596 labelled
+edges with `nix develop -c ./formal/triggers/check-clock`.
+
+The [trigger recovery model](triggers/README-repair.md) compares 628 states
+and 2,262 labelled transitions. It includes reentry during retry, rollback
+and reconciliation, recorded event replays and observed journal replacement.
+Use `nix develop -c ./formal/triggers/check-repair --traces` for all sixteen
+negative controls. The real-clock and transaction tests are separate.
+
+
+The [proposal and delivery model](triggers/coauthor/README.md) compares
+195 states and 384 labelled transitions. Run
+`nix develop -c ./formal/triggers/coauthor/check --traces` to see twelve
+broken policies and the possible edit between the last source check and
+a journal commit. A consumed approval cannot be used again. Before
+consumption, an exact restoration can make the same grant usable.
+The listener retains the snapshot it checked for the admitted run.
+
+## Terminal taps
+
+The [touch model](touch/README.md) compares hit areas and gesture sequences
+with an independent enumeration, including a worker finishing between
+presses, a dirty file switch and a failed save. Run
+`nix develop -c ./formal/touch/check --traces` to inspect counterexamples.
+Compare actual Rust hit targets in `src/ui/tests/touch.rs` and the executable
+in `tests/touch_effects.py`, `tests/draft_safety.py` and `tests/starters.py`.
+
+The [resize model](resize/README.md) checks the passive pause while a
+destructive action is under review. Two dimension changes include a return
+to the original layout. The independent replay checks 924 states, 7,084
+labelled transitions and 23,756 rendered cells. Inspect the 17 mutations
+and boundary witness with `nix develop -c ./formal/resize/check --traces`.
+Check real file, worker and journal outcomes in `tests/resize_safety.py`.
+
+The [keyboard model](keys/README.md) checks that pressing Run again can
+inspect a result while leaving the worker alone. Interrupts, resizing and
+late worker completion preserve a pending field and its cursor. The
+independent oracle checks 246 states and 1,600 transitions. Nineteen
+mutations break the contract. One intentionally false restriction forbids
+a deliberate second launch after review.
+
+The [reflow model](reflow/README.md) checks repeated presses when resizing
+moves a new action under the previous gesture. An independent oracle checks
+450 states, 4,800 edges and 50,244 ordered layout changes. Run
+`nix develop -c ./formal/reflow/check --traces` and compare
+`tests/reflow_taps.py` with the real terminal.
+
+The [decision model](decisions/README.md) covers paste delimiters at the
+4 MiB boundary, disarming a held action and held keys across file changes.
+An independent oracle checks 701 states and 5,581 edges. Compare fourteen
+broken variants in `nix develop -c ./formal/decisions/check --traces`
+and the executable checks in `tests/decision_input.py`.
+
+The [comparison model](combine/README.md) checks a human draft, a
+concurrent writer and the explicit application of compatible changes.
+The oracle checks 1,712 states and 20,623 labelled transitions. Run
+`nix develop -c ./formal/combine/check --traces` for 25 safety failures
+and a stuck writer. The model assumes conflict classification. The
+typed merger tests live in `src/document/combine/tests.rs`. Exercise the
+terminal, saved bytes and MCP subprocess in `tests/draft_review.py`.

@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+    ""|--traces|--update) ;;
+    *) echo "usage: ./formal/triggers/feedback/check [--traces|--update]" >&2; exit 2 ;;
+esac
+if ! command -v tlc >/dev/null || ! command -v python3 >/dev/null; then
+    cd ../../..
+    exec nix develop -c ./formal/triggers/feedback/check "$@"
+fi
+
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp Feedback.tla Safety.cfg oracle.py "$work/"
+cd "$work"
+mkdir java
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=\"$(pwd -P)/java\""
+mode=$*
+
+check_feedback() {
+    name=$1 expected=0 marker='No error has been found.'
+    if [ "$#" -ge 3 ]; then
+        case "$2" in
+            INVARIANT) expected=12; marker="Invariant $3 is violated." ;;
+            PROPERTY) expected=13; marker="Action property $3 is violated." ;;
+        esac
+        printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\n%s %s\n' "${4:-$name}" "$2" "$3" > "$name.cfg"
+    fi
+    code=0
+    tlc -workers 1 -fp 0 -config "$name" -userFile "$name.out" Feedback > "$name.log" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$marker" "$name.log"; then
+        cat "$name.log" >&2
+        exit 1
+    fi
+    printf 'Trigger feedback %s  ' "$name"
+    if [ "$expected" = 0 ]; then
+        grep '^[0-9]* states generated' "$name.log"
+    elif [ "$mode" = --traces ]; then
+        cat "$name.log"
+    else
+        printf 'Expected counterexample found. %s\n' "$marker"
+    fi
+}
+
+check_feedback Safety
+python3 -B oracle.py Safety.out
+for bug in auth unavailable reset omit; do
+    check_feedback "$bug" INVARIANT Totals
+done
+check_feedback reply INVARIANT Replies
+check_feedback launch INVARIANT Single
+check_feedback early INVARIANT Reported
+for bug in machine occupied stall forget; do
+    check_feedback "$bug" PROPERTY Notice
+done
+for bug in partial accepted finished stopped; do
+    check_feedback "$bug" PROPERTY Reliable
+done
+check_feedback unbounded INVARIANT Timeout
+check_feedback retry PROPERTY Silent

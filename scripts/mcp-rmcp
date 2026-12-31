@@ -1,0 +1,308 @@
+#!/bin/sh
+# Optional stdio interoperability probe. Pass an already built Weave binary.
+# nix develop -c scripts/mcp-rmcp --weave /path/to/weave [--edit] [--offline]
+# --edit previews a new workflow, a run and an edit without granting anything.
+# Cargo uses cached public crates when available. --offline requires the cache.
+set -eu
+
+usage() {
+    echo "Usage: scripts/mcp-rmcp --weave PATH [--edit] [--offline]"
+}
+
+weave=
+edit=no
+offline=no
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --weave)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            weave=$2
+            shift
+            ;;
+        --edit) edit=yes ;;
+        --offline) offline=yes ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+if [ -z "$weave" ]; then
+    usage >&2
+    exit 2
+fi
+case $weave in
+    /*) ;;
+    *) weave=$PWD/$weave ;;
+esac
+if [ ! -f "$weave" ] || [ ! -x "$weave" ]; then
+    echo "Expected an executable Weave binary at $weave" >&2
+    exit 2
+fi
+if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+    echo "Run the probe with Cargo and rustc from nix develop." >&2
+    exit 2
+fi
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/weave-mcp-rmcp.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cd "$scratch"
+mkdir src fixtures
+cat > Cargo.toml <<'TOML'
+[package]
+name = "weave-mcp-rmcp"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+anyhow = "1"
+rmcp = { version = "=3.17.1", default-features = false, features = ["client", "transport-child-process"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "process", "time"] }
+TOML
+cat > src/main.rs <<'RUST'
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use rmcp::{
+    ClientLifecycleMode, ClientServiceExt, RoleClient,
+    model::{CallToolRequestParams, ProtocolVersion},
+    service::RunningService,
+    transport::TokioChildProcess,
+};
+use serde_json::{Map, Value, json};
+
+const SOURCE: &str = r#"{"version":1,"nodes":[{"id":"start","task":{"kind":"text_input","value":"probe"}}],"edges":[]}"#;
+const MISSING_INPUT: &str =
+    r#"{"version":1,"nodes":[{"id":"finish","task":{"kind":"text_output"}}],"edges":[]}"#;
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+type Client = RunningService<RoleClient, ()>;
+
+async fn connect(
+    weave: &Path,
+    workdir: &Path,
+    flags: &[&str],
+    mode: ClientLifecycleMode,
+    version: &ProtocolVersion,
+) -> Result<Client> {
+    let mut command = tokio::process::Command::new(weave);
+    command
+        .arg("mcp")
+        .args(flags)
+        .current_dir(workdir)
+        .env_clear()
+        .env("HOME", workdir)
+        .env("TMPDIR", workdir)
+        .env("WEAVE_STATE_DIR", workdir.join("state"));
+    let client = ().serve_with_lifecycle(TokioChildProcess::new(command)?, mode).await?;
+    let info = client.peer_info().context("missing server information")?;
+    ensure!(
+        &info.protocol_version == version,
+        "expected {version}, negotiated {}",
+        info.protocol_version
+    );
+    Ok(client)
+}
+
+async fn call(
+    client: &Client,
+    name: &'static str,
+    arguments: Map<String, Value>,
+    error: bool,
+) -> Result<Value> {
+    let result = client
+        .call_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+        .await
+        .with_context(|| format!("calling {name}"))?;
+    ensure!(
+        result.is_error.unwrap_or(false) == error,
+        "unexpected {name} reply: {result:?}"
+    );
+    result
+        .structured_content
+        .with_context(|| format!("missing structured result for {name}"))
+}
+
+async fn probe_base(
+    weave: &Path,
+    workdir: &Path,
+    mode: ClientLifecycleMode,
+    version: &ProtocolVersion,
+) -> Result<()> {
+    fs::create_dir(workdir)?;
+    let client = connect(weave, workdir, &[], mode, version).await?;
+    let tools = client.list_all_tools().await?;
+    for name in [
+        "weave_schema", "weave_validate", "weave_inspect", "weave_workflow",
+        "weave_create", "weave_propose", "weave_apply", "weave_preview_run", "weave_execute",
+    ] {
+        ensure!(
+            tools.iter().any(|tool| tool.name == name),
+            "missing advertised tool {name}"
+        );
+    }
+    let schema = call(&client, "weave_schema", Map::new(), false).await?;
+    ensure!(
+        schema["schema"]["properties"]["version"].is_object(),
+        "missing workflow schema"
+    );
+    for (valid, document) in [(true, SOURCE), (false, MISSING_INPUT)] {
+        let arguments = Map::from_iter([("document".into(), json!(document))]);
+        let result = call(&client, "weave_validate", arguments, !valid).await?;
+        ensure!(result["valid"] == valid, "unexpected validation: {result}");
+        if !valid {
+            let diagnostics = result["diagnostics"]
+                .as_array()
+                .context("missing diagnostics")?;
+            ensure!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic["code"] == "missing_input"
+                        && diagnostic["node"] == "finish"
+                        && diagnostic["port"] == "in"
+                }),
+                "missing typed input diagnostic: {result}"
+            );
+        }
+    }
+    client.cancel().await?;
+    println!("PASS rmcp {version} catalog, schema and validation");
+    Ok(())
+}
+
+fn discover_mode() -> ClientLifecycleMode {
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    }
+}
+
+async fn probe_edit(weave: &Path, workdir: &Path) -> Result<()> {
+    fs::create_dir(workdir)?;
+    let file = workdir.join("phone.json");
+    let workspace = connect(
+        weave, workdir, &[], discover_mode(), &ProtocolVersion::V_2026_07_28,
+    ).await?;
+    let args = Map::from_iter([
+        ("file".into(), json!("phone.json")),
+        ("document".into(), json!(SOURCE)),
+    ]);
+    let creation = call(&workspace, "weave_create", args, false).await?;
+    ensure!(
+        creation["file"] == "phone.json" && creation["proposal"].is_string() && !file.exists(),
+        "unexpected creation preview: {creation}"
+    );
+    fs::write(&file, SOURCE)?;
+    let name = Map::from_iter([("file".into(), json!("phone.json"))]);
+    let view = call(&workspace, "weave_workflow", name.clone(), false).await?;
+    let mut start = name;
+    start.insert("base".into(), view["base"].clone());
+    let run = call(&workspace, "weave_preview_run", start, false).await?;
+    ensure!(
+        run["file"] == "phone.json" && run["proposal"].is_string()
+            && run["execute"] == json!(["start"]),
+        "unexpected run preview: {run}"
+    );
+    workspace.cancel().await?;
+    println!("PASS rmcp 2026-07-28 default creation and run previews");
+    let client = connect(
+        weave,
+        workdir,
+        &["--file", "phone.json", "--allow-edit"],
+        discover_mode(),
+        &ProtocolVersion::V_2026_07_28,
+    )
+    .await?;
+    let tools = client.list_all_tools().await?;
+    for name in ["weave_workflow", "weave_propose", "weave_apply"] {
+        ensure!(
+            tools.iter().any(|tool| tool.name == name),
+            "missing advertised tool {name}"
+        );
+    }
+    let current = call(&client, "weave_workflow", Map::new(), false).await?;
+    let base = current["base"].as_str().context("missing workflow base")?;
+    let edges = json!([{"from": "start.out", "to": "finish.in"}]);
+    let arguments = Map::from_iter([
+        ("base".into(), json!(base)),
+        (
+            "add_nodes".into(),
+            json!([{"id": "finish", "task": {"kind": "text_output"}}]),
+        ),
+        ("connect".into(), edges.clone()),
+    ]);
+    let proposal = call(&client, "weave_propose", arguments, false).await?;
+    ensure!(
+        proposal["proposal"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "missing proposal ID"
+    );
+    ensure!(
+        proposal["valid"] == true && proposal["base"] == base,
+        "unexpected proposal: {proposal}"
+    );
+    ensure!(
+        proposal["diff"]["added_nodes"] == json!(["finish"])
+            && proposal["diff"]["added_edges"] == edges,
+        "unexpected proposed changes: {proposal}"
+    );
+    client.cancel().await?;
+    ensure!(
+        fs::read(&file)? == SOURCE.as_bytes(),
+        "proposal changed the workflow file"
+    );
+    println!("PASS rmcp 2026-07-28 file selection and proposal preview");
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let weave = PathBuf::from(args.next().context("missing Weave binary")?);
+    let fixtures = PathBuf::from(
+        args.next()
+            .context("missing temporary fixtures directory")?,
+    );
+    let edit = args.next().is_some_and(|flag| flag == "yes");
+    for (label, mode, version) in [
+        (
+            "initialize",
+            ClientLifecycleMode::Initialize,
+            ProtocolVersion::V_2025_11_25,
+        ),
+        ("discover", discover_mode(), ProtocolVersion::V_2026_07_28),
+    ] {
+        tokio::time::timeout(
+            TIMEOUT,
+            probe_base(&weave, &fixtures.join(label), mode, &version),
+        )
+        .await
+        .with_context(|| format!("{label} probe timed out"))??;
+    }
+    if edit {
+        tokio::time::timeout(TIMEOUT, probe_edit(&weave, &fixtures.join("edit")))
+            .await
+            .context("edit probe timed out")??;
+    }
+    Ok(())
+}
+RUST
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+if ! cargo fetch --offline --target "$host" 2> cargo-offline.log; then
+    if [ "$offline" = yes ]; then
+        cat cargo-offline.log >&2
+        exit 1
+    fi
+    cargo fetch --target "$host"
+fi
+cargo build --quiet --locked --offline --target "$host" --target-dir "$scratch/target"
+"$scratch/target/$host/debug/weave-mcp-rmcp" "$weave" "$scratch/fixtures" "$edit"

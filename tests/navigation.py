@@ -22,6 +22,33 @@ def editor(binary, path, screen, cols, rows, *options):
     return screen(argv, path.parent, env, cols, rows)
 
 
+def cramped_flow(binary, root, screen):
+    for name in ["empty", "repeat"]:
+        path = root / f"{name}.json"
+        before = ((ROOT / "examples/repeat.json").read_bytes() if name == "repeat"
+                  else b'{"version":1,"nodes":[],"edges":[]}')
+        path.write_bytes(before)
+        with editor(binary, path, screen, 22, 9, "--mobile") as ui:
+            ui.find("FLOW")
+            add = ui.find("Add", last=True)
+            assert add[1] == 7, ui.text()
+            ui.tap(add)
+            ui.find("Add a node")
+            ui.send(b"\x1b")
+            ui.tap("Menu", last=True)
+            ui.find("1/")
+            ui.tap("Next")
+            ui.find("3/")
+            ui.tap("Back", last=True)
+            if name == "repeat":
+                ui.tap("↓", last=True)
+                ui.find("review")
+                ui.tap("↑", last=True)
+                ui.find("draft")
+        assert path.read_bytes() == before
+    print(f"PASS {screen.__name__} 22×9 Flow Add and compact menu position")
+
+
 def viewport(binary, root, screen):
     path = root / "repeat.json"
     original = (ROOT / "examples/repeat.json").read_bytes()
@@ -208,4 +235,5 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as directory:
                 exercise(binary, Path(directory), screen, cols, rows)
                 if cols == 38:
+                    cramped_flow(binary, Path(directory), screen)
                     viewport(binary, Path(directory), screen)

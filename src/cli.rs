@@ -52,12 +52,30 @@ pub struct Recovery {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Serve MCP over stdio. Create, edit and run workflows with local approval.
+    ///
+    /// Start in your workflow directory. Each save or run requires one grant
+    /// via weave approve or P in the editor. Shells and agents run with your
+    /// permissions and may affect files outside this directory.
+    Mcp(crate::mcp::Options),
+    /// Review an MCP proposal here or press P in the editor. No grant by default.
+    Approve {
+        /// Proposal ID returned by the server.
+        proposal: String,
+        /// Permit this exact proposal once. This does not perform the action.
+        #[arg(long, conflicts_with = "revoke")]
+        yes: bool,
+        /// Permanently discard a pending or unused proposal.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Manage the OpenAI credential for model decisions. No key is needed for If.
     Key {
         #[command(subcommand)]
         operation: crate::key::Operation,
     },
-    /// Open or create a workflow on the interactive canvas.
+    /// Open or create a workflow. Press S on a blank board for built-in starters.
+    /// Use T for triggers and P for MCP proposals.
     Edit {
         #[arg(default_value = "workflow.json")]
         file: PathBuf,
@@ -70,6 +88,18 @@ pub enum Command {
         #[command(flatten)]
         workers: Workers,
     },
+    /// Preview UTC occurrences and local webhook routes. Does not arm a listener.
+    Triggers {
+        file: PathBuf,
+        /// Include the delivery blocking this file and ten recent trigger runs.
+        #[arg(long)]
+        activity: bool,
+        /// Write the inert configuration and next three UTC occurrences.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview one trigger. Use --confirm to review and arm it in the foreground.
+    Listen(crate::listen::Options),
     /// Check a complete workflow, including reusable definitions. Never executes it.
     Validate { file: PathBuf },
     /// Run a trusted workflow here and save its snapshot, logs and outputs.
@@ -101,7 +131,10 @@ pub enum Command {
         /// Show each recorded change in revision order.
         #[arg(long)]
         history: bool,
-        /// Write the report, workflow or history as JSON.
+        /// Inspect named inputs for one expanded forward step, including saved values.
+        #[arg(long, value_name = "STEP", conflicts_with_all = ["workflow", "history"])]
+        inputs: Option<String>,
+        /// Write the report, workflow, inputs or history as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -162,6 +195,7 @@ impl Command {
     pub fn json(&self) -> bool {
         match self {
             Self::Run { json, .. }
+            | Self::Triggers { json, .. }
             | Self::Runs { json, .. }
             | Self::Show { json, .. }
             | Self::Resolve { json, .. } => *json,
@@ -169,7 +203,10 @@ impl Command {
                 recovery.target.json
             }
             Self::Forget(target) => target.json,
-            Self::Key { .. }
+            Self::Listen(options) => options.json,
+            Self::Mcp(_)
+            | Self::Approve { .. }
+            | Self::Key { .. }
             | Self::Edit { .. }
             | Self::Validate { .. }
             | Self::Layout { .. }
