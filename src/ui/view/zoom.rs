@@ -3,29 +3,8 @@
 use super::*;
 
 impl Editor {
-    pub(super) fn draw_overview(
-        &self,
-        g: &mut Grid,
-        y: i32,
-        node: &Node,
-        index: usize,
-        c: &Card,
-        label: &str,
-    ) {
+    pub(super) fn draw_overview(&self, g: &mut Grid, y: i32, node: &Node, c: &Card, label: &str) {
         let bg = if c.selected { ACTIVE } else { CARD };
-        let number = if c.selected {
-            bold(BG, MINT)
-        } else {
-            bold(MUTED, bg)
-        };
-        g.text(c.x, y, c.w, &format!("#{}", index + 1), number);
-        if let Some((id, region)) = self.counted_loop(&node.id) {
-            // Even the smallest card fits "#256+255".
-            let tag = loop_tag(node, id, region, usize::from(c.w - 4));
-            let width = tag.len() as u16;
-            g.text(c.x + i32::from(c.w - width), y, width, &tag, bold(SKY, bg));
-        }
-
         let state = bold(state_color(label), bg);
         let pad = u16::from(c.h == 2);
         g.text(
@@ -33,7 +12,7 @@ impl Editor {
             y + 1,
             c.w - pad,
             &preview(&node.id, c.w - pad),
-            bold(if c.selected { INK } else { c.accent }, bg),
+            bold(INK, bg),
         );
         if c.h > 2 {
             g.text(c.x, y + 2, c.w, &preview(label, c.w), state);
@@ -47,6 +26,8 @@ impl Editor {
             "pending" | "undo wait" => "…",
             "placing" => "✚",
             "undo done" => "↶",
+            "unknown" => "?",
+            "blocked" => "−",
             _ => "!",
         };
         g.text(c.x, y + 1, 1, mark, state);

@@ -49,6 +49,44 @@ def cramped_flow(binary, root, screen):
     print(f"PASS {screen.__name__} 22×9 Flow Add and compact menu position")
 
 
+def cluster_alignment(binary, root, screen):
+    # A terminal may consume a joined emoji as individual code points.
+    # Its width estimate must not move the rest of the card or the next one.
+    path = root / "labels.json"
+    graph = json.loads((ROOT / "examples/local.json").read_bytes())
+
+    def write_label(prefix):
+        graph["nodes"][0]["task"]["value"] = prefix + " next"
+        path.write_bytes(json.dumps(graph).encode())
+
+    write_label("ZZ")
+    with editor(binary, path, screen, 38, 20, "--mobile") as ui:
+        _, y = ui.find("│ start")
+        ui.find("ZZ next")
+        # A narrow gear can leave a stale Z. A wide flag can overpaint
+        # unchanged letters. Keep the joined emoji on screen for the resize.
+        for prefix in ("⚙️", "🇿🇦", "👩‍💻"):
+            write_label(prefix)
+            ui.send(b"o")
+            row = ui.screen.buffer[y + 1]
+            assert row[2].data.startswith(prefix[0]), ui.text()
+            assert row[3].data in ("", " "), ui.text()
+            assert "".join(row[x].data for x in range(4, 9)) == " next", ui.text()
+        original = path.read_bytes()
+        ui.tap("↓", last=True)
+        ui.resize(124, 35)
+        ui.frame()
+        ui.send(b"M")
+        ui.send(b"\x1b[C")
+        ui.send(b"q")
+        ui.find("Save changes?")
+        assert all("│" not in line and "─" not in line for line in ui.screen.display)
+        ui.send(b"\x1b")
+        ui.send(b"z")
+    assert path.read_bytes() == original
+    print(f"PASS {screen.__name__} joined emoji, resize and clean confirmation")
+
+
 def viewport(binary, root, screen):
     path = root / "repeat.json"
     original = (ROOT / "examples/repeat.json").read_bytes()
@@ -237,3 +275,4 @@ if __name__ == "__main__":
                 if cols == 38:
                     cramped_flow(binary, Path(directory), screen)
                     viewport(binary, Path(directory), screen)
+                    cluster_alignment(binary, Path(directory), screen)

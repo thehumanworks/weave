@@ -1,6 +1,6 @@
 //! Geometry in integer terminal cells. The canvas and both kinds of
 //! pointer interaction share the same card order, ports and coordinates.
-use super::view::{MINT, MUTED, SKY, accent};
+use super::view::{ACCENT, FEEDBACK, MUTED};
 use super::*;
 use std::collections::BTreeMap;
 use weave::model::Primitive;
@@ -294,12 +294,16 @@ impl Editor {
                     start = Some(point);
                 }
             }
+            let w = self.zoom.width(view);
+            let (badge, tag) = self.card_labels(node, i, w);
             scene.cards.push(Card {
                 x,
                 y,
-                w: self.zoom.width(view),
+                w,
                 h,
-                accent: accent(node),
+                accent: if selected { ACCENT } else { MUTED },
+                badge,
+                tag,
                 selected,
                 ports: sockets,
             });
@@ -351,9 +355,9 @@ impl Editor {
             scene.wires.push(Wire {
                 points: router.route(a, b, &scene.cards),
                 color: if self.graph().feedback(edge) {
-                    SKY
+                    FEEDBACK
                 } else if selected {
-                    MINT
+                    ACCENT
                 } else {
                     MUTED
                 },
@@ -366,14 +370,14 @@ impl Editor {
                 let from = sources[&format!("{}.out", region.end)];
                 scene.wires.push(Wire {
                     points: router.route(from, targets[to], &scene.cards),
-                    color: SKY,
+                    color: FEEDBACK,
                 });
             }
         }
         if let Some(selected) = self.selected_wire
             && let Some(index) = self.wire_ids().position(|id| id == selected)
         {
-            scene.wires[index].color = view::GOLD;
+            scene.wires[index].color = ACCENT;
         }
         if let Mode::Wire {
             from,
@@ -389,7 +393,7 @@ impl Editor {
             };
             scene.wires.push(Wire {
                 points: router.route(a, b, &scene.cards),
-                color: MINT,
+                color: ACCENT,
             });
         }
         (scene, nodes)

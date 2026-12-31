@@ -11,6 +11,9 @@ from pathlib import Path
 from acceptance import ROOT, Screen
 
 APC = re.compile(rb"\x1b_G([^\x1b]*)\x1b\\")
+CANVAS = "0a0a0a"
+FOCUS = "ff4149"
+INK = "faf6f0"
 
 
 class Graphics(Screen):
@@ -58,17 +61,73 @@ class Graphics(Screen):
         return APC.sub(b"", frame)
 
 
+def text_focus(ui, title):
+    x, y = ui.find(title)
+    row = ui.screen.buffer[y]
+    assert row[x].fg == INK, row[x]
+    rim = row[x - 2]
+    assert (rim.data, rim.fg) == ("│", FOCUS), rim
+
+
+def focused_badge(ui, label):
+    x, y = ui.find(label)
+    badge = ui.screen.buffer[y][x]
+    assert (badge.fg, badge.bg) == (CANVAS, FOCUS), badge
+    return x, y
+
+
+def assert_backing(ui, x, y, count, rgb):
+    left, top = ui.origin
+    width = int(ui.image["s"])
+    for dy in range(20):
+        row = (y - top) * 20 + dy
+        start = (width * row + (x - left) * 10) * 4
+        expected = bytes.fromhex(rgb + "ff") * (10 * count)
+        assert ui.rgba[start : start + len(expected)] == expected, (x, y, dy, rgb)
+
+
 def test(binary, root):
     graph = root / "review.json"
     graph.write_bytes((ROOT / "examples/review.json").read_bytes())
-    with Graphics([binary, "edit", graph], root) as ui:
+    env = {"HOME": str(root), "WEAVE_STATE_DIR": str(root / "state")}
+    for terminal in (Screen, Graphics):
+        with terminal([binary, "edit", "--mobile", graph], root, env, 38, 20) as ui:
+            ui.find("FLOW")
+            text_focus(ui, "diff")
+            x, y = focused_badge(ui, "#1")
+            ui.tap("↓", last=True)
+            assert ui.screen.buffer[y][x].bg != FOCUS
+            ui.resize(22, 9)
+            ui.wait_for("2 of 4")
+            focused_badge(ui, "#2")
+            ui.send(b"\x1b[A")
+            text_focus(ui, "diff")
+    with Graphics([binary, "edit", graph], root, env, 90, 19) as ui:
+        for scale in ("65%", "35%"):
+            ui.send(b"-")
+            ui.find(scale)
+            x, y = focused_badge(ui, "#1")
+            assert_backing(ui, x, y, 2, FOCUS)
+            # At overview sizes text fills the last row and first column.
+            for label in (("diff", "ready") if scale == "65%" else ("diff",)):
+                x, y = ui.find(label)
+                assert_backing(ui, x, y, len(label), ui.screen.buffer[y][x].bg)
+    with Graphics([binary, "edit", graph], root, env) as ui:
         assert ui.image is not None
+        bx, by = focused_badge(ui, "#1")
         x, y = ui.find("diff         shell")
+        assert ui.screen.buffer[y][x].fg == INK
+        assert ui.screen.buffer[y][0].bg == CANVAS
         left, top = ui.origin
         assert x - 2 == left
         width = int(ui.image["s"])
         idx = (width * ((y - top) * 20 + 10) + 5) * 4
-        assert ui.rgba[idx : idx + 4] == bytes.fromhex("63e6c4ff")
+        # Just outside the rounded corner and halfway down its left rim.
+        assert ui.rgba[:4] == bytes.fromhex(CANVAS + "ff")
+        assert ui.rgba[idx : idx + 4] == bytes.fromhex(FOCUS + "ff")
+        # Kitty z=-1 covers cell backgrounds. Check the entire area beneath
+        # both black glyphs of "#1", including rows above and below the rim.
+        assert_backing(ui, bx, by, 2, FOCUS)
         assert ui.commands == 1
         ui.send(b"s")
         assert ui.commands == 1
@@ -81,6 +140,7 @@ def test(binary, root):
         ui.send(b"o")
         ui.find("TEXT")
         assert ui.image is None
+        text_focus(ui, "diff         shell")
         ui.tap("TEXT")
         assert ui.image is not None
         ui.pointer(x + 1, y)
@@ -113,6 +173,7 @@ def test(binary, root):
         ui.wait_for("TEXT")
         assert ui.image is None
         ui.find("●")
+        text_focus(ui, "diff         shell")
         ui.send(b"t")
         assert ui.image is None
         ui.send(b"z")
@@ -120,7 +181,8 @@ def test(binary, root):
         assert json.loads(graph.read_text()) == original
         assert ui.commands == count
     print(
-        "PASS Kitty probe, RGBA placement, drag, cache, display switch and late-error fallback"
+        "PASS Flow and Canvas colors, Kitty probe, RGBA placement, drag, cache, "
+        "display switch and late-error fallback"
     )
 
 

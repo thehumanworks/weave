@@ -94,7 +94,7 @@ impl Pages {
                     y,
                     n as u16,
                     &"␠".repeat(n),
-                    style(SKY, bg),
+                    style(DETAIL, bg),
                 );
             }
         }
@@ -109,16 +109,16 @@ mod tests {
     #[test]
     fn cached_seeks_match_full_scan_across_wrapped_blocks_and_resize() {
         let blocks = [
-            (SKY, "Title".into()),
+            (DETAIL, "Title".into()),
             (INK, "\n".repeat(135).into()),
             (
-                GOLD,
+                WARNING,
                 "    word   wrapped around\r\nmulti 🧵界e\u{301}\n\n"
                     .repeat(186)
                     .into(),
             ),
-            (MINT, "0123456789".repeat(2000).into()),
-            (SKY, "last line\n".into()),
+            (ACCENT, "0123456789".repeat(2000).into()),
+            (DETAIL, "last line\n".into()),
         ];
         let mut index = Pages::default();
         for (w, h) in [(20, 5), (34, 15), (120, 30), (20, 5)] {

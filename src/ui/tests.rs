@@ -736,7 +736,9 @@ fn tapping_a_shared_wire_cycles_branches_and_deletes_only_the_selected_one() {
         e.mouse(Mouse::Down, point, v).unwrap();
         e.mouse(Mouse::Up, point, v).unwrap();
         assert_eq!(e.selected_wire, Some(WireId::Edge(i)));
-        assert_eq!(e.scene(v).0.wires[i].color, view::GOLD);
+        let scene = e.scene(v).0;
+        assert_eq!(scene.wires[i].color, view::ACCENT);
+        assert_eq!(scene.wires[1 - i].color, view::MUTED);
     }
     assert!(!e.dirty());
     e.event(Event::Key(Key::Delete), v).unwrap();

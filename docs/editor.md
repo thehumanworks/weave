@@ -101,10 +101,16 @@ to select a card. Tap the selected card again or press **Enter** to inspect
 it. Use **Menu** to edit, wire or manage loops. Placement opens the canvas.
 Switching views, zooming and navigating in Flow leave saved positions alone.
 
+Look for the solid red number to find the selected card in either view.
+Red lines trace its connections on the canvas. Tap a shared wire to highlight
+one branch at a time. The footer names the selected connection.
+
 On the canvas, **+** or **=** zooms in and **-** zooms out. Tap the header
 controls or use **Ctrl+wheel** if your terminal forwards it. **0** or a tap
 on the percentage resets the scale to 100%. **f** fits the workflow down to
 35%. At overview sizes, tap a card to return to full size and use its ports.
+On two-row cards, **✓** means succeeded, **▶** means running or undoing,
+**−** means blocked, **?** means unknown and **!** signals a problem to inspect.
 Larger cards show more lines of the prompt. Your terminal controls font size.
 The **a** key and **Add** button still add a node.
 

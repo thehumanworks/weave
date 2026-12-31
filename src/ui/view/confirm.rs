@@ -33,9 +33,9 @@ impl View {
         for (left, width, i) in self.choices(menu) {
             let (key, name, action) = &menu.items[i];
             let color = if i + 1 == menu.items.len() {
-                CORAL
+                ACCENT
             } else {
-                MINT
+                INK
             };
             let st = if i == menu.focus {
                 bold(BG, color)
@@ -72,7 +72,7 @@ impl View {
                 y + 1,
                 w,
                 &preview(&file_name(e.doc.path()), w),
-                style(GOLD, BG),
+                style(WARNING, BG),
             );
             center(g, 1, y + 2, w, &preview(&next, w), style(MUTED, BG));
         } else if matches!(menu.items.last().unwrap().2, Action::Discard) {
@@ -82,7 +82,7 @@ impl View {
                 y + 1,
                 w,
                 &preview(&file_name(e.doc.path()), w),
-                style(GOLD, BG),
+                style(WARNING, BG),
             );
             center(g, 1, y + 2, w, "Then quit Weave", style(MUTED, BG));
         } else {

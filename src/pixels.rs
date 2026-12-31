@@ -1,6 +1,6 @@
 //! One opaque Kitty placement below the terminal's text. Geometry and hit
 //! testing stay in cells. Only this module needs the pixel dimensions.
-use std::io::Write;
+use std::{io::Write, ops::Range};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sirocco::{
@@ -11,7 +11,18 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Point, Stroke, Transform,
 };
 
-use crate::terminal::Size;
+use crate::{layout::CARD_WIDTH, terminal::Size};
+
+/// Shared by the terminal grid and the opaque Kitty image underneath it.
+pub mod palette {
+    pub const BG: u32 = 0x0a0a0a;
+    pub const CARD: u32 = 0x151515;
+    pub const ACTIVE: u32 = 0x281416;
+    pub const BORDER: u32 = 0x716d68;
+    pub const ACCENT: u32 = 0xff4149;
+}
+
+use palette::*;
 
 type Canvas = (u16, u16, u16, u16);
 
@@ -30,6 +41,9 @@ pub struct Card {
     pub accent: u32,
     pub selected: bool,
     pub ports: Vec<(i32, i32)>,
+    /// Terminal labels interrupting the top stroke, in card-relative cells.
+    pub badge: Range<u16>,
+    pub tag: Range<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,8 +160,6 @@ impl Pixels {
     }
 }
 
-const BACKGROUND: u32 = 0x10151e;
-
 struct Surface {
     bitmap: Pixmap,
     cell: Point,
@@ -181,7 +193,7 @@ fn render(scene: &Scene, size: Size, (x, y, cols, rows): Canvas) -> Option<Pixma
         unit: cell.x.min(cell.y).min(64.),
         origin: (x, y),
     };
-    surface.bitmap.fill(color(BACKGROUND));
+    surface.bitmap.fill(color(BG));
     for wire in &scene.wires {
         surface.wire(wire);
     }
@@ -267,12 +279,39 @@ impl Surface {
             path.line_to(base.x - normal.x, base.y - normal.y);
         }
         if let Some(path) = path.finish() {
-            self.stroke(&path, BACKGROUND, 0.54);
+            self.stroke(&path, BG, 0.54);
             self.stroke(&path, wire.color, 0.21);
         }
     }
 
+    // Kitty at z=-1 paints over cell backgrounds. Paint the same backing
+    // under the glyphs, even for a label that straddles the viewport edge.
+    fn cells(&mut self, card: &Card, span: Range<u16>, rows: u16, rgb: u32) {
+        if span.is_empty() {
+            return;
+        }
+        let x = card.x.saturating_add(i32::from(span.start));
+        if let Some(rect) = tiny_skia::Rect::from_xywh(
+            (x as f32 - self.origin.0 as f32) * self.cell.x,
+            (card.y as f32 - self.origin.1 as f32) * self.cell.y,
+            span.len() as f32 * self.cell.x,
+            f32::from(rows) * self.cell.y,
+        ) {
+            self.bitmap
+                .fill_rect(rect, &paint(rgb), Transform::identity(), None);
+        }
+    }
+
     fn card(&mut self, card: &Card) {
+        let face = if card.selected { ACTIVE } else { CARD };
+        let badge = if card.selected { ACCENT } else { face };
+        if card.w < CARD_WIDTH {
+            // Overview cards have no gutter. A centred stroke would run
+            // through the name and state on their outermost cells.
+            self.cells(card, 0..card.w, card.h, face);
+            self.cells(card, card.badge.clone(), 1, badge);
+            return;
+        }
         let a = self.center((card.x, card.y));
         let b = self.center((
             card.x.saturating_add(card.w as i32 - 1),
@@ -296,22 +335,23 @@ impl Surface {
         let path = path.finish().unwrap();
         self.bitmap.fill_path(
             &path,
-            &paint(0x0b1018),
+            &paint(0x000000),
             FillRule::Winding,
             Transform::from_translate(0., self.unit * 0.34),
             None,
         );
+        self.fill(&path, face);
         if card.selected {
-            self.fill(&path, 0x1c3036);
-            self.stroke(&path, 0x63e6c4, 0.2);
+            self.stroke(&path, ACCENT, 0.2);
         } else {
-            self.fill(&path, 0x1a2331);
-            self.stroke(&path, 0x3a4c63, 0.12);
+            self.stroke(&path, BORDER, 0.12);
         }
+        self.cells(card, card.badge.clone(), 1, badge);
+        self.cells(card, card.tag.clone(), 1, face);
         for &port in &card.ports {
             let p = self.center(port);
             if let Some(ring) = PathBuilder::from_circle(p.x, p.y, self.unit * 0.36) {
-                self.fill(&ring, BACKGROUND);
+                self.fill(&ring, BG);
                 self.stroke(&ring, card.accent, 0.2);
             }
         }

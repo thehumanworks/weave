@@ -13,14 +13,16 @@ fn decode_kitty_frame_and_check_cell_alignment() {
         cards: vec![Card {
             x: 2,
             y: 2,
-            w: 20,
+            w: 22,
             h: 5,
             selected: true,
             accent: 0xaadeff,
-            ports: vec![(21, 4)],
+            ports: vec![(23, 4)],
+            badge: 2..6,
+            tag: 10..18,
         }],
         wires: vec![Wire {
-            points: vec![(21, 4), (32, 4), (32, 14), (64, 14)],
+            points: vec![(23, 4), (32, 4), (32, 14), (64, 14)],
             color: 0xcc8844,
         }],
     };
@@ -70,14 +72,17 @@ fn decode_kitty_frame_and_check_cell_alignment() {
         let i = (y * 960 + x) * 4;
         &rgba[i..i + 4]
     };
-    assert_eq!(pixel(0, 0), &[16, 21, 30, 255]); // background
-    assert_eq!(pixel(120, 10), pixel(0, 0)); // clear canvas
-    assert_eq!(pixel(75, 90), &[28, 48, 54, 255]); // selected face
-    assert_eq!(pixel(25, 90), &[99, 230, 196, 255]); // mint border
-    assert_eq!(pixel(215, 90), pixel(0, 0)); // port hole
-    assert_eq!(pixel(218, 90), &[170, 222, 255, 255]); // port ring
+    assert_eq!(pixel(0, 0), &[21, 21, 21, 255]); // overview fills full cells
+    assert_eq!(pixel(30, 0), &[10, 10, 10, 255]); // background
+    assert_eq!(pixel(120, 10), pixel(30, 0)); // clear canvas
+    assert_eq!(pixel(75, 90), &[40, 20, 22, 255]); // selected face
+    assert_eq!(pixel(25, 90), &[255, 65, 73, 255]); // selected border
+    assert_eq!(pixel(50, 42), pixel(25, 90)); // solid badge
+    assert_eq!(pixel(155, 50), pixel(75, 90)); // no line through loop tag
+    assert_eq!(pixel(235, 90), pixel(30, 0)); // port hole
+    assert_eq!(pixel(238, 90), &[170, 222, 255, 255]); // port ring
     assert_eq!(pixel(325, 190), &[204, 136, 68, 255]); // vertical run
-    assert_eq!(pixel(325, 90), pixel(0, 0)); // rounded corner
+    assert_eq!(pixel(325, 90), pixel(30, 0)); // rounded corner
 }
 
 #[test]
@@ -149,6 +154,6 @@ fn crop_includes_every_card_and_cable_at_the_right_cell() {
     assert_eq!(scene.bounds(70, 40), Some((0, 5, 70, 5)));
     let clipped = render(&scene, SIZE, scene.bounds(70, 25).unwrap()).unwrap();
     assert_eq!(clipped.pixel(30, 30).unwrap().red(), 255);
-    assert_eq!(clipped.pixel(250, 50).unwrap().green(), 48);
+    assert_eq!(clipped.pixel(250, 50).unwrap().green(), 20);
     assert!(Scene::default().bounds(70, 25).is_none());
 }

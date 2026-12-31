@@ -193,7 +193,7 @@ impl Editor {
                 v.y,
                 v.w,
                 &format!("{up}  {span} of {total}  {down}"),
-                bold(SKY, BG),
+                bold(ACCENT, BG),
             );
         }
         for (slot, &(i, y)) in rows.iter().enumerate() {
@@ -203,7 +203,7 @@ impl Editor {
                 && top > y + HEIGHT
                 && links.outputs.iter().any(|&(j, _)| j == next)
             {
-                g.text(3, y + HEIGHT, 1, "↓", bold(SKY, BG));
+                g.text(3, y + HEIGHT, 1, "↓", bold(ACCENT, BG));
             }
         }
         first
@@ -213,7 +213,7 @@ impl Editor {
         let node = &self.graph().nodes[i];
         let selected = i == self.selected;
         let bg = if selected { ACTIVE } else { CARD };
-        let rim = style(if selected { MINT } else { BORDER }, bg);
+        let rim = style(if selected { ACCENT } else { BORDER }, bg);
         let line = "─".repeat(usize::from(w - 2));
         g.fill(0, y, w, HEIGHT as u16, style(INK, bg));
         g.text(0, y, w, &format!("╭{line}╮"), rim);
@@ -223,17 +223,7 @@ impl Editor {
             g.text(i32::from(w) - 1, row, 1, "│", rim);
         }
         let badge = format!(" #{} ", i + 1);
-        g.text(
-            2,
-            y,
-            6,
-            &badge,
-            if selected {
-                bold(BG, MINT)
-            } else {
-                style(MUTED, bg)
-            },
-        );
+        g.text(2, y, 6, &badge, badge_style(selected));
         if let Some((number, region)) = self.counted_loop(&node.id) {
             let width = usize::from(w) - badge.len() - 6;
             let tag = format!(" {} ", loop_tag(node, number, region, width));
@@ -242,26 +232,20 @@ impl Editor {
                 y,
                 w,
                 &tag,
-                bold(SKY, bg),
+                bold(FEEDBACK, bg),
             );
         }
         let inner = w - 4;
         let kind = kind(node);
         let suffix = node.id != kind && node.id.len() + kind.len() < usize::from(inner);
-        g.text(
-            2,
-            y + 1,
-            inner,
-            &preview(&node.id, inner),
-            bold(if suffix { INK } else { accent(node) }, bg),
-        );
+        g.text(2, y + 1, inner, &preview(&node.id, inner), bold(INK, bg));
         if suffix {
             g.text(
                 i32::from(w) - 2 - kind.len() as i32,
                 y + 1,
                 inner,
                 kind,
-                style(accent(node), bg),
+                style(MUTED, bg),
             );
         }
         let label = self.live.label(&node.id);
@@ -289,7 +273,7 @@ impl Editor {
             };
             let tag = format!(" ↶ {target} ");
             room -= tag.width();
-            g.text(1 + room as i32, y + 3, w, &tag, bold(GOLD, bg));
+            g.text(1 + room as i32, y + 3, w, &tag, bold(FEEDBACK, bg));
         }
         let (arrow, wires) = if links.inputs.is_empty() {
             ("→", &links.outputs)
@@ -298,7 +282,13 @@ impl Editor {
         };
         if !wires.is_empty() {
             let text = format!(" {arrow} {} ", names(wires, room - 4));
-            g.text(1, y + 3, room as u16, &text, style(SKY, bg));
+            g.text(
+                1,
+                y + 3,
+                room as u16,
+                &text,
+                style(if selected { ACCENT } else { DETAIL }, bg),
+            );
         }
     }
 }

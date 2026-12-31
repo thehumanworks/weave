@@ -7,7 +7,7 @@ pub(super) use pages::Pages;
 mod zoom;
 use super::grid::Style;
 use super::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave::{
@@ -16,19 +16,19 @@ use weave::{
     process::Stream,
 };
 
-const BG: u32 = 0x10151e;
-const PANEL: u32 = 0x161e2a;
+pub(super) use weave::pixels::palette::{ACCENT, ACTIVE, BG, BORDER, CARD};
+
 const VARIABLES_BACK: u16 = 6;
-const CARD: u32 = 0x1a2331;
-const ACTIVE: u32 = 0x1c3036;
-const BORDER: u32 = 0x405369;
-pub(super) const INK: u32 = 0xeef4fa;
-pub(super) const MINT: u32 = 0x63e6c4;
-pub(super) const MUTED: u32 = 0x8da3bb;
-const VIOLET: u32 = 0xc2a5fc;
-pub(super) const SKY: u32 = 0x83c7fb;
-pub(super) const GOLD: u32 = 0xf5c77e;
-const CORAL: u32 = 0xff907e;
+const PANEL: u32 = 0x101010;
+const BUTTON: u32 = 0x232323;
+const RULE: u32 = 0x393837;
+const DOT: u32 = 0x343332;
+pub(super) const INK: u32 = 0xfaf6f0;
+pub(super) const MUTED: u32 = 0xb9b4ae;
+pub(super) const DETAIL: u32 = 0xdcd6ce;
+pub(super) const FEEDBACK: u32 = 0xffaba7;
+const WARNING: u32 = 0xffc5a5;
+const ERROR: u32 = 0xff6469;
 
 fn style(fg: u32, bg: u32) -> Style {
     Style {
@@ -42,27 +42,54 @@ fn bold(fg: u32, bg: u32) -> Style {
 }
 fn state_color(label: &str) -> u32 {
     match label {
-        "succeeded" => MINT,
-        "running" | "undoing" => SKY,
-        "unknown" | "undo error" => CORAL,
-        "undo done" => VIOLET,
-        "failed" | "limited" => CORAL,
-        "skipped" => VIOLET,
-        "blocked" | "cancelled" | "partial" | "no hook" | "undo wait" => GOLD,
+        "succeeded" | "undo done" => INK,
+        "running" | "undoing" => ACCENT,
+        "unknown" | "undo error" | "failed" | "limited" => ERROR,
+        "blocked" | "cancelled" | "partial" | "no hook" | "undo wait" => WARNING,
         _ => MUTED,
     }
 }
 
-pub(super) fn accent(node: &Node) -> u32 {
-    match node.task {
-        Task::Primitive(Primitive::Shell(_)) => SKY,
-        Task::Primitive(Primitive::Claude(_)) => GOLD,
-        Task::Primitive(Primitive::Codex(_)) => VIOLET,
-        Task::Primitive(Primitive::Pi(_)) => MINT,
-        Task::Primitive(ref p) if p.is_writer() => VIOLET,
-        Task::Primitive(_) => MINT,
-        Task::Use { .. } => CORAL,
+fn badge_style(selected: bool) -> Style {
+    if selected {
+        bold(BG, ACCENT)
+    } else {
+        style(MUTED, CARD)
     }
+}
+
+#[test]
+fn labels_keep_contrast_on_cards_panels_and_buttons() {
+    // Relative luminance in sRGB, before any terminal colour remapping.
+    fn luminance(rgb: u32) -> f64 {
+        let linear = |byte: u8| {
+            let c = f64::from(byte) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [_, r, g, b] = rgb.to_be_bytes();
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    let check = |fg, bg, minimum| {
+        let (a, b) = (luminance(fg), luminance(bg));
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(
+            ratio >= minimum,
+            "{fg:06x} on {bg:06x} has contrast {ratio}"
+        );
+    };
+    for fg in [INK, DETAIL, MUTED, ACCENT, FEEDBACK, ERROR, WARNING] {
+        for bg in [BG, PANEL, CARD, ACTIVE] {
+            check(fg, bg, 4.5);
+        }
+    }
+    let badge = badge_style(true);
+    check(badge.fg, badge.bg, 4.5);
+    check(INK, BUTTON, 4.5);
+    check(BORDER, CARD, 3.0);
 }
 
 fn kind(node: &Node) -> &str {
@@ -676,7 +703,7 @@ impl Editor {
             pixels.clear(out);
         }
         if !view.usable() {
-            grid.text(0, 0, view.cols, "Resize to 22 × 9", bold(GOLD, BG));
+            grid.text(0, 0, view.cols, "Resize to 22 × 9", bold(WARNING, BG));
             return grid;
         }
         if canvas {
@@ -701,7 +728,7 @@ impl Editor {
                 grid.fill(x, view.y, 32, view.h, style(INK, PANEL));
                 if matches!(self.mode, Mode::Canvas) {
                     for (left, width, label, _) in view.sidebar_buttons() {
-                        let st = bold(INK, 0x243042);
+                        let st = bold(INK, BUTTON);
                         grid.fill(left, view.y, width - 1, 2, st);
                         center(&mut grid, left, view.y + 1, width - 1, label, st);
                     }
@@ -729,14 +756,12 @@ impl Editor {
         let wide = v.cols >= 72;
         let filename = browser::label(Path::new(self.doc.path().file_name().unwrap_or_default()));
         let modified = if self.dirty() { "* " } else { "" };
-        let label = if wide {
-            "◆ WEAVE"
-        } else if v.cols < 30 {
-            ""
-        } else {
-            "◆"
-        };
-        g.text(1, 0, 8, label, bold(MINT, PANEL));
+        if v.cols >= 30 {
+            g.text(1, 0, 1, "◆", bold(ACCENT, PANEL));
+        }
+        if wide {
+            g.text(3, 0, 5, "WEAVE", bold(INK, PANEL));
+        }
         let start = if wide {
             11
         } else if v.cols < 30 {
@@ -793,19 +818,19 @@ impl Editor {
             0,
             status.len() as u16,
             status,
-            style(if self.live.running() { MINT } else { MUTED }, PANEL),
+            style(if self.live.running() { ACCENT } else { MUTED }, PANEL),
         );
         for (x, w, label, action) in buttons {
             let st = match action {
-                Action::Stop => bold(BG, CORAL),
-                Action::Mobile => bold(MINT, 0x22363c),
-                _ => bold(INK, 0x243042),
+                Action::Stop => bold(BG, ACCENT),
+                Action::Mobile => bold(ACCENT, ACTIVE),
+                _ => bold(INK, BUTTON),
             };
             g.fill(x, 0, w, 1, st);
             center(g, x, 0, w, &label, st);
         }
         if self.dirty() && space < 2 {
-            g.text(0, 0, 1, "*", bold(GOLD, PANEL));
+            g.text(0, 0, 1, "*", bold(WARNING, PANEL));
         }
         if v.y == 2 {
             g.text(
@@ -813,8 +838,11 @@ impl Editor {
                 1,
                 v.cols,
                 &"─".repeat(v.cols as usize),
-                style(0x2a3546, PANEL),
+                style(RULE, PANEL),
             );
+            if wide {
+                g.text(1, 1, 7, "───────", style(ACCENT, PANEL));
+            }
         }
     }
 
@@ -931,18 +959,20 @@ impl Editor {
             }
         };
         let tone = if self.error || hint.contains(" failed") || hint.contains(" limited") {
-            CORAL
-        } else if self.live.running() || hint.starts_with("Run complete") {
-            MINT
+            ERROR
+        } else if self.live.running() {
+            ACCENT
+        } else if hint.starts_with("Run complete") {
+            INK
         } else {
             MUTED
         };
         g.text(1, y - 1, v.cols - 1, &hint, style(tone, PANEL));
         if self.file_conflict && matches!(self.mode, Mode::Canvas) {
             if self.doc.is_published() {
-                g.text(12, y - 1, 9, "O compare", bold(BG, CORAL));
+                g.text(12, y - 1, 9, "O compare", bold(BG, ACCENT));
             } else {
-                g.text(14, y - 1, 8, "b c copy", bold(BG, CORAL));
+                g.text(14, y - 1, 8, "b c copy", bold(BG, ACCENT));
             }
         }
         let buttons = v.buttons(self);
@@ -954,10 +984,11 @@ impl Editor {
                 Action::Stop
                 | Action::Confirm
                 | Action::Delete
-                | Action::Proposals(proposals::Command::Confirm) => bold(BG, CORAL),
-                Action::Run | Action::Place | Action::Apply | Action::Targets(_) => bold(BG, MINT),
-                Action::Add => bold(MINT, 0x22363c),
-                _ => bold(INK, 0x243042),
+                | Action::Proposals(proposals::Command::Confirm) => bold(BG, ACCENT),
+                Action::Run | Action::Place | Action::Apply | Action::Targets(_) => bold(BG, INK),
+                Action::Inspect if matches!(self.mode, Mode::Canvas) => bold(BG, INK),
+                Action::Add => bold(ACCENT, ACTIVE),
+                _ => bold(INK, BUTTON),
             };
             let pad = u16::from(w as usize > label.width() && i + 1 < n);
             // At 22 columns the adjacent Save target has no spare cell.
@@ -971,7 +1002,7 @@ impl Editor {
     fn draw_empty(&self, g: &mut Grid, v: View) {
         let mid = v.y + i32::from(v.h) / 2;
         if let Some((x, y, w, h)) = v.starter_button(self) {
-            let button = bold(MINT, 0x22363c);
+            let button = bold(ACCENT, ACTIVE);
             g.fill(x, y, w, h, button);
             center(g, x, y, w, "S  Starters", button);
             if y == v.y {
@@ -982,7 +1013,7 @@ impl Editor {
                 center(g, 0, mid - 1, v.w, "or edit an example", style(MUTED, BG));
             }
         } else {
-            center(g, 0, mid - 1, v.w, "◆  WEAVE", bold(MINT, BG));
+            center(g, 0, mid - 1, v.w, "◆  WEAVE", bold(ACCENT, BG));
             center(g, 0, mid + 1, v.w, "Start with a node", bold(INK, BG));
         }
     }
@@ -996,7 +1027,7 @@ impl Editor {
         // by cards and connectors needs transmitting as pixels.
         for y in (0..v.h).step_by(2) {
             for x in (0..v.w).step_by(4) {
-                g.text(x.into(), i32::from(y) + v.y, 1, "·", style(0x293648, BG));
+                g.text(x.into(), i32::from(y) + v.y, 1, "·", style(DOT, BG));
             }
         }
         for (x, y, ch, color) in routes::lines(&scene.wires, v.w, v.h) {
@@ -1022,23 +1053,49 @@ impl Editor {
         }
     }
 
+    // Keep the text and the clear space in the Kitty outline aligned at
+    // every zoom. The smallest overview still fits "#256+255".
+    pub(super) fn card_labels(
+        &self,
+        node: &Node,
+        index: usize,
+        w: u16,
+    ) -> (Range<u16>, Range<u16>) {
+        let digits = (index + 1).ilog10() as u16 + 1;
+        let badge = if w < CARD_WIDTH {
+            0..1 + digits
+        } else {
+            2..5 + digits
+        };
+        let tag = match self.counted_loop(&node.id) {
+            None => 0..0,
+            Some((number, region)) => {
+                let (end, reserve, pad) = if w < CARD_WIDTH {
+                    (w, 4, 0)
+                } else {
+                    (w - 1, 11, 2)
+                };
+                let len = loop_tag(node, number, region, usize::from(w - reserve)).len() as u16;
+                end - len - pad..end
+            }
+        };
+        (badge, tag)
+    }
+
     fn draw_card(&self, g: &mut Grid, v: View, node: &Node, index: usize, c: &Card, graphic: bool) {
         let (x, y) = (c.x, c.y + v.y);
         let bg = if c.selected { ACTIVE } else { CARD };
         let w = i32::from(c.w);
         let h = i32::from(c.h);
-        let rim = style(if c.selected { MINT } else { BORDER }, bg);
+        let rim = style(if c.selected { ACCENT } else { BORDER }, bg);
         g.fill(x, y, c.w, c.h, style(INK, bg));
         let label = if c.selected && matches!(self.mode, Mode::Place { .. }) {
             "placing"
         } else {
             self.live.label(&node.id)
         };
-        if c.w < CARD_WIDTH {
-            self.draw_overview(g, y, node, index, c, label);
-            return;
-        }
-        if !graphic {
+        let overview = c.w < CARD_WIDTH;
+        if !graphic && !overview {
             for dy in 1..h - 1 {
                 g.text(x, y + dy, 1, "│", rim);
                 g.text(x + w - 1, y + dy, 1, "│", rim);
@@ -1047,25 +1104,28 @@ impl Editor {
             g.text(x, y, c.w, &format!("╭{line}╮"), rim);
             g.text(x, y + h - 1, c.w, &format!("╰{line}╯"), rim);
         }
+        let pad = if overview { "" } else { " " };
         g.text(
-            x + 2,
+            x + i32::from(c.badge.start),
             y,
-            6,
-            &format!(" #{} ", index + 1),
-            style(if c.selected { MINT } else { MUTED }, bg),
+            c.badge.len() as u16,
+            &format!("{pad}#{}{pad}", index + 1),
+            badge_style(c.selected),
         );
         let counted = self.counted_loop(&node.id);
         if let Some((number, region)) = counted {
-            // Reserve six cells for the index, both corners, a gap and padding.
-            let tag = loop_tag(node, number, region, usize::from(c.w - 11));
-            let width = tag.len() as u16 + 2;
+            let tag = loop_tag(node, number, region, c.tag.len() - 2 * pad.len());
             g.text(
-                x + w - 1 - i32::from(width),
+                x + i32::from(c.tag.start),
                 y,
-                width,
-                &format!(" {tag} "),
-                bold(SKY, bg),
+                c.tag.len() as u16,
+                &format!("{pad}{tag}{pad}"),
+                bold(FEEDBACK, bg),
             );
+        }
+        if overview {
+            self.draw_overview(g, y, node, c, label);
+            return;
         }
         let kind = kind(node);
         let suffix = node.id != kind && kind.len() + node.id.len() < usize::from(c.w - 4);
@@ -1074,7 +1134,7 @@ impl Editor {
             y + 1,
             c.w - 4,
             &preview(&node.id, c.w - 4),
-            bold(if suffix { INK } else { c.accent }, bg),
+            bold(INK, bg),
         );
         if suffix {
             g.text(
@@ -1082,7 +1142,7 @@ impl Editor {
                 y + 1,
                 c.w - 4,
                 kind,
-                style(c.accent, bg),
+                style(MUTED, bg),
             );
         }
         let enlarged = self.zoom.percent() > 100;
@@ -1135,9 +1195,9 @@ impl Editor {
             let color = if output {
                 c.accent
             } else if counted.is_some_and(|(_, r)| r.feedback.as_ref() == Some(&target)) {
-                SKY
+                FEEDBACK
             } else if self.draft.missing.contains(&target) {
-                GOLD
+                WARNING
             } else {
                 MUTED
             };
@@ -1231,8 +1291,8 @@ impl Editor {
         let title = match &self.mode {
             Mode::Recheck(_) => {
                 let (left, width) = v.recheck_button();
-                center(g, 0, 0, v.cols, "Size changed", bold(GOLD, BG));
-                let st = bold(MINT, CARD);
+                center(g, 0, 0, v.cols, "Size changed", bold(WARNING, BG));
+                let st = bold(ACCENT, CARD);
                 g.fill(left, 2, width, 2, st);
                 center(g, left, 2, width, "a  Review again", st);
                 center(g, 0, 4, v.cols, "Decision paused", style(INK, BG));
@@ -1261,7 +1321,7 @@ impl Editor {
         // The whole target lands on passive cells of the restored field.
         // Footer Back would put a repeated press on Cancel or Apply.
         if matches!(&self.mode, Mode::Menu(m) if m.instruction.is_some()) {
-            let st = bold(INK, 0x243042);
+            let st = bold(INK, BUTTON);
             g.fill(0, 0, VARIABLES_BACK, 2, st);
             center(g, 0, 0, VARIABLES_BACK, "Back", st);
             title_x += i32::from(VARIABLES_BACK);
@@ -1269,14 +1329,14 @@ impl Editor {
         }
         if let Some((width, label, _)) = v.panel_button(self) {
             title_width -= width;
-            let st = bold(INK, 0x243042);
+            let st = bold(INK, BUTTON);
             let left = i32::from(v.cols - width);
             g.fill(left, 0, width, 1, st);
             center(g, left, 0, width, label, st);
         }
         if let Some((left, width)) = v.edit_stop(self) {
             title_width -= width;
-            let st = bold(BG, CORAL);
+            let st = bold(BG, ACCENT);
             g.fill(left, 0, width, 1, st);
             center(g, left, 0, width, "Stop", st);
         }
@@ -1285,7 +1345,7 @@ impl Editor {
             0,
             title_width,
             &preview(title, title_width),
-            bold(MINT, PANEL),
+            bold(ACCENT, PANEL),
         );
         match &self.mode {
             Mode::Menu(m) => {
@@ -1313,7 +1373,12 @@ impl Editor {
                         PANEL
                     };
                     g.fill(x, y, w, 2, style(INK, bg));
-                    let label = bold(if focus { MINT } else { INK }, bg);
+                    let label = bold(if focus { ACCENT } else { INK }, bg);
+                    let key_style = if focus {
+                        bold(BG, ACCENT)
+                    } else {
+                        bold(ACCENT, bg)
+                    };
                     if let Action::OpenActivity(row) = action {
                         let status = row.status.label();
                         let id = &row.run_id;
@@ -1330,7 +1395,7 @@ impl Editor {
                         continue;
                     }
                     if let Action::StartWith(starter) = action {
-                        g.text(x + 1, y, 1, &key.to_string(), bold(MINT, bg));
+                        g.text(x + 1, y, 1, &key.to_string(), key_style);
                         g.text(x + 4, y, w - 5, name, label);
                         g.text(
                             x + 4,
@@ -1355,16 +1420,16 @@ impl Editor {
                     };
                     if let Action::Triggers(triggers::Command::Connect(_, Some(index))) = action {
                         // This is the stable card number in the Flow list.
-                        g.text(x, y, 4, &format!("{:>3}", index + 1), bold(MINT, bg));
+                        g.text(x, y, 4, &format!("{:>3}", index + 1), key_style);
                     } else if matches!(action, Action::InspectCause(_) | Action::InspectInput(_)) {
                         // Even the parts of two package paths that fit here
                         // can be identical. Give each a stable position.
-                        g.text(x, y, 4, &format!("{:>3}", i + 1), bold(MINT, bg));
+                        g.text(x, y, 4, &format!("{:>3}", i + 1), key_style);
                     } else {
-                        g.text(x + 1, y, 1, &mark.to_string(), bold(MINT, bg));
+                        g.text(x + 1, y, 1, &mark.to_string(), key_style);
                     }
                     let available = if let Action::Select(index) = action {
-                        g.text(x, y, 4, &format!("{:>3}", index + 1), bold(MINT, bg));
+                        g.text(x, y, 4, &format!("{:>3}", index + 1), key_style);
                         let status = self.live.label(name);
                         g.text(
                             x + i32::from(w) - 11,
@@ -1428,7 +1493,7 @@ impl Editor {
             }
             Mode::Secret(entry) => {
                 g.fill(1, 1, v.cols - 2, 3, style(INK, CARD));
-                g.text(2, 2, v.field_width(), entry.mask(), bold(MINT, CARD));
+                g.text(2, 2, v.field_width(), entry.mask(), bold(ACCENT, CARD));
                 g.text(2, 4, v.field_width(), "OS store only", style(INK, BG));
             }
             Mode::Edit(_, input) => {
@@ -1449,7 +1514,13 @@ impl Editor {
                         })
                     })
                     .unwrap_or(" ");
-                g.text(i32::from(x) + 2, i32::from(y) + 2, 2, cell, bold(BG, MINT));
+                g.text(
+                    i32::from(x) + 2,
+                    i32::from(y) + 2,
+                    2,
+                    cell,
+                    bold(BG, ACCENT),
+                );
             }
             Mode::Proposal(panel) => {
                 self.pages.literal = true;
@@ -1482,7 +1553,7 @@ impl Editor {
             }
             Mode::Binding(panel) => {
                 let blocks = [
-                    (SKY, panel.heading.as_str().into()),
+                    (DETAIL, panel.heading.as_str().into()),
                     (INK, panel.escaped.as_str().into()),
                     (MUTED, panel.detail.as_str().into()),
                 ];
@@ -1523,7 +1594,7 @@ impl Editor {
         };
         let separator = if area.2 < 24 { " / " } else { "   /   " };
         let mut blocks: Vec<(u32, Cow<'_, str>)> =
-            vec![(accent(n), format!("{}{separator}{}", n.id, kind(n)).into())];
+            vec![(ACCENT, format!("{}{separator}{}", n.id, kind(n)).into())];
         let counted = self.counted_loop(&n.id);
         let state = self.live.label(&n.id);
         let steps = self.inspected_steps(&n.id);
@@ -1531,12 +1602,12 @@ impl Editor {
         if let Some((number, region)) = counted {
             let repeats = region.repeats;
             loop_info.push((
-                SKY,
+                DETAIL,
                 format!("L{number} +{repeats} · {} total", repeats + 1).into(),
             ));
             loop_info.push((INK, format!("{} → {}", region.start, region.end).into()));
             if let Some(port) = &region.feedback {
-                loop_info.push((SKY, format!("{}.out → {port}", region.end).into()));
+                loop_info.push((DETAIL, format!("{}.out → {port}", region.end).into()));
             } else {
                 loop_info.push((MUTED, "No feedback".into()));
             }
@@ -1569,7 +1640,7 @@ impl Editor {
             blocks.push((state_color(label), heading));
             if let Some(undo) = self.live.rollback.get(id) {
                 blocks.push((
-                    VIOLET,
+                    FEEDBACK,
                     format!(
                         "ROLLBACK · {} · attempt {}",
                         undo.state.label(),
@@ -1578,13 +1649,13 @@ impl Editor {
                     .into(),
                 ));
                 if let Some(err) = undo.state.error() {
-                    blocks.push((CORAL, err.into()));
+                    blocks.push((ERROR, err.into()));
                 }
                 if let Some(output) = undo.state.output() {
                     blocks.push((INK, output.into()));
                 }
                 if !undo.stderr.is_empty() {
-                    blocks.push((GOLD, undo.stderr.as_str().into()));
+                    blocks.push((WARNING, undo.stderr.as_str().into()));
                 }
                 if undo.state.label() == "running" {
                     for stream in [Stream::Stdout, Stream::Stderr] {
@@ -1596,25 +1667,25 @@ impl Editor {
                 }
                 blocks.push((MUTED, "FORWARD".into()));
             } else if self.live.uncompensated.iter().any(|s| s == id) {
-                blocks.push((GOLD, "No rollback command".into()));
+                blocks.push((WARNING, "No rollback command".into()));
             }
             if let Some(detail) = rec.routing_summary() {
-                blocks.push((SKY, detail.into()));
+                blocks.push((DETAIL, detail.into()));
             }
             // Put the saved process diagnostic before the adapter's
             // generic exit message when only five body rows are available.
             let diagnostic_first = short && label == "failed" && !rec.stderr.is_empty();
             if diagnostic_first {
-                blocks.push((GOLD, rec.stderr.as_str().into()));
+                blocks.push((WARNING, rec.stderr.as_str().into()));
             }
             if let Some(err) = rec.state.error() {
-                blocks.push((CORAL, err.into()));
+                blocks.push((ERROR, err.into()));
             }
             if short && label == "blocked" && id == n.id && counted.is_none() {
                 for port in self.graph().inputs(&n.task).unwrap().keys() {
                     let end = format!("{}.{port}", n.id);
                     if let Some(edge) = self.graph().edges.iter().find(|edge| edge.to == end) {
-                        blocks.push((SKY, format!("{port} ← {}", edge.from).into()));
+                        blocks.push((DETAIL, format!("{port} ← {}", edge.from).into()));
                     }
                 }
             }
@@ -1630,7 +1701,7 @@ impl Editor {
                 } else {
                     format!("\nOUTPUT  ·  {} ms", rec.elapsed_ms)
                 };
-                blocks.push((MINT, heading.into()));
+                blocks.push((ACCENT, heading.into()));
                 blocks.push((
                     INK,
                     if output.is_empty() {
@@ -1642,7 +1713,7 @@ impl Editor {
             } else if rec.state.label() == "running" {
                 let output = self.live.preview(id, Stream::Stdout);
                 if !output.is_empty() {
-                    blocks.extend([(MINT, "\nLIVE OUTPUT".into()), (INK, output.into())]);
+                    blocks.extend([(ACCENT, "\nLIVE OUTPUT".into()), (INK, output.into())]);
                 }
             }
             let error = if rec.state.label() == "running" {
@@ -1651,14 +1722,14 @@ impl Editor {
                 Cow::Borrowed(rec.stderr.as_str())
             };
             if !diagnostic_first && !error.is_empty() {
-                blocks.extend([(GOLD, "\nDIAGNOSTICS".into()), (INK, error)]);
+                blocks.extend([(WARNING, "\nDIAGNOSTICS".into()), (INK, error)]);
             }
             if i == 0 {
                 blocks.append(&mut loop_info);
             }
         }
         if !self.live.run_id.is_empty() {
-            blocks.push((SKY, format!("\nRun {}", self.live.run_id).into()));
+            blocks.push((DETAIL, format!("\nRun {}", self.live.run_id).into()));
             if !self.live.running() {
                 blocks.push((MUTED, format!("Revision {}", self.live.revision).into()));
             }
@@ -1694,7 +1765,7 @@ impl Editor {
                     "empty text"
                 };
                 blocks.push((
-                    SKY,
+                    DETAIL,
                     format!("{port} ← previous {}.out ({ty:?})", region.end).into(),
                 ));
                 blocks.push((MUTED, format!("First pass · {initial}").into()));
@@ -1705,7 +1776,7 @@ impl Editor {
             if matches!(&n.task, Task::Primitive(p) if p.is_process())
                 && (source.is_some() || feedback.is_some())
             {
-                blocks.push((SKY, Primitive::reference(port).into()));
+                blocks.push((DETAIL, Primitive::reference(port).into()));
             }
         }
         for name in self.graph().output_names(&n.task) {
@@ -1721,11 +1792,11 @@ impl Editor {
                 && region.end == n.id
                 && let Some(to) = &region.feedback
             {
-                blocks.push((SKY, format!("→ {to} · next pass").into()));
+                blocks.push((DETAIL, format!("→ {to} · next pass").into()));
             }
         }
         if let Some(max) = n.max_steps {
-            blocks.push((SKY, format!("Max steps · {max}").into()));
+            blocks.push((DETAIL, format!("Max steps · {max}").into()));
         }
         self.instructions(
             &mut blocks,
@@ -1746,18 +1817,15 @@ impl Editor {
             Task::Use { name } => match &self.graph().definitions[name] {
                 Definition::Preset(p) => p,
                 Definition::Graph(pkg) => {
-                    blocks.push((SKY, format!("\nPACKAGE · {name}").into()));
+                    blocks.push((DETAIL, format!("\nPACKAGE · {name}").into()));
                     for child in &pkg.nodes {
-                        blocks.push((
-                            accent(child),
-                            format!("\n{} / {}", child.id, kind(child)).into(),
-                        ));
+                        blocks.push((ACCENT, format!("\n{} / {}", child.id, kind(child)).into()));
                         self.instructions(blocks, &child.task, false);
                     }
                     for edge in &pkg.edges {
                         blocks.push((MUTED, format!("{} → {}", edge.from, edge.to).into()));
                     }
-                    blocks.push((SKY, format!("Returns {}", pkg.output).into()));
+                    blocks.push((DETAIL, format!("Returns {}", pkg.output).into()));
                     return;
                 }
             },
@@ -1781,7 +1849,7 @@ impl Editor {
                 ));
                 for arm in arms {
                     blocks.push((
-                        SKY,
+                        DETAIL,
                         format!("{} · {} ≥ {}", arm.id, arm.name, arm.threshold).into(),
                     ));
                     blocks.push((INK, arm.description.as_str().into()));
@@ -1830,7 +1898,7 @@ impl Editor {
                 } else {
                     format!("{len} bytes · literal")
                 };
-                blocks.push((SKY, detail.into()));
+                blocks.push((DETAIL, detail.into()));
                 return;
             }
             Primitive::FileInput(_) => p.output().name(),
@@ -1841,9 +1909,9 @@ impl Editor {
             _ if p.inputs().is_empty() => "Prompt only",
             _ => "Prompt + named JSON object",
         };
-        blocks.push((SKY, contract.into()));
+        blocks.push((DETAIL, contract.into()));
         if let Some(command) = p.compensate() {
-            blocks.push((VIOLET, "\nROLLBACK COMMAND".into()));
+            blocks.push((FEEDBACK, "\nROLLBACK COMMAND".into()));
             blocks.push((INK, command.into()));
         }
         if let Some(example) = p.agent().and_then(|a| a.output_example.as_ref()) {
@@ -1940,7 +2008,7 @@ fn counted_cards_share_their_labels_and_feedback_route_in_text_and_kitty() {
     let card = |id| &scene.cards[nodes.iter().position(|n| n.id == id).unwrap()];
     assert_eq!(scene.wires.len(), 3);
     let feedback = &scene.wires[2];
-    assert_eq!(feedback.color, SKY);
+    assert_eq!(feedback.color, FEEDBACK);
     assert_eq!(feedback.points[0], card("edit").ports[0]);
     assert_eq!(feedback.points.last(), Some(&card("draft").ports[2]));
 

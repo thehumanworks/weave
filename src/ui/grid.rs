@@ -143,14 +143,17 @@ impl Grid {
         let prev = prev.filter(|p| p.cols == self.cols && p.rows == self.rows);
         let mut style = None;
         let mut adjacent = false;
+        let mut repaint_until = 0;
         for (i, &cell) in self.cells.iter().enumerate() {
             if cell.glyph == Glyph::Tail {
                 continue;
             }
-            if prev.is_some_and(|p| {
-                p.cells[i] == cell
-                    && (cell.glyph != Glyph::Cluster || p.clusters[&i] == self.clusters[&i])
-            }) {
+            if i >= repaint_until
+                && prev.is_some_and(|p| {
+                    p.cells[i] == cell
+                        && (cell.glyph != Glyph::Cluster || p.clusters[&i] == self.clusters[&i])
+                })
+            {
                 adjacent = false;
                 continue;
             }
@@ -163,10 +166,23 @@ impl Grid {
             }
             match cell.glyph {
                 Glyph::Single(ch) => out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
-                Glyph::Cluster => out.extend_from_slice(self.clusters[&i].as_bytes()),
+                Glyph::Cluster => {
+                    let cluster = &self.clusters[&i];
+                    let width = cluster.width();
+                    if width > 1 {
+                        // A narrower rendering leaves stale cells. A wider one
+                        // can overwrite unchanged text. Erase the reserved
+                        // span without moving, then repaint through row end.
+                        write!(out, "\x1b[{width}X").unwrap();
+                        repaint_until = i + (self.cols - i % self.cols);
+                    }
+                    out.extend_from_slice(cluster.as_bytes());
+                }
                 Glyph::Tail => unreachable!(),
             }
-            adjacent = true;
+            // Terminals can disagree on the advance of a joined emoji or
+            // variation sequence. Anchor the next glyph to its actual cell.
+            adjacent = cell.glyph != Glyph::Cluster;
         }
     }
 }
@@ -195,8 +211,21 @@ mod tests {
         g.text(0, 1, 7, "\x1b[2J\u{9b}\t\n", BASE);
         assert_eq!(
             render(&g, None),
-            format!("\x1b[1;1H{SGR} e\u{301}👩‍💻Z  \x1b[2;1H [2J   ")
+            format!("\x1b[1;1H{SGR} e\u{301}\x1b[1;3H\x1b[2X👩‍💻\x1b[1;5HZ  \x1b[2;1H [2J   ")
         );
+    }
+
+    #[test]
+    fn changed_wide_cluster_repairs_its_row_only() {
+        let mut old = Grid::new(6, 2, BASE);
+        old.text(0, 0, 6, "ZZnext", BASE);
+        let mut g = Grid::new(6, 2, BASE);
+        g.text(0, 0, 6, "🇿🇦next", BASE);
+        assert_eq!(
+            render(&g, Some(&old)),
+            format!("\x1b[1;1H{SGR}\x1b[2X🇿🇦\x1b[1;3Hnext")
+        );
+        assert_eq!(render(&g, Some(&g)), "");
     }
 
     #[test]
