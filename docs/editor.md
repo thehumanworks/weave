@@ -73,6 +73,8 @@ It publishes `{"draft":3,"approved":true}`. Press **r**, select **decide** and p
 
 Use **Menu → Files** or **b**. Choose **New**, clear the suggested name and enter a name or path. **Open** browses directories or accepts a path with **p**. **Recent** lists up to 32 paths. Relative paths start where you launched Weave. The parent directory must exist. Browsing leaves the working directory unchanged.
 
+Choose **Files → Global workflows** (**b g**) to open a workflow by name, create one with **n**, or copy your current draft with **c**. Copying switches the editor to the global copy and leaves the original file unchanged. The header marks the copy **Global**. Press **s** to save edits. [Use the same workflows from the CLI](workflows.md#local-and-global-workflows).
+
 **Rename** moves the saved file and keeps unsaved edits in your editor. **Duplicate** copies the current draft to an unused name. **Delete** asks for confirmation and removes the file. **u a** lists all runs, including history under an old name. An external edit prevents a stale save, rename or deletion. Keep a copy with **Space c**. [File operation guarantees](browser.md)
 
 ## Compare a draft with disk
@@ -234,7 +236,7 @@ the project root. [Read the file and media contract](workflows.md#text-json-and-
 | Edit data or insert a variable | **e e** edits the value, path, prompt or command. **Tab** or **Vars** lists inputs in commands and prompts. |
 | Set format or replace a file | **e f** selects the shell or file format. **e w** toggles replacement for a configured output path. |
 | Recreate the phone sketch from an empty file | **a d Enter**, **a c Enter**, **Tab w Enter**, **s** |
-| Manage files | **b**, then **n** New, **o** Open, **r** Recent, **m** Rename, **c** Duplicate or **d** Delete |
+| Manage files | **b**, then **n** New, **o** Open, **g** Global workflows, **r** Recent, **m** Rename, **c** Duplicate or **d** Delete |
 | Add controls | **a b** Decision, **a J** Join, **a l** conditional Loop |
 | Manage fixed repeats | **L** or **Menu → Loops** |
 | Reasoning effort | **e r** on Claude, Codex or Pi. Pick a level or **d** for the agent’s default. |

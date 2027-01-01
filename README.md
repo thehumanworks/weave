@@ -27,6 +27,18 @@ Run `./bin/weave edit report.json --mobile` with a new filename. Tap **Starters 
 
 [Starters](docs/editor.md#start-with-an-example) also includes a parallel agent review. Running that workflow sends staged changes to agents and may incur charges.
 
+## Reuse a workflow across projects
+
+Weave saves workflows in the current directory by default. To keep a copy you can run by name from any directory, put `weave` on your PATH and use `--global`.
+
+```sh
+weave create --global demo --from examples/local.json
+weave list --global
+weave run --global demo --json
+```
+
+Commands and relative data paths use the directory where you run Weave. Edit the copy with `weave edit --global demo` or choose **Files → Global workflows** in the editor. [Manage local and global workflows](docs/workflows.md#local-and-global-workflows).
+
 ## Try another workflow
 
 - **[Repeat a task](docs/editor.md#repeat-a-chain-of-tasks).** Run `./bin/weave run examples/repeat.json` to see three passes print three lines of `DRAFT`.

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::store::Store;
+
 pub const DEFAULT_JOBS: u8 = 4;
 
 #[derive(Parser)]
@@ -10,6 +12,8 @@ pub const DEFAULT_JOBS: u8 = 4;
     about,
     bin_name = "weave",
     after_help = "Without a command, edit workflow.json.
+Use --global with a name to share workflows across working directories.
+Try weave create --global review --from review.json and weave run --global review.
 Saved runs include commands, logs and outputs.
 Set WEAVE_STATE_DIR to choose a private journal directory.
 Retry, resume and rollback require the original working directory.
@@ -74,11 +78,36 @@ pub enum Command {
         #[command(subcommand)]
         operation: crate::key::Operation,
     },
+    /// Create a blank workflow or copy a draft without replacing an existing file.
+    Create {
+        file: PathBuf,
+        /// Copy this local workflow instead of starting empty.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[command(flatten)]
+        store: Store,
+    },
+    /// List workflows in the current directory or the global store.
+    List {
+        #[command(flatten)]
+        store: Store,
+        /// Write a JSON array of workflow names.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a workflow file. Its saved runs remain available.
+    Remove {
+        file: PathBuf,
+        #[command(flatten)]
+        store: Store,
+    },
     /// Open or create a workflow. Press S on a blank board for built-in starters.
     /// Use T for triggers and P for MCP proposals.
     Edit {
         #[arg(default_value = "workflow.json")]
         file: PathBuf,
+        #[command(flatten)]
+        store: Store,
         /// Skip the Kitty probe and use text graphics.
         #[arg(long)]
         text: bool,
@@ -91,6 +120,8 @@ pub enum Command {
     /// Preview UTC occurrences and local webhook routes. Does not arm a listener.
     Triggers {
         file: PathBuf,
+        #[command(flatten)]
+        store: Store,
         /// Include the delivery blocking this file and ten recent trigger runs.
         #[arg(long)]
         activity: bool,
@@ -101,10 +132,16 @@ pub enum Command {
     /// Preview one trigger. Use --confirm to review and arm it in the foreground.
     Listen(crate::listen::Options),
     /// Check a complete workflow, including reusable definitions. Never executes it.
-    Validate { file: PathBuf },
+    Validate {
+        file: PathBuf,
+        #[command(flatten)]
+        store: Store,
+    },
     /// Run a trusted workflow here and save its snapshot, logs and outputs.
     Run {
         file: PathBuf,
+        #[command(flatten)]
+        store: Store,
         /// Skip the journal. Disables recovery and requires on_failure = keep.
         #[arg(long)]
         ephemeral: bool,
@@ -117,6 +154,8 @@ pub enum Command {
     /// List saved runs, newest first. Optionally filter by workflow path.
     Runs {
         file: Option<PathBuf>,
+        #[command(flatten)]
+        store: Store,
         /// Write an array of run summaries.
         #[arg(long)]
         json: bool,
@@ -186,7 +225,11 @@ pub enum Command {
     /// Delete an inactive run and its history. Leaves external effects in place.
     Forget(Target),
     /// Persist missing canvas positions, preserving existing positions and wiring.
-    Layout { file: PathBuf },
+    Layout {
+        file: PathBuf,
+        #[command(flatten)]
+        store: Store,
+    },
     /// Print the machine-readable JSON Schema for version 1.
     Schema,
 }
@@ -194,7 +237,8 @@ pub enum Command {
 impl Command {
     pub fn json(&self) -> bool {
         match self {
-            Self::Run { json, .. }
+            Self::List { json, .. }
+            | Self::Run { json, .. }
             | Self::Triggers { json, .. }
             | Self::Runs { json, .. }
             | Self::Show { json, .. }
@@ -207,6 +251,8 @@ impl Command {
             Self::Mcp(_)
             | Self::Approve { .. }
             | Self::Key { .. }
+            | Self::Create { .. }
+            | Self::Remove { .. }
             | Self::Edit { .. }
             | Self::Validate { .. }
             | Self::Layout { .. }

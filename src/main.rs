@@ -3,6 +3,7 @@ mod key;
 mod listen;
 mod mcp;
 mod output;
+mod store;
 mod ui;
 
 use std::collections::BTreeMap;
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
     };
     let command = args.command.unwrap_or_else(|| Command::Edit {
         file: "workflow.json".into(),
+        store: store::Store::default(),
         text: false,
         mobile: false,
         workers: Workers {
@@ -123,13 +125,51 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             revoke,
         } => mcp::approve(&proposal, yes, revoke)?,
         Command::Key { operation } => key::run(operation)?,
+        Command::Create { file, from, store } => {
+            let workflow = match from {
+                Some(source) => Document::open(&source)?.workflow,
+                None => Workflow::default(),
+            };
+            let file = store.destination(&file)?;
+            Document::create(&file, workflow).save()?;
+            println!("Created {}", output::label(file.as_os_str()));
+        }
+        Command::List { store, json } => {
+            let names = store.list()?;
+            if json {
+                ensure!(
+                    names.iter().all(|name| name.to_str().is_some()),
+                    "JSON listing requires UTF-8 workflow names"
+                );
+                write_json(&names)?;
+            } else if names.is_empty() {
+                eprintln!("No workflows.");
+            } else {
+                for name in names {
+                    println!("{}", output::label(name.as_os_str()));
+                }
+            }
+        }
+        Command::Remove { file, store } => {
+            let file = store.path(&file)?;
+            let mut doc = Document::open(&file)?;
+            let result = doc.delete();
+            if !doc.is_published()
+                && let Err(err) = weave::recent::remove(&file)
+            {
+                eprintln!("Could not update Recent: {}", printable(&err.to_string()));
+            }
+            result?;
+            println!("Removed {}", output::label(file.as_os_str()));
+        }
         Command::Edit {
             file,
+            store,
             text,
             mobile,
             workers,
         } => ui::edit(
-            &file,
+            &store.destination(&file)?,
             text,
             mobile,
             workers.jobs.into(),
@@ -137,10 +177,12 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         )?,
         Command::Run {
             file,
+            store,
             workers,
             json,
             ephemeral,
         } => {
+            let file = store.path(&file)?;
             let workflow = Document::open(&file)?.workflow;
             let cancel = interrupt_flag()?;
             let jobs = workers.jobs.into();
@@ -157,7 +199,12 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let saved = recovery::start(&file, &workflow, jobs, &cancel, observe(json))?;
             return finish(&saved, json, false, &cancel);
         }
-        Command::Runs { file, json } => {
+        Command::Runs { file, store, json } => {
+            ensure!(
+                !store.global || file.is_some(),
+                "Supply a global workflow name"
+            );
+            let file = file.map(|path| store.path(&path)).transpose()?;
             let runs = recovery::list(file.as_deref())?;
             if json {
                 write_json(&runs)?;
@@ -245,9 +292,11 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
         Command::Triggers {
             file,
+            store,
             activity,
             json,
         } => {
+            let file = store.path(&file)?;
             let doc = Document::open(&file)?;
             doc.workflow.draft()?;
             let minute = weave::trigger::minute_now();
@@ -323,7 +372,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Validate { file } => {
+        Command::Validate { file, store } => {
+            let file = store.path(&file)?;
             let doc = Document::open(&file)?;
             let plan = doc.workflow.validate()?;
             plan.check_at(Some(&file))?;
@@ -333,7 +383,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 plan.len()
             );
         }
-        Command::Layout { file } => {
+        Command::Layout { file, store } => {
+            let file = store.path(&file)?;
             let mut doc = Document::open(&file)?;
             doc.workflow.draft()?;
             if layout::place_missing(&mut doc.workflow) {

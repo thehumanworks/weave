@@ -32,6 +32,24 @@ weave layout hello.json
 weave run hello.json --json
 ```
 
+## Local and global workflows
+
+By default, Weave uses the file path you supply, relative to your current directory. Use `--global` to keep a named workflow available across projects. A missing name never falls back to the other location.
+
+| Action | Current directory | Global store |
+|---|---|---|
+| Create a blank draft | `weave create review.json` | `weave create --global review` |
+| Open or start a draft | `weave edit review.json` | `weave edit --global review` |
+| List workflows | `weave list` | `weave list --global` |
+| Run from this directory | `weave run review.json` | `weave run --global review` |
+| Delete the file | `weave remove review.json` | `weave remove --global review` |
+
+Use `weave create --global review --from review.json` to copy an existing workflow. Creation refuses to replace a file. Edit saves changes when you press **s**. The CLI removes the specified workflow immediately and keeps its run history. Use `weave runs --global review` to see that history, even after removal.
+
+Global workflows are ordinary JSON files in `$XDG_CONFIG_HOME/weave/workflows` or `~/.config/weave/workflows` if the variable is unset or relative. Use a single name such as `review` or `review.json`. Both refer to the same file. Listing includes readable workflow drafts and skips symbolic links, unrelated files and subdirectories. Add `--json` to either list command for an array of names.
+
+Global runs use your current working directory for commands and relative data paths. You can also use `--global` with `validate`, `layout` and `triggers`. The foreground listener still requires a workflow under its working directory.
+
 ## Edit without losing work
 
 - Keep `version`, `nodes`, `edges` and any optional `definitions`, `loops`, `on_failure` and `$schema`. Use [the generated schema](../schema/workflow-v1.json) for field names and shapes. `weave schema` prints it. Weave never fetches `$schema`.

@@ -755,6 +755,11 @@ impl Editor {
         g.fill(0, 0, v.cols, v.y as u16, style(INK, PANEL));
         let wide = v.cols >= 72;
         let filename = browser::label(Path::new(self.doc.path().file_name().unwrap_or_default()));
+        let scope = if crate::store::is_global(self.doc.path()) {
+            "Global · "
+        } else {
+            ""
+        };
         let modified = if self.dirty() { "* " } else { "" };
         if v.cols >= 30 {
             g.text(1, 0, 1, "◆", bold(ACCENT, PANEL));
@@ -810,7 +815,7 @@ impl Editor {
             start,
             0,
             space,
-            &preview(&format!("{modified}{filename}"), space),
+            &preview(&format!("{modified}{scope}{filename}"), space),
             bold(INK, PANEL),
         );
         g.text(

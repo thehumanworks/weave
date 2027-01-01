@@ -105,6 +105,42 @@ def phone(binary, root, env):
     )
 
 
+def global_workflows(binary, root, env):
+    project = root / "project"
+    project.mkdir()
+    source = project / "review.json"
+    original = (ROOT / "examples/local.json").read_bytes()
+    source.write_bytes(original)
+    store = root / ".config/weave/workflows"
+    with Screen([binary, "edit", source], project, env, cols=22, rows=9) as ui:
+        files(ui, "Global")
+        choose(ui, "Copy draft")
+        enter_path(ui, "review")
+        ui.find("Global")
+        copy = store / "review.json"
+        assert json.loads(copy.read_bytes())["nodes"]
+        files(ui, "Global")
+        choose(ui, "New workflow")
+        ui.tap("Apply")
+        assert json.loads((store / "workflow.json").read_bytes())["nodes"] == []
+        files(ui, "Global")
+        choose(ui, "review")
+        ui.find("Global")
+    with Screen([binary, "edit", "--global", "review"], root, env) as ui:
+        ui.find("Global · review.json")
+        keys(ui, "ds")
+        assert len(json.loads(copy.read_bytes())["nodes"]) == len(json.loads(original)["nodes"]) - 1
+        keys(ui, "bn\r")
+        assert (root / "workflow.json").is_file()
+        assert not (store / "workflow-2.json").exists()
+    with Screen([binary, "edit", "--global", "review"], root, env) as ui:
+        keys(ui, "bdy")
+        assert not copy.exists()
+        ui.send(b"\x1b")
+    assert source.read_bytes() == original
+    print("PASS global copy, create, open, edit and delete with a same-named local workflow")
+
+
 def keyboard(binary, root, env):
     source = root / "source"
     original = (ROOT / "examples/local.json").read_bytes()
@@ -308,7 +344,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weave", type=Path, default=ROOT / "target/debug/weave")
     binary = parser.parse_args().weave.resolve(strict=True)
-    for test in (phone, keyboard, history, active, unavailable):
+    for test in (phone, global_workflows, keyboard, history, active, unavailable):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             test(

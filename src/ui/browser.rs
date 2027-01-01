@@ -1,6 +1,7 @@
 //! Browser actions carry exact paths. Labels are only for display. A switch
 //! never replaces the editor until a complete, checked destination is ready.
 use super::*;
+use crate::store::GLOBAL;
 use std::{fs, path::PathBuf};
 use weave::recent;
 
@@ -8,6 +9,8 @@ use weave::recent;
 pub(super) enum PathField {
     Open,
     New,
+    NewGlobal,
+    CopyGlobal,
     Duplicate,
     Rename,
     SaveAs,
@@ -18,6 +21,8 @@ impl PathField {
         match self {
             Self::Open => "Open file or folder",
             Self::New => "New workflow",
+            Self::NewGlobal => "New global workflow",
+            Self::CopyGlobal => "Copy to global store",
             Self::Duplicate => "Duplicate draft",
             Self::Rename => "Rename file",
             Self::SaveAs => "Save a copy · new path",
@@ -39,6 +44,7 @@ pub(super) enum File {
     Compare,
     Combine,
     Browse(PathBuf),
+    Global,
     Recent,
     Forget(PathBuf),
     Switch(Destination),
@@ -74,7 +80,24 @@ impl Editor {
             menu.add('d', "Delete", Action::File(File::Delete));
             menu.add('O', "Compare", Action::File(File::Compare));
         }
+        menu.add('g', "Global workflows", Action::File(File::Global));
         self.menu(menu);
+    }
+
+    fn global_workflows(&mut self) -> Result<()> {
+        let mut menu = Menu::new("Global workflows");
+        menu.add('n', "New workflow", field(PathField::NewGlobal));
+        menu.add('c', "Copy draft here", field(PathField::CopyGlobal));
+        for name in GLOBAL.list()? {
+            let path = GLOBAL.path(&name)?;
+            menu.add(
+                ' ',
+                label(&name),
+                Action::File(File::Switch(Destination::Open(path))),
+            );
+        }
+        self.menu(menu);
+        Ok(())
     }
 
     fn browse(&mut self, dir: &Path) -> Result<()> {
@@ -154,6 +177,7 @@ impl Editor {
             }
             File::Combine => self.ask_combine()?,
             File::Browse(dir) => self.browse(&dir)?,
+            File::Global => self.global_workflows()?,
             File::Recent => self.recents()?,
             File::Forget(path) => {
                 recent::remove(&path)?;
@@ -207,24 +231,39 @@ impl Editor {
         ensure!(!self.live.running(), "Stop the run first");
         let base = match kind {
             PathField::Open | PathField::SaveAs => return Ok(String::new()),
-            PathField::Duplicate => "copy",
+            PathField::Duplicate | PathField::CopyGlobal => "copy",
             PathField::Rename => "renamed",
-            PathField::New => "workflow",
+            PathField::New | PathField::NewGlobal => "workflow",
         };
+        let global = matches!(kind, PathField::NewGlobal | PathField::CopyGlobal);
+        // A global document should not turn ordinary New and Duplicate
+        // actions into global writes. Rename still stays beside its source.
+        let local = matches!(kind, PathField::New | PathField::Duplicate)
+            && crate::store::is_global(self.doc.path());
         for i in 1..=10000 {
             let name = if i == 1 {
                 format!("{base}.json")
             } else {
                 format!("{base}-{i}.json")
             };
-            let path = self.doc.path().with_file_name(name);
+            let path = if global {
+                GLOBAL.path(Path::new(&name))?
+            } else if local {
+                PathBuf::from(&name)
+            } else {
+                self.doc.path().with_file_name(&name)
+            };
             // Save & continue might publish the source before creating New.
             if path == self.doc.path() {
                 continue;
             }
             match path.symlink_metadata() {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return Ok(path.to_str().unwrap_or_default().to_owned());
+                    return Ok(if global {
+                        name
+                    } else {
+                        path.to_str().unwrap_or_default().to_owned()
+                    });
                 }
                 Ok(_) => (),
                 Err(_) => break,
@@ -236,11 +275,18 @@ impl Editor {
     pub(super) fn apply_path(&mut self, kind: PathField, path: PathBuf, view: View) -> Result<()> {
         ensure!(!self.live.running(), "Stop the run first");
         ensure!(!path.as_os_str().is_empty(), "Enter a file name");
+        let path = if matches!(kind, PathField::NewGlobal | PathField::CopyGlobal) {
+            GLOBAL.destination(&path)?
+        } else {
+            path
+        };
         match kind {
             PathField::Open if path.is_dir() => self.browse(&path),
             PathField::Open => self.file_action(File::Switch(Destination::Open(path)), view),
-            PathField::New => self.file_action(File::Switch(Destination::New(path)), view),
-            PathField::Duplicate | PathField::SaveAs => {
+            PathField::New | PathField::NewGlobal => {
+                self.file_action(File::Switch(Destination::New(path)), view)
+            }
+            PathField::Duplicate | PathField::SaveAs | PathField::CopyGlobal => {
                 let mut copy = Document::create(&path, self.graph().clone());
                 let result = copy.save();
                 if !copy.is_published() {

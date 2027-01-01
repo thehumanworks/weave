@@ -289,7 +289,7 @@ const KEYS: &[(u32, &str)] = &[
     (ACCENT, "\nWorkflow files   b"),
     (
         INK,
-        "b n   New. Type a name or a path such as ../plans/review.json\nb o   Open a file or folder\nb o p   Enter a path\nb r   Recent\nO   Compare draft and disk\nb m   Rename\nb c   Duplicate the draft\nb d   Review deletion, then confirm",
+        "b n   New. Type a name or a path such as ../plans/review.json\nb o   Open a file or folder\nb o p   Enter a path\nb g   Global workflows · open, create or copy here\nb r   Recent\nO   Compare draft and disk\nb m   Rename\nb c   Duplicate the draft\nb d   Review deletion, then confirm",
     ),
     (
         INK,

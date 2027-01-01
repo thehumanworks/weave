@@ -395,6 +395,9 @@ fn read_file(
     };
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected a regular file");
+    // Directory listings can encounter large unrelated files. Reject them
+    // before reading and retain the bounded read for files that grow.
+    ensure!(metadata.len() <= MAX_BYTES as u64, "workflow exceeds 8 MiB");
     let limit = match access {
         Access::Local => MAX_BYTES,
         Access::Selected { max_bytes } => {
