@@ -75,6 +75,37 @@ fn answer(provider: &str, response: &str) -> String {
 }
 
 #[test]
+fn codex_service_tier_is_independent_of_effort_and_omitted_by_default() {
+    let folder = fixture("codex");
+    let dir = folder.path();
+    fs::write(dir.join("answer"), r#"{"ok":true}"#).unwrap();
+    for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+        for tier in [None, Some("standard"), Some("fast")] {
+            let mut flow = graph("codex", json!({"ok":true}));
+            let task = &mut flow["nodes"][0]["task"];
+            task["model"] = model.into();
+            task["effort"] = "high".into();
+            if let Some(tier) = tier {
+                task["service_tier"] = tier.into();
+            }
+            fs::write(dir.join("flow.json"), flow.to_string()).unwrap();
+            cli(dir, &["run", "flow.json", "--ephemeral"], 0);
+            let argv = fs::read_to_string(dir.join("argv")).unwrap();
+            assert!(argv.contains(&format!("\n--model\n{model}\n")));
+            assert!(argv.contains("\n-c\nmodel_reasoning_effort=\"high\"\n"));
+            assert!(argv.ends_with("\n-\n"));
+            assert_eq!(
+                argv.matches("--service-tier").count(),
+                usize::from(tier.is_some())
+            );
+            if let Some(tier) = tier {
+                assert!(argv.contains(&format!("\n--service-tier\n{tier}\n")));
+            }
+        }
+    }
+}
+
+#[test]
 fn providers_share_one_schema_and_publish_only_the_exact_value() {
     let example = json!({"approved":true,"findings":[{"line":1,"why":"sample"},{"line":1.25,"why":"details"}]});
     let expected = json!({

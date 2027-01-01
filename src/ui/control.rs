@@ -3,7 +3,7 @@
 use super::{edit::unique, *};
 use anyhow::bail;
 use weave::{
-    model::{Arm, DataType, Decision, Primitive, Probability},
+    model::{Arm, DataType, Decision, Primitive, Probability, ServiceTier},
     plan::identifier,
 };
 
@@ -34,6 +34,8 @@ pub(super) enum Attribute {
 pub(super) enum Control {
     Effort,
     SetEffort(Option<&'static str>),
+    Tier,
+    SetTier(Option<ServiceTier>),
     UseModel,
     ConfirmIf,
     UseIf,
@@ -128,6 +130,16 @@ pub(super) fn settings(m: &mut Menu, p: &Primitive) {
                 format!("Reasoning effort · {} ›", p.effort().unwrap_or("default")),
                 Action::Control(Control::Effort),
             );
+            if let Primitive::Codex(agent) = p
+                && p.supports_service_tier()
+            {
+                let label = agent.service_tier.map_or("default", ServiceTier::label);
+                m.add(
+                    's',
+                    format!("Service tier · {label} ›"),
+                    Action::Control(Control::Tier),
+                );
+            }
         }
     }
     if matches!(
@@ -153,6 +165,21 @@ impl Editor {
             bail!("Detach before editing");
         };
         let mut menu = match (control, p) {
+            (Tier, Primitive::Codex(agent)) if p.supports_service_tier() => {
+                let mut m = Menu::new("Codex · service tier");
+                m.add(
+                    'd',
+                    "Default · use Codex settings",
+                    Action::Control(SetTier(None)),
+                );
+                for (key, tier) in [('s', ServiceTier::Standard), ('f', ServiceTier::Fast)] {
+                    if agent.service_tier == Some(tier) {
+                        m.focus = m.items.len();
+                    }
+                    m.add(key, tier.label(), Action::Control(SetTier(Some(tier))));
+                }
+                m
+            }
             (Effort, _) => {
                 let mut m = Menu::new(format!("{} · reasoning effort", p.kind()));
                 m.add(
@@ -295,6 +322,10 @@ impl Control {
             bail!("Detach before editing")
         };
         Ok(match (self, p) {
+            (Self::SetTier(tier), Primitive::Codex(agent)) => {
+                agent.service_tier = *tier;
+                "Updated service tier"
+            }
             (
                 Self::SetEffort(level),
                 Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a),

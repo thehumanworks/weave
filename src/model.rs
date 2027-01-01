@@ -339,8 +339,10 @@ pub struct Package {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Primitive {
     Shell(Shell),
+    #[schemars(transform = without_service_tier)]
     Claude(Agent),
     Codex(Agent),
+    #[schemars(transform = without_service_tier)]
     Pi(Agent),
     // The nested mode tag is a oneOf. The outer kind and chosen mode
     // together account for all legal fields in Draft 2020-12.
@@ -452,6 +454,31 @@ pub struct Shell {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceTier {
+    Standard,
+    Fast,
+}
+
+impl ServiceTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Fast => "Fast",
+        }
+    }
+}
+
+fn without_service_tier(schema: &mut schemars::Schema) {
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.remove("service_tier");
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
@@ -478,6 +505,9 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "default"))]
     pub effort: Option<String>,
+    /// Codex only. Omit to inherit the CLI configuration for the selected model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400000))]
     pub timeout_ms: Option<u64>,
@@ -558,6 +588,32 @@ impl Primitive {
 
     pub fn effort(&self) -> Option<&str> {
         self.agent()?.effort.as_deref().filter(|&s| s != "default")
+    }
+
+    pub fn supports_service_tier(&self) -> bool {
+        let Self::Codex(agent) = self else {
+            return false;
+        };
+        // Codex 0.180: `codex debug models --bundled`, additional_speed_tiers
+        // containing "fast". Keep validation offline and identical across hosts.
+        matches!(
+            agent.model.as_deref(),
+            Some(
+                "gpt-6.3-astra"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.2-astra"
+                    | "gpt-6.1-sol"
+                    | "gpt-6.1-terra"
+                    | "gpt-6-astra"
+                    | "gpt-6-sol"
+                    | "gpt-6-luna"
+                    | "gpt-5.6-sol"
+                    | "gpt-5.6-terra"
+                    | "gpt-5.6-luna"
+                    | "gpt-5.5"
+                    | "codex-auto-review"
+            )
+        )
     }
 
     pub fn effort_levels(&self) -> &'static [&'static str] {

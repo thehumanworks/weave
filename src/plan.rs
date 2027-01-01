@@ -571,6 +571,12 @@ impl Compiler<'_> {
                 p.effort_levels().join(", ")
             );
         }
+        if p.agent().is_some_and(|a| a.service_tier.is_some()) {
+            ensure!(
+                p.supports_service_tier(),
+                "service_tier requires an explicit Codex model supporting Standard and Fast"
+            );
+        }
         if let Some(model) = p.model() {
             ensure!(
                 !model.starts_with('-')

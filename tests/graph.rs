@@ -34,6 +34,27 @@ fn load(value: &Value) -> Workflow {
     parse(&serde_json::to_vec(value).unwrap()).unwrap()
 }
 
+#[test]
+fn service_tier_requires_a_supported_codex_model() {
+    for (kind, model) in [
+        ("codex", None),
+        ("codex", Some("gpt-daybreak-blue-latest")),
+        ("codex", Some("gpt-6.2-sol-custom")),
+        ("claude", Some("gpt-6.2-sol")),
+        ("pi", Some("gpt-6.3-astra")),
+    ] {
+        let mut graph = json!({"version":1,"nodes":[
+            {"id":"ask","task":{"kind":kind,"model":model,"prompt":"Review."}}
+        ],"edges":[]});
+        load(&graph).validate().unwrap();
+        for tier in ["standard", "fast"] {
+            graph["nodes"][0]["task"]["service_tier"] = tier.into();
+            let err = load(&graph).validate().unwrap_err();
+            assert!(format!("{err:#}").contains("service_tier"));
+        }
+    }
+}
+
 fn reload(graph: &Workflow) -> Workflow {
     let opened = parse(&encode(graph).unwrap()).unwrap();
     assert_eq!(&opened, graph);

@@ -55,7 +55,7 @@ On a dirty switch choose Save, Discard or Back. Discard takes effect only after 
 | Task | Required field | Optional fields | Published value |
 |---|---|---|---|
 | `"kind": "shell"` | `command` | `inputs`, `template`, `output`, `timeout_ms`, `compensate` | Stdout. Defaults to `text`. Set `output` to `json` for checked JSON, or use a media format for raw bytes. |
-| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `effort`, `timeout_ms`, `compensate`, `output_example` | Nonblank UTF-8 text by default. With an example, a validated JSON object. |
+| `"kind": "claude"`, `"codex"` or `"pi"` | `prompt` | `inputs`, `template`, `model`, `effort`, `service_tier` (Codex only), `timeout_ms`, `compensate`, `output_example` | Nonblank UTF-8 text by default. With an example, a validated JSON object. |
 | `"kind": "decision"`, `"mode": "if"` | JSON wire to `in` | `pointer` | Original input on `true` or `false` |
 | `"kind": "decision"`, `"mode": "model"` | `arms`, wire to `in` | `format`, `top_k`, `fallback`, `timeout_ms` | Input on each selected arm ID |
 | `"kind": "join"` | `inputs` with named text or JSON ports | None | JSON object of active inputs |
@@ -144,6 +144,10 @@ Set `"effort": "high"` on an agent task to override its reasoning effort, or use
 | Claude | `--effort` | low, medium, high, xhigh, max |
 | Codex | `-c model_reasoning_effort="…"` | none, minimal, low, medium, high, xhigh, max, ultra, persistent |
 | Pi | `--thinking` | off, minimal, low, medium, high, xhigh, max |
+
+For a Codex model that supports both tiers, such as `gpt-6.2-sol` or `gpt-6.3-astra`, set `"service_tier": "standard"` or `"service_tier": "fast"`. Weave passes the choice to `codex exec --service-tier`. Fast can use more quota. Omit the field to keep the model’s configured default, including a preference for Fast.
+
+Weave checks model IDs offline against the models advertising Fast in the bundled Codex 0.180 catalog. If you leave `model` unset or use an unlisted model, omit `service_tier` too.
 
 ## Conditional and structured workflows
 

@@ -405,6 +405,17 @@
               "description": "Instruction sent with the named inputs to a fresh non-interactive session.",
               "type": "string"
             },
+            "service_tier": {
+              "description": "Codex only. Omit to inherit the CLI configuration for the selected model.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServiceTier"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "template": {
               "description": "Insert {{port.out}} directly into this prompt. Other inputs follow as JSON.",
               "type": "boolean",
@@ -875,6 +886,13 @@
         "start",
         "end",
         "repeats"
+      ]
+    },
+    "ServiceTier": {
+      "type": "string",
+      "enum": [
+        "standard",
+        "fast"
       ]
     },
     "Task": {

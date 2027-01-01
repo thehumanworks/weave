@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     adapter::{self, Invocation},
     engine::{Record, Report, Run, State, Update},
-    model::{OnFailure, Primitive, Workflow},
+    model::{OnFailure, Primitive, ServiceTier, Workflow},
     plan::Plan,
     value::{Transfer, Value},
 };
@@ -249,6 +249,8 @@ pub struct PreviewCommand {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
     pub instruction: String,
 }
 
@@ -269,6 +271,10 @@ impl PreviewCommand {
         if let Some(effort) = &self.effort {
             heading.push_str(" · effort ");
             heading.push_str(effort);
+        }
+        if let Some(tier) = self.service_tier {
+            heading.push_str(" · tier ");
+            heading.push_str(tier.label());
         }
         heading
     }
@@ -563,6 +569,7 @@ fn preview_snapshot(
                 template: false,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instruction: step.task.compensate().expect("hook selected").to_owned(),
             }
         } else {
@@ -571,6 +578,7 @@ fn preview_snapshot(
                 template: step.task.is_template(),
                 model: step.task.model().map(str::to_owned),
                 effort: step.task.effort().map(str::to_owned),
+                service_tier: step.task.agent().and_then(|a| a.service_tier),
                 instruction: match &step.task {
                     Primitive::Decision(_) | Primitive::Join { .. } | Primitive::Loop { .. } => {
                         serde_json::to_string(&step.task)?

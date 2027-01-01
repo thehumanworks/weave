@@ -808,6 +808,54 @@ fn required_fixed_ports_and_unrelated_unwired_inputs_remain_required() {
 }
 
 #[test]
+fn service_tier_follows_the_selected_codex_model() {
+    let mut e = editor(json!({"version":1,"nodes":[
+        {"id":"ask","task":{"kind":"codex","prompt":"Review."}}
+    ],"edges":[]}));
+    let saved = |e: &Editor| {
+        let file: serde_json::Value = serde_json::from_slice(&e.current).unwrap();
+        file["nodes"][0]["task"].clone()
+    };
+    let has_selector = |e: &Editor| {
+        let Mode::Menu(m) = &e.mode else { panic!() };
+        m.items
+            .iter()
+            .any(|(_, label, _)| label.starts_with("Service tier"))
+    };
+    keys(&mut e, "e");
+    assert!(!has_selector(&e));
+    keys(&mut e, "mgpt-6.2-sol\ne");
+    assert!(has_selector(&e));
+    keys(&mut e, "s");
+    let Mode::Menu(menu) = &e.mode else { panic!() };
+    assert_eq!(menu.focus, 0);
+    assert_eq!(menu.items[1].1, "Standard");
+    assert_eq!(menu.items[2].1, "Fast");
+    keys(&mut e, "f");
+    assert_eq!(saved(&e)["service_tier"], "fast");
+    keys(&mut e, "es");
+    let Mode::Menu(menu) = &e.mode else { panic!() };
+    assert_eq!(menu.focus, 2);
+    keys(&mut e, "s");
+    assert_eq!(saved(&e)["service_tier"], "standard");
+    keys(&mut e, "esd");
+    assert!(saved(&e).get("service_tier").is_none());
+    keys(&mut e, "esfem\x15gpt-6.3-astra\ne");
+    assert!(has_selector(&e));
+    assert!(saved(&e).get("service_tier").is_none());
+    keys(&mut e, "sfem\x15gpt-6.3-astra-custom\ne");
+    assert!(!has_selector(&e));
+    assert!(saved(&e).get("service_tier").is_none());
+    for kind in ["claude", "pi"] {
+        let mut other = editor(json!({"version":1,"nodes":[
+            {"id":"ask","task":{"kind":kind,"model":"gpt-6.2-sol","prompt":"Review."}}
+        ],"edges":[]}));
+        keys(&mut other, "e");
+        assert!(!has_selector(&other));
+    }
+}
+
+#[test]
 fn effort_and_timeout_are_optional_and_editable_per_agent() {
     for kind in ["pi", "codex", "claude"] {
         let mut e = editor(json!({"version":1,"nodes":[

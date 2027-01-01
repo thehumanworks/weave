@@ -940,6 +940,7 @@ impl Editor {
             output_example: None,
             model: None,
             effort: None,
+            service_tier: None,
             inputs: Ports::new(),
             timeout_ms: None,
             template: false,
@@ -1828,7 +1829,13 @@ impl Editor {
             (
                 Model,
                 Task::Primitive(Primitive::Claude(a) | Primitive::Codex(a) | Primitive::Pi(a)),
-            ) => a.model = (!value.is_empty()).then(|| value.into()),
+            ) => {
+                let model = (!value.is_empty()).then(|| value.into());
+                if a.model != model {
+                    a.model = model;
+                    a.service_tier = None;
+                }
+            }
             _ => anyhow::bail!("This field is not editable"),
         }
         self.commit(next, self.selected)?;

@@ -1921,6 +1921,12 @@ impl Editor {
         if let Some(model) = p.model() {
             blocks.push((MUTED, format!("Model · {model}").into()));
         }
+        if let Primitive::Codex(agent) = p
+            && p.supports_service_tier()
+        {
+            let label = agent.service_tier.map_or("default", |tier| tier.label());
+            blocks.push((MUTED, format!("Service tier · {label}").into()));
+        }
         if p.agent().is_some() {
             blocks.push((
                 MUTED,

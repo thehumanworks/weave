@@ -238,6 +238,7 @@ the project root. [Read the file and media contract](workflows.md#text-json-and-
 | Add controls | **a b** Decision, **a J** Join, **a l** conditional Loop |
 | Manage fixed repeats | **L** or **Menu → Loops** |
 | Reasoning effort | **e r** on Claude, Codex or Pi. Pick a level or **d** for the agent’s default. |
+| Codex service tier | Set a model with **e m**. On supported models, press **e s**, then **s** for Standard, **f** for Fast or **d** to use Codex settings. Changing models resets the tier. |
 | Set a timeout | **e t** sets milliseconds for this node. Leave blank for no timeout. **Ctrl+U**, **Enter** clears a limit. |
 | Set a limit or a schema | **e l** max steps, **e o** agent output example |
 | Configure a Decision | **e e** boolean path or arms, **e m** mode, **e K** top K, **e a** fallback |

@@ -284,7 +284,7 @@ const KEYS: &[(u32, &str)] = &[
     (ACCENT, "\nEditing"),
     (
         INK,
-        "e   Edit configuration or make preset\ne e   Edit the main field\ne r   Reasoning effort (agent default unless set)\ne t   Timeout in ms (blank: no timeout)\nCtrl+O   Copy the current field\ne f   File or shell format\ne w   Toggle overwrite for a path\ng   Package a subgraph ending here\nd   Delete node and attached wires\nz / y   Undo / redo\ns / o   Save / reload\nSpace   All actions, including Save copy\nCtrl+U   Clear field\nCtrl+N   New line\nTab   Insert a variable in a command or prompt",
+        "e   Edit configuration or make preset\ne e   Edit the main field\ne m   Agent model\ne s   Service tier on supported Codex models\ne r   Reasoning effort (agent default unless set)\ne t   Timeout in ms (blank: no timeout)\nCtrl+O   Copy the current field\ne f   File or shell format\ne w   Toggle overwrite for a path\ng   Package a subgraph ending here\nd   Delete node and attached wires\nz / y   Undo / redo\ns / o   Save / reload\nSpace   All actions, including Save copy\nCtrl+U   Clear field\nCtrl+N   New line\nTab   Insert a variable in a command or prompt",
     ),
     (ACCENT, "\nWorkflow files   b"),
     (

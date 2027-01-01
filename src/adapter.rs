@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
 
-use crate::model::{DataType, Primitive};
+use crate::model::{DataType, Primitive, ServiceTier};
 use crate::plan::Step;
 use crate::process::{self, Outcome, Stream};
 use crate::storage::Store;
@@ -95,7 +95,14 @@ fn command(step: &Step) -> Result<(Command, Option<NamedTempFile>)> {
             _ => unreachable!("only agents have reasoning effort"),
         };
     }
-    if matches!(task, Primitive::Codex(_)) {
+    if let Primitive::Codex(agent) = task {
+        if let Some(tier) = agent.service_tier {
+            let value = match tier {
+                ServiceTier::Standard => "standard",
+                ServiceTier::Fast => "fast",
+            };
+            cmd.args(["--service-tier", value]);
+        }
         cmd.arg("-");
     }
     Ok((cmd, schema_file))
@@ -494,6 +501,7 @@ mod tests {
             inputs: Ports::from([("a".into(), DataType::Text), ("b".into(), DataType::Json)]),
             model: None,
             effort: None,
+            service_tier: None,
             timeout_ms: None,
             compensate: None,
             template: true,
